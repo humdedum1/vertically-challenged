@@ -19,8 +19,8 @@ Single source of truth for Claude Code, Codex, and Antigravity (`CLAUDE.md` and 
 - **Incognito separation (hard rule):** Incognito tabs and data must NEVER reach normal windows or sync.
 - **Persisted data migrations (hard rule):** Any change to stored, synced, or backup shapes MUST bump `SETTINGS_VERSION`, `SYNC_VERSION`, or `FULL_VERSION`, add a preserving migration (`src/settings/migrate.ts` etc.), and add a migration test loading the old shape.
 - **Gestures, injection & permissions:** `sidePanel.open` MUST run synchronously inside a user-gesture listener. Popup overlay injects via `activeTab` + `scripting` and falls back to a popup window on restricted pages (`src/background/display.ts`). No install-time host permissions (remote backups request optional origin at runtime). Ask owner before adding/widening permissions or adding runtime dependencies (devDependencies allowed when needed).
-- **Tests & tooling:** New logic gets Vitest tests; bug fixes start with a failing test. Use `.mcp.json` (`@sveltejs/mcp`) and project-local `/impeccable` for UI design/audit; prefer `codebase-memory-mcp` (`search_graph`, `trace_path`, `get_architecture`) before broad scans.
-- **Scope & safety:** Stop and escalate after **3 failed fixes** or **>5 unexpected files**. Use 1Password (`op`) for secrets; never touch/commit/regenerate `.output/chrome-mv3.pem`; never use `rm -f` / `rm -rf`.
+- **Tests & tooling:** Plan and agree scope before feature edits. New logic gets Vitest tests; bug fixes start with a failing test. Use `.mcp.json` (`@sveltejs/mcp`) and project-local `/impeccable` for UI design/audit; prefer `codebase-memory-mcp` (`search_graph`, `trace_path`, `get_architecture`) before broad scans.
+- **Scope & safety:** Stop and escalate after **3 failed fixes** or **>5 unexpected files**. Commit and push only when the user asks. Use 1Password (`op`) for secrets; never touch/commit/regenerate `.output/chrome-mv3.pem`; never use `rm -f` / `rm -rf`.
 
 ## Orca, Review & Merging
 - **Orca owns worktrees and branches.** Remove worktrees via `orca worktree rm --run-hooks`.

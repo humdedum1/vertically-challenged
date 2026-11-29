@@ -1,0 +1,12 @@
+scripts:
+  setup: |
+    npm ci --prefer-offline
+  archive: |
+    for d in .output/chrome-mv3 .output/firefox-mv3 .wxt; do
+      if [ -d "$d" ]; then find "$d" -delete; fi
+    done
+setupAgentStartupPolicy: wait-for-setup
+defaultTabs:
+  - title: Agent
+  - title: Git status
+    command: git status --short

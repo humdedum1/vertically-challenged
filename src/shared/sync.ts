@@ -25,7 +25,7 @@ import {
 } from './sessions';
 import type { GroupInfo, TabInfo } from './types';
 
-export const SYNC_VERSION = 1;
+export const SYNC_VERSION = 2;
 
 export interface SyncDevice {
   id: string;
@@ -191,12 +191,13 @@ function parseWindow(raw: unknown): SavedWindow | null {
  * isn't one at all (wrong version, no device) is null.
  */
 export function parseSyncDoc(raw: unknown): SyncDoc | null {
-  if (!isObj(raw) || raw.v !== SYNC_VERSION || !isObj(raw.device)) return null;
+  if (!isObj(raw) || (raw.v !== 1 && raw.v !== SYNC_VERSION) || !isObj(raw.device)) return null;
   const id = raw.device.id;
   if (typeof id !== 'string' || !DEVICE_ID.test(id)) return null;
   const workspaces: SyncWorkspace[] = [];
   for (const w of Array.isArray(raw.workspaces) ? raw.workspaces.slice(0, MAX_WORKSPACES) : []) {
     if (!isObj(w) || typeof w.id !== 'string' || !/^l[a-z0-9]{10}$/.test(w.id)) continue;
+    // Keep an absent v1 look so workspace actions still use the display name as a fallback.
     const win = parseWindow(w.window);
     if (!win) continue;
     workspaces.push({

@@ -4,7 +4,7 @@
  * against the TabStore, persists the result and pushes it to the panels.
  */
 import type { Browser } from 'wxt/browser';
-import { NEW_TAB_URL } from '../../shared/browser-urls';
+import { isNewTabUrl, NEW_TAB_URL } from '../../shared/browser-urls';
 import {
   emptyLayout,
   type FolderIcon,
@@ -804,7 +804,13 @@ export class PinManager {
         if (hit?.node.kind !== 'item') return true;
         if (hit.node.tabId !== null) return false;
         const url = hit.node.homeUrl;
-        const tab = await this.deps.tabsApi.create({ windowId, url, pinned: true, active: true });
+        // Firefox refuses about:newtab as a URL; the browser's own new-tab page needs none.
+        const tab = await this.deps.tabsApi.create({
+          windowId,
+          ...(isNewTabUrl(url) ? {} : { url }),
+          pinned: true,
+          active: true,
+        });
         if (tab.id === undefined) return true;
         const tabId = tab.id;
         this.expect(tabId, windowId);

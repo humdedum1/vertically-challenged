@@ -89,7 +89,9 @@ export function reconcile(
     // A URL the layout can't store would cost the item on the next load; keep the old one.
     const lastUrl = isLayoutUrl(t.url) ? t.url : orig.lastUrl;
     // An item opened on the new-tab page ("New tab in folder") makes its first real page home.
-    const homeUrl = isNewTabUrl(orig.homeUrl) && !isNewTabUrl(lastUrl) ? lastUrl : orig.homeUrl;
+    // Firefox reports such a tab as about:blank before about:newtab; that is no page either.
+    const provisional = isNewTabUrl(lastUrl) || lastUrl === 'about:blank';
+    const homeUrl = isNewTabUrl(orig.homeUrl) && !provisional ? lastUrl : orig.homeUrl;
     if (orig.lastUrl !== lastUrl || orig.title !== t.title || orig.homeUrl !== homeUrl) {
       setFields(own(), orig.id, { lastUrl, homeUrl, title: t.title });
     }

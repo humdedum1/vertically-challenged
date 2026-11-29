@@ -88,9 +88,13 @@ export async function runPinCommand(
       return null;
     }
     case 'folderDelete': {
-      const tabIds = msg.keepTabs ? [] : folderTabs(pins.layoutOf(msg.windowId), msg.folderId);
-      pins.expectGone(tabIds);
-      await pins.mutate(msg.windowId, (l) => deleteFolder(l, msg.folderId, msg.keepTabs).layout);
+      // Read and marked inside the queued edit, so a folder tab queued before this delete is closed too.
+      let tabIds: number[] = [];
+      await pins.mutate(msg.windowId, (l) => {
+        tabIds = msg.keepTabs ? [] : folderTabs(l, msg.folderId);
+        pins.expectGone(tabIds);
+        return deleteFolder(l, msg.folderId, msg.keepTabs).layout;
+      });
       if (tabIds.length) {
         try {
           await deps.chrome.tabs.remove(tabIds);

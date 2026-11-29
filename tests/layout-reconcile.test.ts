@@ -85,6 +85,23 @@ describe('reconcile', () => {
     expect(b).toMatchObject({ homeUrl: 'https://example.com/2', lastUrl: 'https://other.com/' });
   });
 
+  it('keeps a provisional new-tab home through Firefox about:blank, then promotes the first real page', () => {
+    const fresh = { ...item('a', 1), homeUrl: 'about:newtab', lastUrl: 'about:newtab' };
+    const blank = run(layout([], [fresh]), [pinnedTab(1, { url: 'about:blank' })]);
+    expect(flattenItems(blank.layout)[0]).toMatchObject({ homeUrl: 'about:newtab' });
+    const page = run(blank.layout, [pinnedTab(1, { url: 'https://site.com/' })]);
+    expect(flattenItems(page.layout)[0]).toMatchObject({
+      homeUrl: 'https://site.com/',
+      lastUrl: 'https://site.com/',
+    });
+  });
+
+  it('keeps an explicitly configured about:blank home', () => {
+    const own = { ...item('a', 1), homeUrl: 'about:blank', lastUrl: 'about:blank' };
+    const r = run(layout([], [own]), [pinnedTab(1, { url: 'https://site.com/' })]);
+    expect(flattenItems(r.layout)[0]).toMatchObject({ homeUrl: 'about:blank' });
+  });
+
   it('removes an item whose tab was unpinned', () => {
     const l = layout([], [item('a', 1), item('b', 2)]);
     const r = run(l, [pinnedTab(2), tab(1), tab(3)]);

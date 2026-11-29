@@ -2,7 +2,7 @@
 // page lands as the folder's last item (in Chrome's strip too), and the first real page
 // it navigates to becomes the item's home.
 //   node tests/e2e/folder-new-tab.mjs [extension dir]
-import { check, extensionDir, finish, launch, sleep } from './harness.mjs';
+import { check, extensionDir, finish, launch, sleep, waitUntil } from './harness.mjs';
 
 const { ctx, extId, close } = await launch(extensionDir());
 const page = await ctx.newPage();
@@ -29,7 +29,7 @@ await api((w) => {
   port.postMessage({ type: 'subscribe', windowId: w });
   globalThis.__send = (msg) => port.postMessage(msg);
 }, win);
-await sleep(500);
+await waitUntil(page, () => globalThis.__layout !== null);
 const send = (msg) => api((m) => globalThis.__send(m), msg);
 const layout = () => api(() => globalThis.__layout);
 
@@ -39,6 +39,8 @@ const [inside, after] = await Promise.all(
     api(async (u) => (await chrome.tabs.create({ url: u, active: false })).id, `about:blank#${n}`),
   ),
 );
+// tabs.create resolves before the worker has published the tabs to the panel.
+await Promise.all([inside, after].map((id) => page.locator(`#vc-row-t${id}`).waitFor()));
 await send({
   type: 'pinTabs',
   tabIds: [inside, after],

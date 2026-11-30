@@ -1,0 +1,170 @@
+name: VC50 native launchers
+run-name: vc50-native-43202a6-20261130-592efa
+
+on:
+  push:
+    branches: [qa/vc50-native-43202a6]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.ref == 'refs/heads/qa/vc50-native-43202a6'
+    name: ${{ matrix.runner }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2025, arch: X64}
+          - {runner: windows-11-arm, arch: ARM64}
+          - {runner: macos-15-intel, arch: X64}
+          - {runner: macos-15, arch: ARM64}
+          - {runner: ubuntu-24.04-arm, arch: ARM64}
+    env:
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      LAUNCHERS: .agents/skills/impeccable/scripts
+      FIXTURE: tests/native-launchers/check-launchers.py
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+
+      - name: Verify checked-out launcher bytes
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          python_bin=python3
+          if [ "$RUNNER_OS" = Windows ]; then python_bin=python; fi
+          "$python_bin" -c '
+          import hashlib
+          import os
+          from pathlib import Path
+
+          launchers = Path(os.environ["LAUNCHERS"])
+          for name, expected in (
+              ("impeccable", "4a301f76ed3c17c9bf7e32c5abbefa90960095541f8ddec16aef2d5c1a5bc40f"),
+              ("impeccable.cmd", "d5febb9d48c6d0f78ba3156021109051dc8562bd2e919bcc1515ded0799b9885"),
+          ):
+              actual = hashlib.sha256((launchers / name).read_bytes()).hexdigest()
+              print(f"{actual}  {name}")
+              assert actual == expected, name
+          '
+
+      - name: Record Windows architecture and build inert x64 PE
+        id: windows-tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          $psArch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
+          Write-Host "Windows build=$([Environment]::OSVersion.Version) OS=$osArch PowerShell=$psArch"
+          if ($osArch -ne $env:EXPECTED_ARCH -or $psArch -ne $env:EXPECTED_ARCH) { throw 'Unexpected Windows architecture' }
+          $cpu = if ($env:EXPECTED_ARCH -eq 'X64') { 'AMD64' } else { 'ARM64' }
+          & $env:ComSpec /d /c 'echo CMD PROCESSOR_ARCHITECTURE=%PROCESSOR_ARCHITECTURE%'
+          python -c 'import os, platform, struct, sys; print(platform.python_version(), platform.machine(), os.environ["PROCESSOR_ARCHITECTURE"]); assert struct.calcsize("P") == 8 and platform.machine().upper() == sys.argv[1] and os.environ["PROCESSOR_ARCHITECTURE"] == sys.argv[1]' $cpu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:SystemRoot/System32/curl.exe" --version
+          Write-Host "certutil version=$((Get-Item "$env:SystemRoot/System32/certutil.exe").VersionInfo.FileVersion)"
+          python $env:FIXTURE $env:LAUNCHERS --mode static
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $tempRoot = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Temp'
+          $fileSystem = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($tempRoot)).DriveFormat
+          Write-Host "Fixture temp filesystem=$fileSystem"
+          if ($fileSystem -ne 'NTFS') { throw 'The Windows fixture needs NTFS' }
+          "TMPDIR=$tempRoot", "TEMP=$tempRoot", "TMP=$tempRoot" >> $env:GITHUB_ENV
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio not found' }
+          $vsDevCmd = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
+          "VS_DEV_CMD=$vsDevCmd" >> $env:GITHUB_ENV
+          $source = (Resolve-Path 'tests/native-launchers/engine-fixture.c').Path
+          Push-Location $tempRoot
+          & $env:ComSpec /d /c "call `"$vsDevCmd`" -no_logo -arch=x64 -host_arch=$($env:EXPECTED_ARCH.ToLowerInvariant()) && cl /MT /Bv /Fe:engine-x64.exe `"$source`""
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Native CMD with the x64 pin and transfer timers
+        if: steps.windows-tools.outcome == 'success'
+        shell: pwsh
+        timeout-minutes: 4
+        run: python $env:FIXTURE $env:LAUNCHERS --mode cmd --x64-exe (Join-Path $env:TEMP 'engine-x64.exe') --timers
+
+      - name: Native ARM64 CMD with both pins and x64 fallback
+        if: ${{ !cancelled() && steps.windows-tools.outcome == 'success' && matrix.runner == 'windows-11-arm' }}
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $source = (Resolve-Path 'tests/native-launchers/engine-fixture.c').Path
+          Push-Location $env:TEMP
+          & $env:ComSpec /d /c "call `"$env:VS_DEV_CMD`" -no_logo -arch=arm64 -host_arch=arm64 && cl /MT /Bv /Fe:engine-arm64.exe `"$source`""
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          python $env:FIXTURE $env:LAUNCHERS --mode cmd --x64-exe (Join-Path $env:TEMP 'engine-x64.exe') --arm64-exe (Join-Path $env:TEMP 'engine-arm64.exe')
+
+      - name: Native Git Bash with transfer timers
+        if: ${{ !cancelled() && steps.windows-tools.outcome == 'success' && matrix.runner == 'windows-2025' }}
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $sh = Join-Path $env:ProgramFiles 'Git/usr/bin/sh.exe'
+          & $sh -c 'uname -sm; printf "Git Bash PROCESSOR_ARCHITECTURE=%s\n" "$PROCESSOR_ARCHITECTURE"; PATH=/usr/bin:/bin:/run/current-system/sw/bin; for tool in curl wget sha256sum shasum; do command -v "$tool" || echo "$tool unavailable"; done'
+          & $sh -c 'PATH=/usr/bin:/bin:/run/current-system/sw/bin; if command -v curl >/dev/null; then curl --version; fi; if command -v sha256sum >/dev/null; then sha256sum --version; fi'
+          python $env:FIXTURE $env:LAUNCHERS --mode git-bash --x64-exe (Join-Path $env:TEMP 'engine-x64.exe') --shell $sh --timers
+
+      - name: CMD and Git Bash shared cache
+        if: ${{ !cancelled() && steps.windows-tools.outcome == 'success' && matrix.runner == 'windows-2025' }}
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $sh = Join-Path $env:ProgramFiles 'Git/usr/bin/sh.exe'
+          python $env:FIXTURE $env:LAUNCHERS --mode cmd --x64-exe (Join-Path $env:TEMP 'engine-x64.exe') --shell $sh
+
+      - name: Record POSIX architecture and tools
+        id: posix-tools
+        if: runner.os != 'Windows'
+        shell: bash
+        timeout-minutes: 1
+        run: |
+          uname -smr
+          if [ "$RUNNER_OS" = macOS ]; then sw_vers; fi
+          if [ "$RUNNER_OS" = Linux ]; then cat /etc/os-release; fi
+          python3 -c 'import os, platform; cpu=platform.machine(); print(platform.python_version(), cpu); assert {"x86_64":"X64", "arm64":"ARM64", "aarch64":"ARM64"}[cpu] == os.environ["EXPECTED_ARCH"]'
+          /usr/bin/curl --version
+          if [ -x /usr/bin/sha256sum ]; then /usr/bin/sha256sum --version; else /usr/bin/shasum --version; fi
+          python3 "$FIXTURE" "$LAUNCHERS" --mode static
+
+      - name: Native POSIX curl with transfer timers
+        if: steps.posix-tools.outcome == 'success'
+        shell: bash
+        timeout-minutes: 4
+        run: python3 "$FIXTURE" "$LAUNCHERS" --mode posix --timers
+
+      - name: Native Linux Wget with transfer timers
+        if: ${{ !cancelled() && steps.posix-tools.outcome == 'success' && runner.os == 'Linux' }}
+        shell: bash
+        timeout-minutes: 4
+        run: |
+          wget --version
+          timeout --version
+          python3 "$FIXTURE" "$LAUNCHERS" --mode wget --timers
+
+      - name: Linux simulated mixed slots
+        if: ${{ !cancelled() && steps.posix-tools.outcome == 'success' && runner.os == 'Linux' }}
+        shell: bash
+        timeout-minutes: 2
+        run: python3 "$FIXTURE" "$LAUNCHERS" --mode mixed
+
+      - name: Native Linux final-path refusal
+        if: ${{ !cancelled() && steps.posix-tools.outcome == 'success' && runner.os == 'Linux' }}
+        shell: bash
+        timeout-minutes: 2
+        run: python3 "$FIXTURE" "$LAUNCHERS" --mode posthash

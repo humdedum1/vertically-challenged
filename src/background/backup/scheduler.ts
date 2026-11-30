@@ -239,6 +239,18 @@ export function requiredAccess(
   return { origins: [origin] };
 }
 
+/**
+ * The config a save writes and the grant to request first. Turning a schedule off needs no grant,
+ * so it still works after access was revoked. Throws on incomplete input.
+ */
+export function prepareSave(next: BackupConfig, passphrase: string, manual: boolean) {
+  const config = parseConfig({ ...next, passphrase });
+  return {
+    config,
+    access: manual || config.interval !== 'off' ? requiredAccess(config) : undefined,
+  };
+}
+
 export type Health = 'off' | 'ok' | 'failed' | 'stale';
 
 /** Whether the schedule is working: the last run failed, or none succeeded in 2.5 intervals. */
@@ -301,9 +313,11 @@ export async function runBackup(deps: SchedulerDeps, force = false): Promise<Bac
       }
     }
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'Backup failed';
     status = {
       ...prev,
-      error: err instanceof Error ? err.message : 'Backup failed',
+      // The retention prefix marks a kept upload (no retry), so other failures never start with it.
+      error: message.startsWith(RETENTION_ERROR_PREFIX) ? `Backup failed: ${message}` : message,
       skipped: false,
     };
   }

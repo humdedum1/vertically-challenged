@@ -1,7 +1,7 @@
 import { readBody } from './codec';
 import { BACKUP_FILE } from './retention';
 import { sha256Hex, signRequest } from './sigv4';
-import { davResources } from './webdav-properties';
+import { davResources, type ProvenEncoding } from './webdav-properties';
 
 export interface BackupTarget {
   put(name: string, bytes: Uint8Array): Promise<void>;
@@ -57,6 +57,35 @@ const basicAuth = ({ user, password }: Pick<WebDavConfig, 'user' | 'password'>) 
 
 type Auth = ReturnType<typeof basicAuth>;
 
+// RFC 9110 §8.3.1 media type, limited to the XML types of RFC 7303; parameters are name=value,
+// the value a token or a quoted string. A combined duplicate header has a comma and fails.
+const token = "[!#$%&'*+.^_`|~\\w-]+";
+const parameter = `[\\t ]*;[\\t ]*(?:(${token})=(${token}|"(?:[\\t !#-\\[\\]-~\\x80-\\xff]|\\\\[\\t -~\\x80-\\xff])*"))?`;
+const xmlMediaType = new RegExp(
+  `^(?:application|text)/(?:${token}\\+)?xml((?:${parameter})*)[\\t ]*$`,
+  'i',
+);
+
+/**
+ * The encoding a depth-zero answer is proven to use (RFC 7303 §3.2, XML 1.0 §4.3.3): an XML media
+ * type whose single optional charset names exactly what the bytes were decoded as. UTF-16 needs
+ * its BOM and the plain `utf-16` label. Anything else is no proof; the declaration is checked later.
+ */
+function provenEncoding(decodedAs: string, contentType: string | null): ProvenEncoding {
+  const params = xmlMediaType.exec(contentType ?? '')?.[1];
+  if (params === undefined) return;
+  const bytes = decodedAs === 'utf-8' ? 'utf-8' : 'utf-16';
+  const [charset = bytes, ...more] = [...params.matchAll(new RegExp(parameter, 'g'))]
+    .filter(([, name]) => name?.toLowerCase() === 'charset')
+    .map(([, , value = '']) =>
+      value
+        .replace(/^"(.*)"$/, '$1')
+        .replace(/\\(.)/g, '$1')
+        .toLowerCase(),
+    );
+  return !more.length && charset === bytes ? bytes : undefined;
+}
+
 async function propfind(
   f: Fetch,
   url: string,
@@ -70,11 +99,18 @@ async function propfind(
     headers: { ...auth, Depth: depth, 'Content-Type': 'application/xml' },
     body: `<propfind xmlns="DAV:"><prop>${props}</prop></propfind>`,
   });
-  if (depth === '0' && res.status === 404) return [];
+  if (depth === '0' && res.status === 404) return;
   await ok(res, what);
   if (res.status !== 207) return [];
   try {
-    return davResources(new TextDecoder('utf-8', { fatal: true }).decode(await readBody(res)));
+    const bytes = await readBody(res);
+    // XML allows UTF-16 only with a byte order mark; anything else must be valid UTF-8.
+    const bom = (bytes[0] ?? 0) * 256 + (bytes[1] ?? 0);
+    const encoding = bom === 0xfeff ? 'utf-16be' : bom === 0xfffe ? 'utf-16le' : 'utf-8';
+    return davResources(
+      new TextDecoder(encoding, { fatal: true }).decode(bytes),
+      provenEncoding(encoding, res.headers.get('Content-Type')),
+    );
   } catch {
     throw new Error(`${what} could not be read`);
   }
@@ -90,6 +126,37 @@ function davPath(href: string, base: URL): string[] | undefined {
   } catch {}
 }
 
+/**
+ * RFC 3986 §6.2.2 form of an absolute path, or undefined when it is not a plain one. Reserved
+ * escapes stay distinct; unreserved escapes and escape case normalize. Raw non-ASCII is mapped
+ * as an IRI (UTF-8 escapes). Dot segments, queries and fragments (even empty) are refused.
+ */
+function exactPath(raw: string): string | undefined {
+  const path = raw.replace(/[\u0080-\u{10ffff}]+/gu, encodeURIComponent);
+  if (!/^\/(?!\/)(?:[\w\-.~!$&'()*+,;=:@/]|%[\da-fA-F]{2})*$/.test(path)) return;
+  const canonical = path.replace(/%([\da-fA-F]{2})/g, (_, hex: string) => {
+    const c = String.fromCharCode(Number.parseInt(hex, 16));
+    return /[A-Za-z\d\-._~]/.test(c) ? c : `%${hex.toUpperCase()}`;
+  });
+  if (!canonical.split('/').some((s) => s === '.' || s === '..')) return canonical;
+}
+
+/** Whether a DAV href names exactly `want` (or `want` plus a trailing slash), same origin. */
+function exactHref(href: string, want: URL): 'same' | 'slash' | undefined {
+  const absolute = /^(https?):\/\/([A-Za-z\d.\-:[\]]+)(\/.*)?$/i.exec(href);
+  if (absolute) {
+    try {
+      if (new URL(`${absolute[1]}://${absolute[2]}/`).origin !== want.origin) return;
+    } catch {
+      return;
+    }
+  } else if (/^[A-Za-z][\w+.-]*:/.test(href)) return;
+  const got = exactPath(absolute ? (absolute[3] ?? '') : href);
+  const path = exactPath(want.pathname);
+  if (!got || !path) return;
+  return got === path ? 'same' : got === `${path}/` ? 'slash' : undefined;
+}
+
 const samePath = (a: string[], b: string[]) =>
   a.length === b.length && a.every((part, index) => part === b[index]);
 
@@ -99,8 +166,8 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
   const base = c.url.replace(/\/+$/, '');
   const auth = basicAuth(c);
   const file = (name: string) => `${base}/${encodeURIComponent(name)}`;
-  async function classifiedFiles(url: string, depth: '0' | '1') {
-    const resources = await propfind(f, url, auth, depth, 'WebDAV listing');
+  async function classifiedFiles() {
+    const resources = (await propfind(f, base, auth, '1', 'WebDAV listing')) ?? [];
     const folder = new URL(`${base}/`);
     const parent = davPath(folder.href, folder)?.slice(0, -1);
     const candidates = new Map<string, boolean>();
@@ -126,7 +193,6 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     }
     // An incomplete listing can still provide verified backups.
     if (
-      depth === '1' &&
       (incomplete || (!folderSeen && candidates.size === 0)) &&
       ![...candidates].some(([name, file]) => file && BACKUP_FILE.test(name))
     ) {
@@ -151,13 +217,43 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       await ok(res, 'WebDAV upload');
     },
     async list() {
-      return [...(await classifiedFiles(base, '1'))].flatMap(([name, file]) =>
-        file ? [name] : [],
-      );
+      return [...(await classifiedFiles())].flatMap(([name, file]) => (file ? [name] : []));
     },
     async delete(name) {
-      if (!BACKUP_FILE.test(name) || !(await classifiedFiles(file(name), '0')).get(name)) return;
-      await ok(await f(file(name), { method: 'DELETE', headers: auth }), 'WebDAV delete');
+      if (!BACKUP_FILE.test(name)) return;
+      const url = new URL(file(name));
+      // A redirect would move the check or the DELETE to a resource the ETag never described.
+      const direct: Fetch = async (u, init) => {
+        const res = await f(u, { ...init, redirect: 'manual' });
+        if (
+          res.type === 'opaqueredirect' ||
+          res.redirected ||
+          (res.status >= 300 && res.status < 400)
+        )
+          throw new Error(
+            'WebDAV cleanup refused a redirect. Use the server’s direct folder address.',
+          );
+        return res;
+      };
+      const props = '<resourcetype/><getetag/>';
+      const resources = await propfind(direct, url.href, auth, '0', 'WebDAV listing', props);
+      if (!resources) return; // Already gone (404).
+      // Exactly one unambiguous response, for exactly the requested resource.
+      const [r] = resources;
+      const match = r && exactHref(r.strictHref, url);
+      if (resources.length !== 1 || !r?.unambiguous || !match)
+        throw new Error('WebDAV listing could not be read');
+      if (r.collection) return; // A verified collection is never ours to delete.
+      if (!r.file || match === 'slash') throw new Error('WebDAV listing could not be read');
+      // If-Match binds the DELETE to the file checked above: a resource replaced since then
+      // (for example by a collection, which DELETE would remove recursively) fails with 412.
+      // This holds only on servers that enforce If-Match; OxiCloud does not, so it never prunes.
+      if (!/^"[\x21\x23-\x7e]*"$/.test(r.etag))
+        throw new Error('WebDAV delete skipped: the server gave no strong ETag for the backup');
+      await ok(
+        await direct(url.href, { method: 'DELETE', headers: { ...auth, 'If-Match': r.etag } }),
+        'WebDAV delete',
+      );
     },
     async get(name) {
       const res = await ok(
@@ -226,14 +322,15 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
   };
   async function verifyLayout() {
     async function collection(at: URL, prop: string) {
-      const resources = await propfind(
-        send,
-        at.href,
-        auth,
-        '0',
-        'OxiCloud drive layout check',
-        `<resourcetype/>${prop}`,
-      );
+      const resources =
+        (await propfind(
+          send,
+          at.href,
+          auth,
+          '0',
+          'OxiCloud drive layout check',
+          `<resourcetype/>${prop}`,
+        )) ?? [];
       const path = davPath(at.href, at)?.slice(0, -1);
       const matches = resources.filter(({ href }) => {
         const actual = davPath(href, at);
@@ -253,7 +350,9 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
       throw new Error('Choose a folder inside the OxiCloud personal drive, below its root.');
   }
   let layout: Promise<void> | undefined;
-  return webdavTarget({ ...c, url }, async (u, init) => {
+  // No delete, so no automatic retention: OxiCloud's DELETE ignores If-Match (v0.10.1), so a
+  // conditional delete cannot be bound to the checked file. Old copies are removed by hand.
+  const { delete: _unsafe, ...target } = webdavTarget({ ...c, url }, async (u, init) => {
     layout ??= verifyLayout().catch((error) => {
       layout = undefined;
       throw error;
@@ -261,6 +360,7 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
     await layout;
     return send(u, init);
   });
+  return target;
 }
 
 export function s3Target(

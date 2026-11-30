@@ -7,7 +7,7 @@ import {
   DEFAULT_CONFIG,
   type Interval,
   parseConfig,
-  requiredAccess,
+  prepareSave,
   STATUS_KEY,
   type TargetKind,
 } from '../../../background/backup/scheduler';
@@ -54,11 +54,11 @@ async function save(next: BackupConfig, manual = false): Promise<void> {
   error = '';
   saved = false;
   try {
-    if (manual || next.interval !== 'off' || next.target !== 'downloads') {
-      if (!(await browser.permissions.request(requiredAccess(next) as never)))
-        throw new Error('Permission was not granted, so nothing was saved');
-    }
-    await browser.storage.local.set({ [CONFIG_KEY]: parseConfig({ ...next, passphrase }) });
+    // Synchronous up to the request, so the click still authorizes the prompt.
+    const { config, access } = prepareSave(next, passphrase, manual);
+    if (access && !(await browser.permissions.request(access as never)))
+      throw new Error('Permission was not granted, so nothing was saved');
+    await browser.storage.local.set({ [CONFIG_KEY]: config });
     saved = true;
   } catch (err) {
     error = err instanceof Error ? err.message : 'Couldn’t save the backup settings';
@@ -204,12 +204,24 @@ const remote = $derived(cfg.target !== 'downloads');
       <option value="weekly">Weekly</option>
     </Select>
   </Field>
-  {#if remote}
+  {#if cfg.target === 'oxicloud'}
+    <p class="hint">
+      OxiCloud keeps every copy: old backups are never deleted automatically. Remove them in
+      OxiCloud when you no longer need them.
+    </p>
+  {:else if remote}
     <Field label="Copies to keep" for="vc-backup-keep">
       <Select id="vc-backup-keep" value={String(cfg.keep)} onchange={(v) => (cfg.keep = Number(v))}>
         {#each [3, 7, 14, 30] as n}<option value={String(n)}>{n}</option>{/each}
       </Select>
     </Field>
+    {#if cfg.target === 'webdav'}
+      <p class="hint">
+        Deleting old copies needs a server that enforces <span class="nowrap">If-Match</span> on DELETE. A server that ignores
+        it can delete a changed or replaced item without warning. For OxiCloud, choose the OxiCloud
+        target and remove old copies yourself.
+      </p>
+    {/if}
   {/if}
 
   {#if insecure}
@@ -223,8 +235,14 @@ const remote = $derived(cfg.target !== 'downloads');
     <p class="hint">
       {#if remote}
         Only the server you choose is contacted; the browser asks permission for that address
-        alone. Copies beyond the number to keep are deleted from that folder (only files named
-        vc-backup-….vcb). Without a passphrase the server can read every saved URL.
+        alone.
+        {#if cfg.target === 'oxicloud'}
+          Old copies stay on the server until you delete them.
+        {:else}
+          Copies beyond the number to keep are deleted from that folder (only files named
+          vc-backup-….vcb).
+        {/if}
+        Without a passphrase the server can read every saved URL.
       {:else}
         Saved to Downloads/Vertically Challenged Backups. Browsers can’t delete old files for you.
       {/if}
@@ -249,6 +267,7 @@ const remote = $derived(cfg.target !== 'downloads');
   .hint, .error { margin: 0; font-size: calc(var(--font-size) - 1px); color: var(--mOnSurfaceVariant); }
   .error { color: var(--mError); }
   .error:empty { display: none; }
+  .nowrap { white-space: nowrap; }
   .how summary { cursor: pointer; font-size: calc(var(--font-size) - 1px); color: var(--mOnSurfaceVariant); }
   .how p { margin-top: 6px; }
 </style>

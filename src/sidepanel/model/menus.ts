@@ -555,7 +555,7 @@ export function essentialMenu(c: EssentialMenuContext): MenuItem[] {
       type: 'item',
       label: 'Close tab',
       danger: true,
-      // Closing for real (tile and tab); the close button and shortcut only suspend.
+      // Chromium keeps the saved row dormant. The close button and shortcut only suspend.
       disabled: tab === null,
       onselect: () => c.send({ type: 'pinRemove', windowId, itemId, mode: 'close' }),
     },

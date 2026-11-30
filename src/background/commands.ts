@@ -4,10 +4,11 @@ import type { MoveTarget, PanelMessage, PinMessage } from '../shared/protocol';
 import { saveSummary } from '../shared/sessions';
 import type { GroupColor, GroupInfo, TabInfo } from '../shared/types';
 import { planGroupMove, planMoves } from './move-plan';
+import type { ConfirmClose } from './pins/pin-manager';
 import type { SessionLayouts } from './sessions';
 import { deleteSession, renameSession, restoreSession, saveSession } from './sessions';
 import { deleteSnoozed, snoozeTabs, wakeNow } from './snooze';
-import { duplicateTabIds, sortMoves } from './tab-tools';
+import { duplicateTabIds, isMissingTabError, sortMoves } from './tab-tools';
 
 export interface CommandDeps {
   /** Store contents for windows, in strip order. */
@@ -23,6 +24,7 @@ export interface CommandDeps {
 
 export interface ChromeApi {
   tabs: {
+    get(id: number): Promise<unknown>;
     query(q: { windowId: number }): Promise<{ id?: number; pinned: boolean; active: boolean }[]>;
     update(id: number, p: { active?: boolean; pinned?: boolean; url?: string }): Promise<unknown>;
     move(id: number, p: { windowId: number; index: number }): Promise<unknown>;
@@ -312,7 +314,13 @@ export async function runCommand(
 /** Choose a loaded survivor before Chrome can activate an unloaded neighbour. */
 export async function closeTabs(
   requested: number[],
-  selection?: { incognito: boolean; beforeRemove(tabs: Browser.tabs.Tab[]): Promise<void> },
+  selection?: {
+    incognito: boolean;
+    remove(
+      tabs: Browser.tabs.Tab[],
+      close: (confirm?: ConfirmClose) => Promise<void>,
+    ): Promise<void>;
+  },
 ): Promise<void> {
   // A tab may close after the panel chose it; the rest of the batch still closes.
   const found = await Promise.all(
@@ -340,26 +348,33 @@ export async function closeTabs(
       .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0];
     if (next?.id !== undefined) await browser.tabs.update(next.id, { active: true });
   }
-  await selection?.beforeRemove(tabs);
-  try {
-    await browser.tabs.remove(tabIds);
-  } catch (err) {
-    if (!isMissingTabError(err)) throw err;
-    // A rejected bulk removal may already have closed some tabs.
-    await Promise.all(
-      tabIds.map((id) =>
-        browser.tabs.remove(id).catch((err) => {
+  const remove = async (confirm?: ConfirmClose) => {
+    try {
+      await browser.tabs.remove(tabIds);
+    } catch (err) {
+      if (!isMissingTabError(err)) throw err;
+      // A rejected Chromium batch may already have closed some tabs.
+      const removals = tabIds.map(async (id) => {
+        try {
+          await browser.tabs.remove(id);
+        } catch (err) {
           if (!isMissingTabError(err)) throw err;
-        }),
-      ),
-    );
-  }
-}
-
-function isMissingTabError(err: unknown): boolean {
-  return (
-    err instanceof Error && /^(?:No tab with id: \d+\.|Invalid tab ID: \d+)$/.test(err.message)
-  );
+          return;
+        }
+        await confirm?.([id]);
+      });
+      try {
+        await Promise.all(removals);
+      } catch (err) {
+        if (selection) await Promise.allSettled(removals);
+        throw err;
+      }
+      return;
+    }
+    await confirm?.(tabIds);
+  };
+  if (selection) await selection.remove(tabs, remove);
+  else await remove();
 }
 
 /** An accepted API call can be a silent no-op; allow one retry only if no load was reported. */

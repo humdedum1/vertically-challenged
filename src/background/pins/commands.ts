@@ -17,6 +17,7 @@ import type { PinMessage } from '../../shared/protocol';
 import type { TabInfo } from '../../shared/types';
 import { type CommandDeps, closeTabs } from '../commands';
 import { canDiscardManually } from '../suspend/eligibility';
+import { isMissingTabError } from '../tab-tools';
 import { createFolder, deleteFolder, moveNode, removeItem, updateFolder } from './ops';
 import type { PinManager } from './pin-manager';
 
@@ -44,9 +45,29 @@ export async function runPinCommand(
       await closeItems(msg.windowId, msg.itemIds, pins, deps);
       return null;
     case 'pinCloseSelection':
-      if (incognito !== null) await closeSelection(msg.tabIds, incognito, pins);
+      if (incognito !== null) await closeSelection(msg.tabIds, incognito, pins, deps);
       return null;
     case 'pinRemove': {
+      if (msg.mode === 'close') {
+        await pins.removeAfterClose(
+          () => {
+            const item = itemOf(pins, msg.windowId, msg.itemId);
+            return item ? [{ windowId: msg.windowId, item }] : [];
+          },
+          async (ids, confirm) => {
+            if (ids.length === 0) return;
+            try {
+              await deps.chrome.tabs.remove(ids);
+            } catch (err) {
+              if (!isMissingTabError(err)) throw err;
+              return;
+            }
+            await confirm?.(ids);
+          },
+          (id) => tabIsGone(id, deps),
+        );
+        return null;
+      }
       const it = itemOf(pins, msg.windowId, msg.itemId);
       if (!it) return null;
       const tabId = it.tabId;
@@ -57,8 +78,7 @@ export async function runPinCommand(
       if (tabId === null) return null;
       try {
         // Chrome puts an unpinned tab at the start of the unpinned area.
-        if (msg.mode === 'unpin') await deps.chrome.tabs.update(tabId, { pinned: false });
-        else await deps.chrome.tabs.remove([tabId]);
+        await deps.chrome.tabs.update(tabId, { pinned: false });
       } catch (err) {
         await pins.dropPending([tabId]);
         throw err;
@@ -164,7 +184,10 @@ export async function runPinCommand(
   }
 }
 
-/** Reads outside the manager's queue: a command acts on what the panel showed. */
+function tabIsGone(id: number, deps: CommandDeps): Promise<boolean> {
+  return deps.chrome.tabs.get(id).then(() => false, isMissingTabError);
+}
+
 function itemOf(pins: PinManager, windowId: number, itemId: string): PinItem | null {
   const hit = findNode(pins.layoutOf(windowId), itemId);
   return hit?.node.kind === 'item' ? hit.node : null;
@@ -247,37 +270,22 @@ async function closeSelection(
   tabIds: number[],
   incognito: boolean,
   pins: PinManager,
+  deps: CommandDeps,
 ): Promise<void> {
-  const pending: number[] = [];
-  try {
-    await closeTabs(tabIds, {
-      incognito,
-      async beforeRemove(tabs) {
-        const byWindow = new Map<number, Set<number>>();
-        for (const t of tabs) {
-          if (!t.pinned || t.id === undefined) continue;
-          const selected = byWindow.get(t.windowId) ?? new Set<number>();
-          selected.add(t.id);
-          byWindow.set(t.windowId, selected);
-        }
-        for (const [windowId, selected] of byWindow) {
-          await pins.mutate(windowId, (layout) => {
-            for (const item of flattenItems(layout)) {
-              if (item.tabId === null || !selected.has(item.tabId)) continue;
-              // Keep the live tab from being adopted again before the batch removes it.
-              pins.expectGone([item.tabId]);
-              pending.push(item.tabId);
-              layout = removeItem(layout, item.id);
-            }
-            return layout;
-          });
-        }
-      },
-    });
-  } catch (err) {
-    if (pending.length) await pins.dropPending(pending);
-    throw err;
-  }
+  await closeTabs(tabIds, {
+    incognito,
+    remove(tabs, close) {
+      const selected = new Set<number>();
+      for (const t of tabs) {
+        if (t.pinned && t.id !== undefined) selected.add(t.id);
+      }
+      return pins.removeAfterClose(
+        () => pins.selectedPins(selected, incognito),
+        (_ids, confirm) => close(confirm),
+        (id) => tabIsGone(id, deps),
+      );
+    },
+  });
 }
 
 async function clearTabs(windowId: number, deps: CommandDeps): Promise<string> {

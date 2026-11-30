@@ -2,9 +2,10 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import type { Browser } from 'wxt/browser';
 import { type CommandDeps, runCommand } from '../src/background/commands';
 import { runPinCommand } from '../src/background/pins/commands';
+import { removeItem } from '../src/background/pins/ops';
 import type { PinManager } from '../src/background/pins/pin-manager';
 import { toTabInfo } from '../src/background/to-tab-info';
-import { emptyLayout, flattenItems, type WindowLayout } from '../src/shared/layout';
+import { emptyLayout, flattenItems, type PinItem, type WindowLayout } from '../src/shared/layout';
 import { isPinMessage, type PanelMessage, parsePanelMessage } from '../src/shared/protocol';
 import { pinMenu } from '../src/sidepanel/model/menus';
 import { tab } from './helpers';
@@ -154,8 +155,19 @@ it('hands off from an active selected pin to a loaded survivor before any select
   const kept = tab(10, { pinned: true, lastAccessed: 20, windowId: 2 });
   const unloaded = tab(11, { discarded: true, lastAccessed: 45, windowId: 2 });
   const live = [active, selected, survivor, kept, unloaded];
-  api.tabs.get.mockImplementation(async (id) => live.find((t) => t.id === id));
+  api.tabs.get.mockImplementation(async (id) => {
+    const found = live.find((t) => t.id === id);
+    if (!found) throw new Error(`No tab with id: ${id}.`);
+    return found;
+  });
   api.tabs.query.mockResolvedValue(live);
+  api.tabs.remove.mockImplementation(async (ids: number[]) => {
+    for (const id of ids)
+      live.splice(
+        live.findIndex((t) => t.id === id),
+        1,
+      );
+  });
   const item = {
     kind: 'item' as const,
     id: 'iaaaaaaaaaa',
@@ -172,13 +184,27 @@ it('hands off from an active selected pin to a loaded survivor before any select
       { ...item, id: 'icccccccccc', tabId: null },
     ],
   };
+  const forget = vi.fn((_windowId: number, removed: PinItem) => {
+    layout = removeItem(layout, removed.id);
+  });
   const pins = {
     loaded: Promise.resolve(),
-    layoutOf: () => layout,
-    expectGone: vi.fn(),
-    mutate: vi.fn(async (_windowId: number, mutate: (l: WindowLayout) => WindowLayout) => {
-      layout = mutate(layout);
-    }),
+    selectedPins: (ids: ReadonlySet<number>) =>
+      flattenItems(layout)
+        .filter((i) => i.tabId !== null && ids.has(i.tabId))
+        .map((item) => ({ windowId: 2, item })),
+    removeAfterClose: async (
+      ...[select, close, isGone]: Parameters<PinManager['removeAfterClose']>
+    ) => {
+      const rows = select();
+      await close([], async (ids) => {
+        for (const { windowId, item } of rows) {
+          if (item.tabId !== null && ids.includes(item.tabId) && (await isGone(item.tabId))) {
+            forget(windowId, item);
+          }
+        }
+      });
+    },
   } as unknown as PinManager;
   const deps = { chrome: api } as unknown as CommandDeps;
   const messages: PanelMessage[] = [];
@@ -211,7 +237,7 @@ it('hands off from an active selected pin to a loaded survivor before any select
     api.tabs.remove.mock.invocationCallOrder[0] ?? 0,
   );
   expect(api.tabs.remove).toHaveBeenCalledWith([active.id, selected.id]);
-  expect(pins.mutate).toHaveBeenCalledWith(2, expect.any(Function));
+  expect(forget).toHaveBeenCalledExactlyOnceWith(2, item);
   expect(flattenItems(layout).map((i) => i.id)).toEqual(['ibbbbbbbbbb', 'icccccccccc']);
 });
 
@@ -219,7 +245,7 @@ it.each([false, true])(
   'refuses a selection naming a live tab of the other window kind (%s)',
   async (incognito) => {
     api.tabs.get.mockImplementation(async (id) => tab(id, { incognito: id === 2 }));
-    const pins = { loaded: Promise.resolve(), mutate: vi.fn() } as unknown as PinManager;
+    const pins = { loaded: Promise.resolve(), removeAfterClose: vi.fn() } as unknown as PinManager;
     await expect(
       runPinCommand(
         { type: 'pinCloseSelection', tabIds: [1, 2] },
@@ -230,7 +256,7 @@ it.each([false, true])(
     ).rejects.toThrow('normal and incognito');
     expect(api.tabs.update).not.toHaveBeenCalled();
     expect(api.tabs.remove).not.toHaveBeenCalled();
-    expect(pins.mutate).not.toHaveBeenCalled();
+    expect(pins.removeAfterClose).not.toHaveBeenCalled();
   },
 );
 

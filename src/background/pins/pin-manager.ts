@@ -4,6 +4,7 @@
  * against the TabStore, persists the result and pushes it to the panels.
  */
 import type { Browser } from 'wxt/browser';
+import { FIREFOX } from '../../shared/browser-urls';
 import {
   emptyLayout,
   type FolderIcon,
@@ -131,6 +132,14 @@ interface Settled {
   timer: ReturnType<typeof setTimeout>;
 }
 
+export type ConfirmClose = (tabIds: number[]) => Promise<void>;
+
+interface ClosingPin {
+  itemId: string;
+  incognito: boolean;
+  setupId?: string;
+}
+
 export class PinManager {
   /** Storage read and restart matching done; every other operation queues behind it. */
   readonly loaded: Promise<void>;
@@ -182,6 +191,8 @@ export class PinManager {
     number,
     { windowId: number | null; timer: ReturnType<typeof setTimeout> }
   >();
+  /** Firefox rows waiting for the current native close to report back. */
+  private readonly closingPins = new Map<number, ClosingPin>();
   /** Dormant items whose tab is being created; a second open of the same item is dropped. */
   private readonly opening = new Set<string>();
 
@@ -720,6 +731,7 @@ export class PinManager {
         );
         changed.add(w);
       }
+      this.closingPins.delete(removed);
       const p = this.pending.get(removed);
       if (p) {
         this.pending.delete(removed);
@@ -785,6 +797,109 @@ export class PinManager {
   }
 
   // --- Panel commands that need the queue -------------------------------------------------
+
+  /** The selected live pins may have moved since the browser close preflight. */
+  selectedPins(
+    tabIds: ReadonlySet<number>,
+    incognito: boolean,
+  ): { windowId: number; item: PinItem }[] {
+    const rows: { windowId: number; item: PinItem }[] = [];
+    for (const windowId of this.bindings.keys()) {
+      const l = this.boundLayout(windowId);
+      if (!l || l.incognito !== incognito) continue;
+      for (const item of flattenItems(l)) {
+        if (item.tabId !== null && tabIds.has(item.tabId)) rows.push({ windowId, item });
+      }
+    }
+    return rows;
+  }
+
+  /** Starts the native close outside the queue, after capturing the selected rows. */
+  async removeAfterClose(
+    select: () => { windowId: number; item: PinItem }[],
+    close: (tabIds: number[], confirm?: ConfirmClose) => Promise<void>,
+    isGone: (tabId: number) => Promise<boolean>,
+  ): Promise<void> {
+    const requests = await this.exclusive(() => {
+      const requests = new Map<number, ClosingPin>();
+      for (const { windowId, item } of select()) {
+        const l = this.boundLayout(windowId);
+        if (!l || this.closed.has(windowId)) continue;
+        if (item.tabId === null) {
+          this.edit(windowId, (layout) => removeItem(layout, item.id));
+          continue;
+        }
+        if (requests.has(item.tabId)) continue;
+        const pin = { itemId: item.id, incognito: l.incognito };
+        requests.set(item.tabId, pin);
+        if (FIREFOX) this.closingPins.set(item.tabId, pin);
+      }
+      return requests;
+    });
+    // Chromium can fulfill tabs.remove after Stay when a later close destroys the tab.
+    // Its completion has no close provenance, so ordinary reconciliation keeps the row.
+    if (!FIREFOX) return close([...requests.keys()]);
+
+    try {
+      await close([...requests.keys()], async (ids) => {
+        await Promise.all(
+          ids.map(async (id) => {
+            const pin = requests.get(id);
+            if (!pin || this.closingPins.get(id) !== pin || !(await isGone(id))) return;
+            await this.exclusive(() => {
+              if (this.closingPins.get(id) === pin) this.forgetClosedPin(id, pin);
+            });
+          }),
+        );
+      });
+    } finally {
+      await this.exclusive(() => {
+        const released = new Set<number>();
+        for (const [id, pin] of requests) {
+          if (this.closingPins.get(id) !== pin) continue;
+          this.closingPins.delete(id);
+          if (!this.deps.store.get(id)) released.add(id);
+        }
+        if (released.size === 0) return;
+        const windows = [...this.bindings].flatMap(([windowId, layoutId]) => {
+          const l = this.layouts.get(layoutId);
+          return l &&
+            flattenItems(l).some((item) => item.tabId !== null && released.has(item.tabId))
+            ? [windowId]
+            : [];
+        });
+        this.publish(this.pass(windows, 0, null));
+      });
+    }
+  }
+
+  private forgetClosedPin(tabId: number, pin: ClosingPin): void {
+    this.closingPins.delete(tabId);
+    // Find the original binding even if a drag moved it into another window.
+    for (const [windowId, layoutId] of this.bindings) {
+      const l = this.layouts.get(layoutId);
+      if (!l || l.incognito !== pin.incognito || !hasPin(l, pin.itemId, tabId)) continue;
+      const remove = (layout: WindowLayout) => removeItem(layout, pin.itemId);
+      if (this.closed.has(windowId)) {
+        this.layouts.set(layoutId, remove(l));
+        this.markDirty(l.incognito);
+      } else {
+        // The TabStore may still show the tab until its next flush.
+        this.expectGone([tabId]);
+        this.edit(windowId, remove);
+      }
+      return;
+    }
+    // The last-tab close can unbind its window before native close is confirmed.
+    if (!pin.setupId) return;
+    const setup = this.setupLayout(pin.setupId);
+    if (!setup || !hasPin(setup, pin.itemId, null)) return;
+    const next = removeItem(setup, pin.itemId);
+    if (isEmptyLayout(next)) this.layouts.delete(setup.id);
+    else this.layouts.set(setup.id, next);
+    this.markDirty(false);
+    this.publishSetups();
+  }
 
   /**
    * Re-creates a dormant item's tab at its home URL. The create and the binding happen in
@@ -1205,6 +1320,20 @@ export class PinManager {
     const resumed = this.resume.delete(windowId);
     const settling = this.settlePending(windowId);
     const pending = new Map([...this.pending].map(([id, p]) => [id, p.windowId]));
+    // A flush can see the tab vanish before the close result. Preserve its identity
+    // during that gap, while normal reconciliation still handles live pin moves.
+    if (this.closingPins.size) {
+      for (const { id, tabId } of flattenItems(layout)) {
+        if (
+          tabId !== null &&
+          !store.get(tabId) &&
+          !pending.has(tabId) &&
+          this.closingPins.get(tabId)?.itemId === id
+        ) {
+          pending.set(tabId, windowId);
+        }
+      }
+    }
     const r = reconcile(layout, windowId, tabs, store, {
       inFlight: own || staleness !== 'none' || resumed || moving || settling,
       pending,
@@ -1375,6 +1504,13 @@ export class PinManager {
       this.layouts.delete(id);
       return;
     }
+    if (this.closingPins.size) {
+      for (const item of flattenItems(l)) {
+        if (item.tabId === null) continue;
+        const pin = this.closingPins.get(item.tabId);
+        if (pin?.itemId === item.id && !pin.incognito) pin.setupId = id;
+      }
+    }
     this.layouts.set(
       id,
       withTabIds(l, () => null),
@@ -1499,4 +1635,9 @@ function countFolders(nodes: readonly PinNode[]): number {
 
 function setupName(l: WindowLayout): string {
   return l.name ?? (flattenItems(l)[0]?.title || 'Untitled setup');
+}
+
+function hasPin(layout: WindowLayout, itemId: string, tabId: number | null): boolean {
+  const node = findNode(layout, itemId)?.node;
+  return node?.kind === 'item' && node.tabId === tabId;
 }

@@ -15,6 +15,22 @@ import type { PinMessage } from '../src/shared/protocol';
 import type { TabInfo, WindowInfo } from '../src/shared/types';
 import { tab } from './helpers';
 
+const browserTabs = vi.hoisted(() => ({
+  get: vi.fn(),
+  query: vi.fn(),
+  update: vi.fn(),
+  remove: vi.fn(),
+}));
+vi.mock('wxt/browser', () => ({ browser: { tabs: browserTabs } }));
+
+const platform = vi.hoisted(() => ({ firefox: true }));
+vi.mock('../src/shared/browser-urls', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/shared/browser-urls')>()),
+  get FIREFOX() {
+    return platform.firefox;
+  },
+}));
+
 const ID = (n: number) => `l${String(n).padStart(10, '0')}`;
 const IT = (c: string) => `i${c.repeat(10)}`;
 const FO = (c: string) => `f${c.repeat(10)}`;
@@ -67,7 +83,7 @@ function sim(opts: {
       const i = list.findIndex((t) => t.id === id);
       if (i >= 0) return { w, list, i, t: list[i] as TabInfo };
     }
-    throw new Error(`No tab with id ${id}`);
+    throw new Error(`No tab with id: ${id}.`);
   };
   const pinnedEnd = (list: TabInfo[]) => list.filter((t) => t.pinned).length;
   const place = (w: number, t: TabInfo, index: number) => {
@@ -81,6 +97,9 @@ function sim(opts: {
 
   const api: CommandDeps['chrome'] = {
     tabs: {
+      async get(id) {
+        return { ...find(id).t };
+      },
       async query(q) {
         return (tabs.get(q.windowId) ?? []).map((t) => ({ ...t }));
       },
@@ -381,6 +400,165 @@ describe('pinClose', () => {
   });
 });
 
+describe('pinCloseSelection', () => {
+  it('keeps bulk survivors and reconciles an ambiguous Chromium removal while native close is pending', async () => {
+    const s = sim({
+      windows: {
+        1: [pinned(2, 1, 'https://b.com/'), pinned(6, 1, 'https://f.com/'), tab(7)],
+        2: [tab(8, { active: true })],
+      },
+      layouts: [
+        layout(1, {
+          pinned: [item(IT('b'), 'https://b.com/home', 2), item(IT('f'), 'https://f.com/home', 6)],
+        }),
+      ],
+      bindings: [{ windowId: 1, layoutId: ID(1) }],
+    });
+    await s.flush();
+    browserTabs.get.mockReset().mockImplementation(async (id: number) => {
+      const found = s.tabs.get(1)?.find((t) => t.id === id);
+      if (!found) throw new Error(`No tab with id: ${id}.`);
+      return { ...found };
+    });
+    browserTabs.query.mockImplementationOnce(async (q) => {
+      await s.deps.chrome.tabs.move(2, { windowId: 2, index: -1 });
+      await s.flush();
+      return s.deps.chrome.tabs.query(q);
+    });
+    browserTabs.update.mockImplementation(s.deps.chrome.tabs.update);
+    browserTabs.remove.mockReset().mockImplementation(() => new Promise(() => {}));
+    platform.firefox = false;
+    try {
+      void runPinCommand({ type: 'pinCloseSelection', tabIds: [2, 6] }, s.pins, s.deps, false);
+      await vi.advanceTimersByTimeAsync(200);
+    } finally {
+      platform.firefox = true;
+    }
+    expect(browserTabs.remove).toHaveBeenCalledWith([2, 6]);
+    expect(itemIn(s.pins.layoutOf(2), IT('b'))?.tabId).toBe(2);
+
+    void s.run({ type: 'renameWindow', windowId: 1, name: 'Still editable' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(s.pins.layoutOf(1).name).toBe('Still editable');
+    await s.deps.chrome.tabs.remove([2]);
+    await s.flush();
+    expect(itemIn(s.pins.layoutOf(2), IT('b'))?.tabId).toBeNull();
+    expect(s.pins.layoutOf(1).pinned).toEqual([
+      { ...item(IT('f'), 'https://f.com/home', 6), lastUrl: 'https://f.com/', title: 'T6' },
+    ]);
+  });
+
+  it.each([
+    'rejected bulk',
+    'partially completed bulk',
+    'partially completed retry',
+    'resolved partial bulk',
+  ])(
+    'removes only confirmed selected rows after a %s, preserving the MRU handoff',
+    async (scenario) => {
+      const s = sim({
+        windows: {
+          1: [
+            pinned(2, 1, 'https://b.com/current', { active: true, lastAccessed: 100 }),
+            pinned(6, 1, 'https://f.com/current', { lastAccessed: 90 }),
+            tab(7, { lastAccessed: 80 }),
+            tab(8, { lastAccessed: 20 }),
+            tab(9, { lastAccessed: 30 }),
+            tab(10, { lastAccessed: 50, discarded: true }),
+          ],
+          2: [pinned(11, 2, 'https://private.com/', { incognito: true })],
+        },
+        incognito: [2],
+        layouts: [
+          layout(1, {
+            pinned: [
+              {
+                kind: 'folder',
+                id: FO('x'),
+                name: 'X',
+                icon: 'folder',
+                collapsed: false,
+                children: [
+                  item(IT('b'), 'https://b.com/home', 2),
+                  item(IT('f'), 'https://f.com/home', 6),
+                ],
+              },
+              item(IT('c'), 'https://c.com/'),
+            ],
+          }),
+        ],
+        bindings: [{ windowId: 1, layoutId: ID(1) }],
+      });
+      await s.flush();
+      const privateLayout = s.pins.layoutOf(2);
+      const before = s.pins.layoutOf(1).pinned;
+      const folder = before[0];
+      if (folder?.kind !== 'folder') throw new Error('Missing fixture folder');
+      const err = new Error('Tabs cannot be edited right now');
+      const partial = scenario !== 'rejected bulk';
+      const retry = scenario === 'partially completed retry';
+      const resolved = scenario === 'resolved partial bulk';
+      let releaseRetry!: () => void;
+      const retryCanClose = new Promise<void>((resolve) => {
+        releaseRetry = resolve;
+      });
+      browserTabs.get.mockReset().mockImplementation(async (id: number) => {
+        const found = [...s.tabs.values()].flat().find((t) => t.id === id);
+        if (!found) throw new Error(`No tab with id: ${id}.`);
+        return { ...found };
+      });
+      browserTabs.query.mockImplementation(s.deps.chrome.tabs.query);
+      browserTabs.update.mockReset().mockImplementation(s.deps.chrome.tabs.update);
+      browserTabs.remove.mockReset().mockImplementation(async (ids: number | number[]) => {
+        if (Array.isArray(ids)) {
+          if (retry) {
+            await s.deps.chrome.tabs.remove([7]);
+            throw new Error('No tab with id: 7.');
+          }
+          if (partial) await s.deps.chrome.tabs.remove([2]);
+          if (resolved) return;
+          throw err;
+        }
+        if (ids === 7) throw new Error('No tab with id: 7.');
+        if (ids === 6) throw err;
+        await retryCanClose;
+        await s.deps.chrome.tabs.remove([ids]);
+      });
+
+      const run = runPinCommand(
+        { type: 'pinCloseSelection', tabIds: [2, 6, 7] },
+        s.pins,
+        s.deps,
+        false,
+      );
+      const outcome = resolved ? expect(run).resolves.toBeNull() : expect(run).rejects.toBe(err);
+      await vi.advanceTimersByTimeAsync(1);
+      releaseRetry();
+      await outcome;
+      await s.flush();
+
+      expect(browserTabs.update.mock.calls).toEqual([[9, { active: true }]]);
+      expect(browserTabs.update.mock.invocationCallOrder[0]).toBeLessThan(
+        browserTabs.remove.mock.invocationCallOrder[0] ?? 0,
+      );
+      expect(s.order(1).filter((id) => [2, 6].includes(id))).toEqual(partial ? [6] : [2, 6]);
+      expect(s.pins.layoutOf(1).pinned).toEqual([
+        {
+          ...folder,
+          children:
+            retry || resolved
+              ? folder.children.slice(1)
+              : partial
+                ? [{ ...folder.children[0], tabId: null }, ...folder.children.slice(1)]
+                : folder.children,
+        },
+        ...before.slice(1),
+      ]);
+      expect(s.pins.layoutOf(2)).toBe(privateLayout);
+    },
+  );
+});
+
 describe('pinRemove', () => {
   const two = () =>
     sim({
@@ -390,11 +568,24 @@ describe('pinRemove', () => {
           pinned(2, 1, 'https://b.com/'),
           tab(3, { active: true }),
         ],
+        2: [tab(4, { active: true })],
+        3: [pinned(5, 3, 'https://private.com/', { incognito: true })],
       },
+      incognito: [3],
       layouts: [
         layout(1, {
           essentials: [item(IT('a'), 'https://a.com/', 1)],
-          pinned: [item(IT('b'), 'https://b.com/', 2), item(IT('c'), 'https://c.com/')],
+          pinned: [
+            {
+              kind: 'folder',
+              id: FO('x'),
+              name: 'X',
+              icon: 'folder',
+              collapsed: false,
+              children: [item(IT('b'), 'https://b.com/home', 2)],
+            },
+            item(IT('c'), 'https://c.com/'),
+          ],
         }),
       ],
       bindings: [{ windowId: 1, layoutId: ID(1) }],
@@ -431,6 +622,284 @@ describe('pinRemove', () => {
       [IT('a'), 1],
       [IT('c'), null],
     ]);
+  });
+
+  it('removes the last closed pin from its saved setup when the window closes first', async () => {
+    const s = sim({
+      windows: { 1: [pinned(2, 1, 'https://b.com/')], 2: [tab(3, { active: true })] },
+      layouts: [
+        layout(1, {
+          name: 'Work',
+          pinned: [item(IT('b'), 'https://b.com/', 2), item(IT('c'), 'https://c.com/')],
+        }),
+      ],
+      bindings: [{ windowId: 1, layoutId: ID(1) }],
+    });
+    await s.flush();
+    const remove = s.deps.chrome.tabs.remove;
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(async (ids) => {
+      await remove(ids);
+      s.pins.onWindowClosing(1);
+      s.pins.onWindowRemoved(1);
+    });
+
+    await s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+
+    expect(s.pins.setups()).toMatchObject([{ id: ID(1), name: 'Work', itemCount: 1 }]);
+    const saved = (await s.pins.backupLayouts()).find((l) => l.id === ID(1));
+    expect(saved?.pinned).toEqual([item(IT('c'), 'https://c.com/')]);
+  });
+
+  it('keeps layout edits and reconcile live while native close never settles', async () => {
+    const s = two();
+    await s.flush();
+    const original = s.pins.layoutOf(1).pinned;
+    const remove = vi
+      .spyOn(s.deps.chrome.tabs, 'remove')
+      .mockImplementationOnce(() => new Promise(() => {}));
+    void s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(remove).toHaveBeenCalledWith([2]);
+
+    void s.run({ type: 'renameWindow', windowId: 1, name: 'Still editable' });
+    void s.run({ type: 'renameWindow', windowId: 2, name: 'Other window' });
+    s.tabs.get(1)?.push(pinned(6, 1, 'https://new-pin.com/'));
+    void s.flush();
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(s.pins.layoutOf(1).name).toBe('Still editable');
+    expect(s.pins.layoutOf(2).name).toBe('Other window');
+    expect(s.pins.layoutOf(1).pinned[0]).toEqual(original[0]);
+    expect(items(s.pins.layoutOf(1)).map(([, id]) => id)).toContain(6);
+  });
+
+  it('keeps the folder row when native close resolves without closing the tab', async () => {
+    const s = two();
+    await s.flush();
+    const original = s.pins.layoutOf(1).pinned;
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockResolvedValueOnce(undefined);
+
+    await s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+    await s.flush();
+
+    expect(s.order(1)).toContain(2);
+    expect(s.pins.layoutOf(1).pinned).toEqual(original);
+  });
+
+  it('confirms a later explicit close independently of an earlier attempt', async () => {
+    const s = two();
+    await s.flush();
+    const msg = { type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' } as const;
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(() => new Promise(() => {}));
+    void s.run(msg);
+    await vi.advanceTimersByTimeAsync(0);
+    await s.run(msg);
+    await s.flush();
+    expect(itemIn(s.pins.layoutOf(1), IT('b'))).toBeUndefined();
+  });
+
+  describe('ambiguous Chromium removal', () => {
+    beforeEach(() => {
+      platform.firefox = false;
+    });
+    afterEach(() => {
+      platform.firefox = true;
+    });
+
+    it.each([0, 30, 60_000])(
+      'keeps a dormant row when another close settles the original request after %i ms',
+      async (delay) => {
+        const s = two();
+        await s.flush();
+        const row = itemIn(s.pins.layoutOf(1), IT('b'));
+        const msg = { type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' } as const;
+        let settle!: () => void;
+        const remove = s.deps.chrome.tabs.remove;
+        const native = vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              settle = resolve;
+            }),
+        );
+        const closing = s.run(msg);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(native).toHaveBeenCalledWith([2]);
+        expect(itemIn(s.pins.layoutOf(1), IT('b'))).toEqual(row);
+        await s.run({ type: 'renameWindow', windowId: 1, name: 'Still editable' });
+        await vi.advanceTimersByTimeAsync(delay);
+
+        await remove([2]);
+        settle();
+        await closing;
+        await s.flush();
+
+        expect(s.pins.layoutOf(1).name).toBe('Still editable');
+        expect(itemIn(s.pins.layoutOf(1), IT('b'))).toEqual({ ...row, tabId: null });
+      },
+    );
+
+    it('keeps the saved setup when a window close settles the original request', async () => {
+      const s = two();
+      await s.flush();
+      await s.run({ type: 'renameWindow', windowId: 1, name: 'Work' });
+      const row = itemIn(s.pins.layoutOf(1), IT('b'));
+      let settle!: () => void;
+      const remove = s.deps.chrome.tabs.remove;
+      vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            settle = resolve;
+          }),
+      );
+      const closing = s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      s.pins.onWindowClosing(1);
+      await remove([1, 2, 3]);
+      s.pins.onWindowRemoved(1);
+      settle();
+      await closing;
+
+      const saved = (await s.pins.backupLayouts()).find((l) => l.id === ID(1));
+      expect(saved?.name).toBe('Work');
+      expect(saved && itemIn(saved, IT('b'))).toEqual({ ...row, tabId: null });
+    });
+  });
+
+  it('keeps the original row when its tab is replaced before close confirmation', async () => {
+    const s = two();
+    await s.flush();
+    const original = itemIn(s.pins.layoutOf(1), IT('b'));
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockResolvedValueOnce(undefined);
+    vi.spyOn(s.deps.chrome.tabs, 'get').mockImplementationOnce(async () => {
+      s.tabs.get(1)?.splice(1, 1, pinned(20, 1, 'https://b.com/'));
+      s.pins.onReplaced(20, 2);
+      throw new Error('No tab with id: 2.');
+    });
+    await s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+    await s.flush();
+    expect(itemIn(s.pins.layoutOf(1), IT('b'))).toMatchObject({
+      id: original?.id,
+      homeUrl: original?.homeUrl,
+      tabId: 20,
+    });
+
+    await s.deps.chrome.tabs.remove([20]);
+    await s.flush();
+    expect(itemIn(s.pins.layoutOf(1), IT('b'))?.tabId).toBeNull();
+  });
+
+  it('removes only the original row when its tab moves windows and then closes', async () => {
+    const s = two();
+    await s.flush();
+    const remove = s.deps.chrome.tabs.remove;
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(async (ids) => {
+      await s.deps.chrome.tabs.move(2, { windowId: 2, index: -1 });
+      await s.flush();
+      expect(itemIn(s.pins.layoutOf(2), IT('b'))?.tabId).toBe(2);
+      await s.pins.mutate(2, (l) => ({ ...l, name: 'Destination' }));
+      await remove(ids);
+    });
+    await s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+    await s.flush();
+    expect(itemIn(s.pins.layoutOf(1), IT('b'))).toBeUndefined();
+    expect(itemIn(s.pins.layoutOf(2), IT('b'))).toBeUndefined();
+    expect(s.pins.layoutOf(2).name).toBe('Destination');
+  });
+
+  it('keeps the original folder row and home URL when native close rejects', async () => {
+    const s = two();
+    await s.flush();
+    const original = s.pins.layoutOf(1).pinned;
+    const privateLayout = s.pins.layoutOf(3);
+    const err = new Error('Tabs cannot be edited right now (user may be dragging a tab).');
+    let rename: Promise<void> | undefined;
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(async () => {
+      rename = s.pins.mutate(1, (l) => ({ ...l, name: 'Renamed during close' }));
+      throw err;
+    });
+
+    await expect(
+      s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' }),
+    ).rejects.toBe(err);
+    await rename;
+    await s.flush();
+
+    expect(s.order(1)).toEqual([1, 2, 3]);
+    expect(s.pins.layoutOf(1).pinned).toEqual(original);
+    expect(s.pins.layoutOf(1).name).toBe('Renamed during close');
+    expect(s.pins.layoutOf(3)).toBe(privateLayout);
+  });
+
+  it.each(['No tab with id: 2.', 'Invalid tab ID: 2'])(
+    'keeps a dormant row when a native close overtakes ours (%s)',
+    async (message) => {
+      const s = two();
+      await s.flush();
+      let flush: Promise<void> | undefined;
+      vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(async () => {
+        s.tabs.get(1)?.splice(1, 1);
+        flush = s.flush();
+        throw new Error(message);
+      });
+
+      await s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+      await flush;
+
+      expect(items(s.pins.layoutOf(1))).toEqual([
+        [IT('a'), 1],
+        [IT('b'), null],
+        [IT('c'), null],
+      ]);
+    },
+  );
+
+  it('keeps the row identity when the tab moves windows during a refused close', async () => {
+    const s = two();
+    await s.flush();
+    const original = itemIn(s.pins.layoutOf(1), IT('b'));
+    const err = new Error('Tabs cannot be edited right now');
+    let flush: Promise<void> | undefined;
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(async () => {
+      await s.deps.chrome.tabs.move(2, { windowId: 2, index: -1 });
+      flush = s.flush();
+      throw err;
+    });
+
+    await expect(
+      s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' }),
+    ).rejects.toBe(err);
+    await flush;
+
+    expect(itemIn(s.pins.layoutOf(1), IT('b'))).toBeUndefined();
+    expect(flattenItems(s.pins.layoutOf(2))).toEqual([original]);
+  });
+
+  it('keeps an existing pending pin move intact when native close rejects', async () => {
+    const s = two();
+    await s.flush();
+    expect(
+      await s.pins.pinInto(
+        2,
+        { zone: 'pinned', folderId: null, index: 0 },
+        [],
+        [{ windowId: 1, itemId: IT('b') }],
+      ),
+    ).toEqual([2]);
+    const original = itemIn(s.pins.layoutOf(2), IT('b'));
+    const err = new Error('Tabs cannot be edited right now');
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockRejectedValueOnce(err);
+
+    await expect(
+      s.run({ type: 'pinRemove', windowId: 2, itemId: IT('b'), mode: 'close' }),
+    ).rejects.toBe(err);
+    await s.flush();
+    expect(flattenItems(s.pins.layoutOf(2))).toEqual([original]);
+    expect(flattenItems(s.pins.layoutOf(1)).some((i) => i.tabId === 2)).toBe(false);
+
+    await s.deps.chrome.tabs.move(2, { windowId: 2, index: -1 });
+    await s.flush();
+    expect(flattenItems(s.pins.layoutOf(2))).toEqual([original]);
   });
 });
 

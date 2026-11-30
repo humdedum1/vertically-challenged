@@ -25,7 +25,7 @@ Run every applicable check and report exact commands + exit codes (evidence befo
 - **Browser QA (before PR / when `src/sidepanel/`, `src/background/`, Firefox code, or manifest changed):**
   - `npm run test:e2e` and `npm run test:e2e:firefox` (or `just qa`).
 - **UI & performance checks:**
-  - UI changes: run `/impeccable audit` and inspect narrow-width screenshots via `tests/e2e/harness.mjs` (or Orca embedded Chromium).
+  - UI changes: use the [Impeccable audit playbook](../impeccable/SKILL.md#setup) and inspect narrow-width screenshots via `tests/e2e/harness.mjs` (or Orca embedded Chromium). Read project context directly unless the operator explicitly chooses to run the engine. Ask before enabling a first-run download.
   - Rendering/virtual-list/search/DnD changes: run `npm run bench:pure` before and after and report both numbers.
 - **Structural / duplication check on changed `src/` files:**
   - `ast-grep` / `jscpd` where applicable (e.g., check no stray `any` or duplicated migration/bridge logic).

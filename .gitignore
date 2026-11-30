@@ -12,10 +12,13 @@ web-ext.config.ts
 .superpowers/
 bench/.out/
 
-# Local Claude Code settings, never published (shared project settings & repo skills stay tracked)
+# Local Claude Code skills and settings, with exceptions for shared settings and project aliases
 .claude/*
 !.claude/settings.json
 !.claude/skills/
+.claude/skills/*
+!.claude/skills/dod
+!.claude/skills/impeccable
 
 # Local working notes and scratch output, kept off GitHub
 docs/superpowers/
@@ -25,7 +28,10 @@ docs/security-review-*.md
 docs/store-listing.md
 output/
 
-# Local skills installer state (repo skills stay tracked)
+# Local skills installer state, with exceptions for project skills
 .agents/*
 !.agents/skills/
+.agents/skills/*
+!.agents/skills/dod/
+!.agents/skills/impeccable/
 skills-lock.json

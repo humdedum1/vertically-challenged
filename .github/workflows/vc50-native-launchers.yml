@@ -1,0 +1,56 @@
+name: VC50 Windows ARM64 mixed Git Bash launcher
+run-name: vc50-native-1ce0ea9-win-arm64-git-bash-mixed
+
+on:
+  push:
+    branches: [qa/vc50-native-1ce0ea9-win-arm64-git-bash-mixed]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-arm64-git-bash-mixed:
+    if: github.repository_id == '1446252757' && github.ref == 'refs/heads/qa/vc50-native-1ce0ea9-win-arm64-git-bash-mixed'
+    runs-on: windows-11-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+
+      - name: Verify the mixed Git for Windows path with one local inert PE
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          $osArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          $psArch = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
+          Write-Host "Windows build=$([Environment]::OSVersion.Version) OS=$osArch PowerShell=$psArch"
+          if ($osArch -ne 'Arm64' -or $psArch -ne 'Arm64') { throw 'Prerequisite failed: native Windows ARM64 PowerShell required' }
+          $git = Join-Path $env:ProgramFiles 'Git'
+          $source = (Resolve-Path 'tests/native-launchers/engine-fixture.c').Path
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash.ToLowerInvariant() -ne '3da4ed3ee4ac0daa65fcd358eedd86ddf62627cde3453acb1a2b49e5e24ad327') { throw 'Inert C source differs' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Prerequisite failed: Visual Studio locator absent' }
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if ($LASTEXITCODE -or -not $vs) { throw 'Prerequisite failed: Visual Studio unavailable' }
+          $vsDevCmd = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
+          if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) { throw 'Prerequisite failed: VS developer shell unavailable' }
+          $tempRoot = [IO.Path]::GetTempPath()
+          if ($tempRoot -notmatch '^[A-Za-z]:[A-Za-z0-9_ .\\-]+$' -or [IO.DriveInfo]::new([IO.Path]::GetPathRoot($tempRoot)).DriveFormat -ne 'NTFS') { throw 'Prerequisite failed: ASCII path on NTFS required' }
+          $scratch = Join-Path $tempRoot ('vc50 mixed ' + [Guid]::NewGuid())
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          Push-Location $scratch
+          try {
+            foreach ($arch in 'x64', 'arm64') {
+              & $env:ComSpec /d /c "call `"$vsDevCmd`" -no_logo -arch=$arch -host_arch=arm64 && cl /MT /Bv /Fe:engine-$arch.exe `"$source`""
+              if ($LASTEXITCODE -or -not (Test-Path -LiteralPath "engine-$arch.exe" -PathType Leaf)) { throw "Prerequisite failed: inert $arch PE build failed" }
+            }
+          } finally {
+            Pop-Location
+          }
+          python -B tests/native-launchers/check-mixed-git-bash.py .agents/skills/impeccable/scripts $scratch $git
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

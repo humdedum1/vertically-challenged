@@ -120,35 +120,45 @@ version=""
 bin="$dir/bin/$os-$arch/impeccable"
 [ "$os" = windows ] && bin="$bin.exe"
 
-# On Windows (an MSYS/Git Bash shell) the cached names carry .exe so this
-# launcher and impeccable.cmd share one cache.
-exe=""
-[ "$os" = windows ] && exe=".exe"
-# Version-pinned user cache, filled by the download below or by `impeccable update`.
 cache_root="${IMPECCABLE_HOME:-${HOME:-/nonexistent}/.impeccable}"
 case "$cache_root" in
   /*|[a-zA-Z]:[/\\]*) ;;
   *) cache_root="./$cache_root" ;;
 esac
-cached="$cache_root/bin/$version/impeccable$exe"
+cache_version="$cache_root/bin/$version"
 asset="impeccable-$os-$arch"
-[ "$os" = windows ] && asset="$asset.exe"
+exe=""
+[ "$os" = windows ] && exe=".exe"
+asset="$asset$exe"
+cached="$cache_version/$asset"
+legacy="$cache_version/impeccable$exe"
 read_expected
-for candidate in "$bin" "$cached"; do
-  [ -f "$candidate" ] || continue
+use_candidate() {
+  candidate=$1
+  primary=$2
+  fallback=$3
+  shift 3
+  [ -f "$candidate" ] || return 0
   hash_file "$candidate"
-  if [ -n "$actual" ] && { [ "$actual" = "$expected" ] || [ "$actual" = "$expected_x64" ]; }; then
+  if [ -n "$actual" ] && { [ "$actual" = "$primary" ] || [ "$actual" = "$fallback" ]; }; then
     if [ -x "$candidate" ] || chmod +x "$candidate" 2>/dev/null; then
       run_engine "$candidate" "$@"
     fi
   fi
   echo "impeccable: cannot use $candidate; it must be executable and match $manifest" >&2
-done
+}
+use_candidate "$bin" "$expected" "$expected_x64" "$@"
+use_candidate "$cached" "$expected" "" "$@"
+if [ -n "$expected_x64" ]; then
+  use_candidate "$cache_version/impeccable-windows-x64.exe" "$expected_x64" "" "$@"
+fi
+# Older launchers, manual installs and `impeccable update` use the flat path.
+use_candidate "$legacy" "$expected" "$expected_x64" "$@"
 
 # Last resort: fetch this version's binary for the current platform from the
 # public release channel into the user cache after the operator opts in.
 setup_help() {
-  echo "Engine $version setup needs network access and write permission to $cache_root/bin/$version." >&2
+  echo "Engine $version setup needs network access and write permission to $cache_version." >&2
   echo "Set IMPECCABLE_ALLOW_DOWNLOAD=1 and run this launcher ($0) with engine-probe to install it." >&2
   echo "Alternatively, set IMPECCABLE_HOME to a writable cache location, or IMPECCABLE_BIN to a preinstalled engine binary." >&2
 }
@@ -156,9 +166,21 @@ fetch_url() {
   http_status=""
   download_host=""
   fetch_error=""
-  if command -v curl >/dev/null 2>&1; then
+  curl_bin=$(command -v curl) || curl_bin=""
+  if [ -z "$curl_bin" ] && [ "$os" = windows ]; then
+    # Git for Windows keeps native curl alongside its MinGW tools.
+    for tool in /mingw64/bin/curl.exe /ucrt64/bin/curl.exe /clangarm64/bin/curl.exe /mingw32/bin/curl.exe; do
+      if [ -f "$tool" ] && [ -x "$tool" ]; then
+        curl_bin=$tool
+        break
+      fi
+    done
+  fi
+  if [ -n "$curl_bin" ]; then
     fetch_result=0
-    metadata=$(curl -q -fsSL --retry 2 -w '%{http_code} %{url_effective} %{errormsg}' -o "$tmp" -- "$1" 2>/dev/null) || fetch_result=$?
+    # Keep late failures from starting another full-length transfer.
+    metadata=$("$curl_bin" -q -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 1 --retry-max-time 30 \
+      -w '%{http_code} %{url_effective} %{errormsg}' -o "$tmp" -- "$1" 2>/dev/null) || fetch_result=$?
     http_status=${metadata%% *}
     effective_url=${metadata#* }
     curl_msg=${effective_url#* }
@@ -174,14 +196,16 @@ fetch_url() {
     esac
     download_host=$(printf '%s' "$download_host" | tr '[:upper:]' '[:lower:]')
     return "$fetch_result"
-  elif command -v wget >/dev/null 2>&1; then
+  elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     fetch_result=0
-    wget_out=$(wget --no-config -O "$tmp" -- "$1" 2>&1) || fetch_result=$?
+    # Wget's own timeouts allow a steady trickle to continue indefinitely.
+    wget_out=$(timeout --kill-after=5s 90s wget --no-config --timeout=15 --tries=3 -O "$tmp" -- "$1" 2>&1) || fetch_result=$?
     newline='
 '
     fetch_error="wget exit $fetch_result: ${wget_out##*"$newline"}"
     return "$fetch_result"
   else
+    fetch_error="requires curl or wget with timeout"
     return 1
   fi
 }
@@ -204,7 +228,6 @@ check_download() {
     exit 127
   fi
   if [ ! -s "$download_file" ]; then
-    rm -- "$download_file" 2>/dev/null || :
     echo "impeccable: downloaded file is empty: $url; refusing the unverified download" >&2
     exit 127
   fi
@@ -223,30 +246,31 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
     exit 127
   fi
   sweep_stale_parts
-  tmp="$cache_root/bin/$version/.impeccable.part.$$"
-  if ! mkdir -p "$cache_root/bin/$version" 2>/dev/null; then
-    echo "impeccable: engine $version is not installed; cannot create cache directory: $cache_root/bin/$version" >&2
+  tmp="$cache_version/.impeccable.part.$$"
+  if ! mkdir -p "$cache_version" 2>/dev/null; then
+    echo "impeccable: engine $version is not installed; cannot create cache directory: $cache_version" >&2
     setup_help
     exit 127
   fi
   # Check the actual staging file, not just directory existence: a cache from
   # an earlier run can be readable but no longer writable inside a sandbox.
   if ! (umask 077; set -C; : > "$tmp") 2>/dev/null; then
-    echo "impeccable: engine $version is not installed; cannot write to cache directory: $cache_root/bin/$version" >&2
+    echo "impeccable: engine $version is not installed; cannot write to cache directory: $cache_version" >&2
     setup_help
     exit 127
   fi
   # Only this invocation may clean up the file it claimed.
-  cleanup() { rm -- "$tmp" 2>/dev/null || :; }
-  trap 'cleanup; exit 129' HUP
-  trap 'cleanup; exit 130' INT
-  trap 'cleanup; exit 143' TERM
+  trap 'rm -- "$tmp" 2>/dev/null || :' 0
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   fetched=0
   if [ -n "$expected" ] && fetch_url "$url"; then
     fetched=1
   elif [ -n "$expected_x64" ]; then
     # Windows on ARM runs x64 binaries; fall back when no arm64 asset exists.
     url="$base/engine-v$version/impeccable-windows-x64.exe"
+    cached="$cache_version/impeccable-windows-x64.exe"
     expected=$expected_x64
     fetch_url "$url" && fetched=1
   fi
@@ -256,33 +280,34 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
     hash_file "$tmp"
     check_download
     if [ -z "$actual" ]; then
-      cleanup
       echo "impeccable: cannot verify $url (no sha256 tool, or hashing failed); refusing the unverified download" >&2
       exit 127
     fi
     if [ "$actual" != "$expected" ]; then
-      cleanup
       echo "impeccable: checksum mismatch downloading $url" >&2
       exit 127
     fi
     check_download
     if ! chmod +x "$tmp" 2>/dev/null; then
       check_download
-      cleanup
       echo "impeccable: could not make the verified download executable: $url" >&2
       exit 127
     fi
     check_download
     if [ -d "$cached" ] || ! mv -f "$tmp" "$cached" 2>/dev/null; then
       check_download
-      cleanup
       echo "impeccable: could not cache the verified download: $url" >&2
       exit 127
     fi
     check_download "$cached"
+    hash_file "$cached"
+    check_download "$cached"
+    if [ "$actual" != "$expected" ]; then
+      echo "impeccable: cannot verify the cached download at $cached; refusing to run it" >&2
+      exit 127
+    fi
     run_engine "$cached" "$@"
   fi
-  cleanup
   case "$http_status" in
     5[0-9][0-9])
       case "$download_host" in
@@ -298,6 +323,6 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
   exit 127
 fi
 
-echo "impeccable: no engine binary for $os-$arch found (looked in $bin and $cached)." >&2
-echo "Download impeccable-$os-$arch from https://github.com/pbakaus/impeccable/releases (tag engine-v$version) into $cache_root/bin/$version/impeccable$exe (then chmod +x), or set IMPECCABLE_BIN to a preinstalled engine binary. Docs: https://impeccable.style" >&2
+echo "impeccable: no engine binary for $os-$arch found (looked in $bin and $cache_version)." >&2
+echo "Download $asset from https://github.com/pbakaus/impeccable/releases (tag engine-v$version) into $cached (then chmod +x), or set IMPECCABLE_BIN to a preinstalled engine binary. Docs: https://impeccable.style" >&2
 exit 127

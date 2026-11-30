@@ -18,6 +18,8 @@ export class ChangeSet {
   /** Latest tab object seen per id (from onUpdated / onCreated). */
   readonly upserts = new Map<number, TabInfo>();
   readonly removed = new Set<number>();
+  /** Native arrivals, including those observed during a structural query. */
+  readonly arrivals = new Set<number>();
   /** Windows whose order/membership must be re-read from chrome.tabs.query. */
   readonly resync = new Set<number>();
   /** Last activated tab per window; activation is applied locally to avoid a query. */
@@ -297,7 +299,7 @@ export class TabStore {
     }
 
     for (const [windowId, tabs] of resynced) {
-      // A replacement can report a removal while this query is still in flight.
+      // A close or replacement can report a removal while this query is still in flight.
       const live = changes.removed.size ? tabs.filter((t) => !changes.removed.has(t.id)) : tabs;
       this.replaceWindow(windowId, live, out);
     }

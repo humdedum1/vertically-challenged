@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
-import { ALIVE_KEY } from '../src/background/pins/pin-manager';
+import { ALIVE_KEY, REPLACEMENT_TIMEOUT_MS } from '../src/background/pins/pin-manager';
 import { flattenItems, LAYOUTS_KEY, type LayoutStore } from '../src/shared/layout';
 
 const api = vi.hoisted(() => {
@@ -65,6 +65,8 @@ vi.mock('wxt/browser', () => ({ browser: api }));
 
 const url = 'https://same.test/pin';
 const home = 'https://same.test/home';
+const itemId = (id: number) => `i${String(id).padStart(10, '0')}`;
+const folderId = 'f0000000001';
 const tab = (id: number, index = 0) => ({
   id,
   index,
@@ -323,4 +325,604 @@ it('preserves both saved rows when a resync sees an independently saved intermed
       expect.objectContaining({ tabId: 30 }),
     ]),
   );
+});
+
+async function reviewFixture({
+  boot = [tab(10), tab(11, 1), tab(12, 2)],
+  saved = boot,
+  dormantUrl,
+  restart = false,
+  startupClose,
+}: {
+  boot?: ReturnType<typeof tab>[];
+  saved?: ReturnType<typeof tab>[];
+  dormantUrl?: string;
+  restart?: boolean;
+  startupClose?: number;
+} = {}) {
+  const id = 'l0000000001';
+  const row = (t: ReturnType<typeof tab>, homeUrl = t.url) => ({
+    kind: 'item' as const,
+    id: itemId(t.id),
+    tabId: t.id,
+    homeUrl,
+    lastUrl: t.url,
+    title: t.url,
+  });
+  const initial: LayoutStore = {
+    v: 1,
+    bindings: [{ layoutId: id, windowId: restart ? 77 : 1 }],
+    layouts: [
+      {
+        id,
+        name: null,
+        incognito: false,
+        lastUsed: 0,
+        essentials: [],
+        collapsed: [],
+        pinned: [
+          {
+            kind: 'folder',
+            id: folderId,
+            name: 'Saved',
+            icon: 'folder',
+            collapsed: false,
+            children: saved.map((t) => row(t, t.id === 10 ? home : t.url)),
+          },
+          ...(dormantUrl ? [{ ...row({ ...tab(90), url: dormantUrl }), tabId: null }] : []),
+        ],
+      },
+    ],
+  };
+  api.storage.local.get.mockImplementation(async (key) =>
+    key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: initial } : {},
+  );
+  api.storage.session.get.mockImplementation(async (key) =>
+    key === ALIVE_KEY && !restart ? { [ALIVE_KEY]: true } : {},
+  );
+  api.tabs.query.mockReset().mockResolvedValue(boot);
+  api.tabGroups.query.mockReset().mockResolvedValue([]);
+  const emit = (event: { addListener: ReturnType<typeof vi.fn> }, ...args: unknown[]) => {
+    const listener = event.addListener.mock.calls[0]?.[0];
+    if (typeof listener !== 'function') throw new Error('Missing registered listener');
+    return listener(...args);
+  };
+  const groups = Promise.withResolvers<[]>();
+  if (startupClose !== undefined) api.tabGroups.query.mockReturnValueOnce(groups.promise);
+  startBackground();
+  if (startupClose !== undefined) {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(api.tabGroups.query).toHaveBeenCalledWith({});
+    emit(api.tabs.onRemoved, startupClose, { windowId: 1, isWindowClosing: false });
+    groups.resolve([]);
+  }
+  await vi.advanceTimersByTimeAsync(300);
+  const panel = {
+    name: 'vc-panel',
+    sender: {},
+    postMessage: vi.fn(),
+    onMessage: { addListener: vi.fn() },
+    onDisconnect: { addListener: vi.fn() },
+  };
+  emit(api.runtime.onConnect, panel);
+  const send = (message: unknown) => emit(panel.onMessage, message);
+  await send({ type: 'subscribe', windowId: 1 });
+  const messages = () => panel.postMessage.mock.calls.map(([m]) => m);
+  const layout = () => {
+    const current = messages()
+      .filter((m) => m.type === 'layout' && m.windowId === 1)
+      .at(-1)?.layout;
+    if (!current || current.id !== id) throw new Error('Original layout is not bound');
+    return current as LayoutStore['layouts'][number];
+  };
+  const rows = () => flattenItems(layout()).map((i) => [i.id.replace(/^i0+/, 'i'), i.tabId]);
+  const attach = (tabs: ReturnType<typeof tab>[]) => {
+    const newTab = { ...tab(99, tabs.length), pinned: false, url: 'https://attached.test/' };
+    api.tabs.query.mockResolvedValue([...tabs, newTab]);
+    emit(api.tabs.onAttached, 99, { newWindowId: 1 });
+  };
+  const replace = (added: number, removed: number) => emit(api.tabs.onReplaced, added, removed);
+  if (startupClose === undefined)
+    expect(rows().map((entry) => entry[0])).toEqual([
+      ...saved.map((t) => `i${t.id}`),
+      ...(dormantUrl ? ['i90'] : []),
+    ]);
+  return { layout, rows, emit, send, attach, replace, messages };
+}
+
+const advance = (ms = 300) => vi.advanceTimersByTimeAsync(ms);
+
+it('queries the known window after a rejected replacement lookup without a rescue event', async () => {
+  const w = await reviewFixture();
+  api.tabs.query.mockClear().mockResolvedValue([tab(20), tab(11, 1), tab(12, 2)]);
+  api.tabs.get.mockRejectedValueOnce(new Error('Tab lookup failed'));
+  w.replace(20, 10);
+  await advance(REPLACEMENT_TIMEOUT_MS + 300);
+
+  expect.soft(w.rows()).toContainEqual(['i10', null]);
+  expect.soft(w.rows().some(([id, tabId]) => id !== 'i10' && tabId === 20)).toBe(true);
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 1 });
+});
+
+it.each(['panel', 'native', 'neither'])(
+  'honors %s order intent across a live replacement hold',
+  async (source) => {
+    const w = await reviewFixture();
+    const final = Promise.withResolvers<ReturnType<typeof tab>>();
+    api.tabs.get.mockReturnValueOnce(final.promise);
+    w.replace(20, 10);
+    w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+    await advance();
+    expect(w.rows()).toEqual([
+      ['i10', null],
+      ['i11', 11],
+      ['i12', 12],
+    ]);
+    expect(
+      w
+        .messages()
+        .some(
+          (m) => m.type === 'patch' && m.patch.upserts?.some((t: { id: number }) => t.id === 20),
+        ),
+    ).toBe(true);
+
+    if (source === 'panel') {
+      await w.send({
+        type: 'pinMove',
+        windowId: 1,
+        toWindowId: 1,
+        nodeId: itemId(12),
+        dest: { zone: 'pinned', folderId, index: 1 },
+      });
+      expect(w.rows()).toEqual([
+        ['i10', null],
+        ['i12', 12],
+        ['i11', 11],
+      ]);
+    } else if (source === 'native') {
+      api.tabs.query.mockResolvedValue([
+        tab(20),
+        tab(12, 1),
+        tab(11, 2),
+        { ...tab(99, 3), pinned: false },
+      ]);
+      w.emit(api.tabs.onMoved, 12, { windowId: 1, fromIndex: 2, toIndex: 1 });
+      await advance();
+      expect(w.rows()).toEqual([
+        ['i10', null],
+        ['i11', 11],
+        ['i12', 12],
+      ]);
+    }
+    expect(api.tabs.move).not.toHaveBeenCalled();
+    final.resolve(tab(20));
+    await advance();
+
+    expect.soft(w.rows()).toEqual(
+      source === 'neither'
+        ? [
+            ['i10', 20],
+            ['i11', 11],
+            ['i12', 12],
+          ]
+        : [
+            ['i10', 20],
+            ['i12', 12],
+            ['i11', 11],
+          ],
+    );
+    if (source === 'panel') expect(api.tabs.move).toHaveBeenCalled();
+    else expect(api.tabs.move).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['bound', 'loss'])(
+  'removes the provisional row when its intermediate is %s',
+  async (state) => {
+    const w = await reviewFixture();
+    // This query sees the first swap before the worker receives its onReplaced callback.
+    w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+    await advance();
+    expect(w.rows()).toContainEqual(['i10', null]);
+    const provisional = w.rows().find((r) => r[1] === 20)?.[0];
+    expect(provisional).toEqual(expect.any(String));
+    expect(provisional).not.toBe('i10');
+
+    const final = Promise.withResolvers<ReturnType<typeof tab>>();
+    api.tabs.get
+      .mockRejectedValueOnce(new Error('No tab with id 20'))
+      .mockReturnValueOnce(final.promise);
+    w.replace(20, 10);
+    w.replace(30, 20);
+    api.tabs.query.mockResolvedValue([
+      tab(30),
+      tab(11, 1),
+      tab(12, 2),
+      { ...tab(99, 3), pinned: false },
+    ]);
+    if (state === 'loss') {
+      await advance();
+      expect(w.rows()).toContainEqual([provisional, null]);
+    } else {
+      expect(w.rows()).toContainEqual([provisional, 20]);
+    }
+    final.resolve(tab(30));
+    await advance();
+
+    expect.soft(w.rows()).toContainEqual(['i10', 30]);
+    expect(w.rows().some((r) => r[0] === provisional)).toBe(false);
+  },
+);
+
+it('preserves an independently saved row bound to an intermediate', async () => {
+  const unrelated = 'https://unrelated.test/pinned';
+  const w = await reviewFixture({
+    boot: [{ ...tab(10), url: 'https://original.test/pinned' }],
+    restart: true,
+    dormantUrl: unrelated,
+  });
+  w.attach([{ ...tab(20), url: unrelated }]);
+  await advance();
+  expect(w.rows()).toEqual([
+    ['i10', null],
+    ['i90', 20],
+  ]);
+  api.tabs.query.mockResolvedValue([
+    { ...tab(30), url: unrelated },
+    { ...tab(99, 1), pinned: false },
+  ]);
+  api.tabs.get
+    .mockRejectedValueOnce(new Error('No tab with id 20'))
+    .mockResolvedValueOnce({ ...tab(30), url: unrelated });
+  w.replace(20, 10);
+  w.replace(30, 20);
+  await advance();
+
+  expect(w.rows()).toContainEqual(['i10', null]);
+  expect(flattenItems(w.layout())).toContainEqual(
+    expect.objectContaining({ id: itemId(90), homeUrl: unrelated }),
+  );
+});
+
+it('preserves a browser-adopted intermediate once the panel makes it a Staple', async () => {
+  const w = await reviewFixture();
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  const adopted = flattenItems(w.layout()).find((i) => i.tabId === 20)?.id;
+  expect(adopted).toEqual(expect.any(String));
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: adopted,
+    dest: { zone: 'essentials', index: 0 },
+  });
+  expect(w.layout().essentials.map((i) => i.id)).toEqual([adopted]);
+
+  api.tabs.query.mockResolvedValue([
+    tab(30),
+    tab(11, 1),
+    tab(12, 2),
+    { ...tab(99, 3), pinned: false },
+  ]);
+  api.tabs.get.mockRejectedValueOnce(new Error('No tab with id 20')).mockResolvedValueOnce(tab(30));
+  w.replace(20, 10);
+  w.replace(30, 20);
+  await advance();
+  expect(w.rows()).toContainEqual(['i10', null]);
+  expect(w.layout().essentials.map((i) => [i.id, i.tabId])).toEqual([[adopted, null]]);
+});
+
+it.each(['exact URL', 'same origin'])(
+  'does not consume an unrelated dormant row via %s during restart grace',
+  async (match) => {
+    const unrelated = 'https://unrelated.test/saved';
+    const w = await reviewFixture({
+      boot: [{ ...tab(10), url: 'https://original.test/pinned' }],
+      restart: true,
+      dormantUrl: unrelated,
+    });
+    const replacement = {
+      ...tab(20),
+      url: match === 'exact URL' ? unrelated : 'https://unrelated.test/other',
+    };
+    const final = Promise.withResolvers<ReturnType<typeof tab>>();
+    api.tabs.get.mockReturnValueOnce(final.promise);
+    w.replace(20, 10);
+    w.attach([replacement]);
+    await advance();
+    expect.soft(w.rows()).toEqual([
+      ['i10', null],
+      ['i90', null],
+    ]);
+    final.resolve(replacement);
+    await advance();
+
+    expect(w.rows()).toEqual([
+      ['i10', 20],
+      ['i90', null],
+    ]);
+  },
+);
+
+it.each([
+  ['exact URL during the hold', 'https://unrelated.test/saved', true],
+  ['same origin after expiry', 'https://unrelated.test/other', false],
+] as const)(
+  'keeps saved rows when the replacement arrives by %s',
+  async (_case, url, arrivesEarly) => {
+    const w = await reviewFixture({
+      boot: [{ ...tab(10), url: 'https://original.test/pinned' }],
+      restart: true,
+      dormantUrl: 'https://unrelated.test/saved',
+    });
+    api.tabs.get.mockReturnValueOnce(new Promise(() => {}));
+    w.replace(20, 10);
+    if (arrivesEarly) w.attach([{ ...tab(20), url }]);
+    else api.tabs.query.mockResolvedValue([]);
+    await advance(REPLACEMENT_TIMEOUT_MS + 300);
+    if (!arrivesEarly) {
+      w.attach([{ ...tab(20), url }]);
+      await advance();
+    }
+
+    expect(w.rows()).toEqual(
+      expect.arrayContaining([
+        ['i10', null],
+        ['i90', null],
+        [expect.any(String), 20],
+      ]),
+    );
+    expect(w.rows()).toHaveLength(3);
+  },
+);
+
+it('follows Chrome order after a panel edit that only moves a dormant saved row', async () => {
+  const w = await reviewFixture({ dormantUrl: 'https://saved.test/pin' });
+  const final = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(final.promise);
+  w.replace(20, 10);
+  w.attach([tab(20), tab(12, 1), tab(11, 2)]);
+  await advance();
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(90),
+    dest: { zone: 'pinned', folderId, index: 0 },
+  });
+  final.resolve(tab(20));
+  await advance();
+
+  expect(w.rows().filter(([, tabId]) => tabId !== null)).toEqual([
+    ['i10', 20],
+    ['i12', 12],
+    ['i11', 11],
+  ]);
+  expect(w.rows()).toContainEqual(['i90', null]);
+  expect(api.tabs.move).not.toHaveBeenCalled();
+});
+
+it('preserves panel order when the panel moves the temporarily dormant replacement row', async () => {
+  const w = await reviewFixture();
+  const final = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(final.promise);
+  w.replace(20, 10);
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(10),
+    dest: { zone: 'pinned', folderId, index: 2 },
+  });
+  final.resolve(tab(20));
+  await advance();
+
+  expect(w.rows()).toEqual([
+    ['i11', 11],
+    ['i12', 12],
+    ['i10', 20],
+  ]);
+  expect(api.tabs.move).toHaveBeenCalled();
+});
+
+it('a tab closed during an active resync never gets a new dormant row', async () => {
+  const w = await reviewFixture();
+  const groups = Promise.withResolvers<[]>();
+  const fresh = { ...tab(44, 3), url: 'https://fresh.test/pinned' };
+  api.tabGroups.query.mockReturnValueOnce(groups.promise);
+  // A pin update initiates the window resync. A group event independently holds the batch
+  // open after the window query has captured its snapshot.
+  w.emit(api.tabs.onCreated, { ...fresh, pinned: false });
+  await advance();
+  api.tabs.query.mockClear().mockResolvedValueOnce([tab(10), tab(11, 1), tab(12, 2), fresh]);
+  w.emit(api.tabs.onUpdated, 44, { pinned: true }, fresh);
+  w.emit(api.tabGroups.onUpdated, { windowId: 1 });
+  await advance(30);
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 1 });
+  expect(api.tabGroups.query).toHaveBeenLastCalledWith({ windowId: 1 });
+  expect(w.rows()).toHaveLength(3);
+  w.emit(api.tabs.onRemoved, 44, { windowId: 1, isWindowClosing: false });
+  groups.resolve([]);
+  await advance();
+
+  expect
+    .soft(
+      w
+        .messages()
+        .filter((m) => m.type === 'patch')
+        .flatMap((m) => m.patch.upserts ?? [])
+        .some((t) => t.id === 44 && t.pinned),
+    )
+    .toBe(false);
+  expect(flattenItems(w.layout()).map((i) => [i.homeUrl, i.tabId])).not.toContainEqual([
+    fresh.url,
+    null,
+  ]);
+});
+
+it('closing a previously saved pin during a query keeps its dormant row', async () => {
+  const w = await reviewFixture();
+  const groups = Promise.withResolvers<[]>();
+  api.tabGroups.query.mockReturnValueOnce(groups.promise);
+  w.attach([tab(10), tab(11, 1), tab(12, 2)]);
+  w.emit(api.tabGroups.onUpdated, { windowId: 1 });
+  await advance(30);
+  expect(api.tabGroups.query).toHaveBeenCalledWith({ windowId: 1 });
+  w.emit(api.tabs.onRemoved, 10, { windowId: 1, isWindowClosing: false });
+  groups.resolve([]);
+  await advance();
+
+  expect(w.rows()).toEqual([
+    ['i10', null],
+    ['i11', 11],
+    ['i12', 12],
+  ]);
+  expect(flattenItems(w.layout())[0]?.homeUrl).toBe(home);
+});
+
+it('omits a tab ordinarily closed after the full startup query captured it', async () => {
+  const saved = [tab(10), tab(11, 1), tab(12, 2)];
+  const closed = { ...tab(44, 3), url: 'https://closed.test/' };
+  const w = await reviewFixture({ boot: [...saved, closed], saved, startupClose: 44 });
+  expect(w.rows()).toEqual([
+    ['i10', 10],
+    ['i11', 11],
+    ['i12', 12],
+  ]);
+});
+
+it('never rebinds a closed replacement from a delayed successful lookup', async () => {
+  const w = await reviewFixture();
+  const final = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(final.promise);
+  w.replace(20, 10);
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  w.emit(api.tabs.onRemoved, 20, { windowId: 1, isWindowClosing: false });
+  w.attach([tab(11), tab(12, 1)]);
+  await advance();
+  const before = w.messages().length;
+  final.resolve(tab(20));
+  await advance();
+  const rebound = w
+    .messages()
+    .slice(before)
+    .some((m) => m.type === 'layout' && flattenItems(m.layout).some((item) => item.tabId === 20));
+  expect(rebound).toBe(false);
+  expect(w.rows()).toEqual([
+    ['i10', null],
+    ['i11', 11],
+    ['i12', 12],
+  ]);
+});
+
+it('retains a panel-promoted final row when its replacement callback arrives late', async () => {
+  const w = await reviewFixture();
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  const adopted = flattenItems(w.layout()).find((i) => i.tabId === 20)?.id;
+  expect(adopted).toEqual(expect.any(String));
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: adopted,
+    dest: { zone: 'essentials', index: 0 },
+  });
+  api.tabs.get.mockResolvedValueOnce(tab(20));
+  w.replace(20, 10);
+  await advance();
+
+  expect(w.rows()).toContainEqual(['i10', null]);
+  expect(w.layout().essentials.map((i) => [i.id, i.tabId])).toEqual([[adopted, 20]]);
+});
+
+it('keeps the latest panel move through native reorder and the move acknowledgment', async () => {
+  const w = await reviewFixture({ boot: [tab(10), tab(11, 1), tab(12, 2), tab(13, 3)] });
+  const final = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(final.promise);
+  w.replace(20, 10);
+  await advance();
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(13),
+    dest: { zone: 'pinned', folderId, index: 1 },
+  });
+  w.attach([tab(20), tab(11, 1), tab(13, 2), tab(12, 3)]);
+  await advance();
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(12),
+    dest: { zone: 'pinned', folderId, index: 1 },
+  });
+  expect(w.rows()).toEqual([
+    ['i10', null],
+    ['i12', 12],
+    ['i13', 13],
+    ['i11', 11],
+  ]);
+  expect(api.tabs.move).not.toHaveBeenCalled();
+
+  final.resolve(tab(20));
+  await advance();
+  expect(api.tabs.move).toHaveBeenCalled();
+  w.attach([tab(20), tab(12, 1), tab(13, 2), tab(11, 3)]);
+  await advance();
+  expect(w.rows()).toEqual([
+    ['i10', 20],
+    ['i12', 12],
+    ['i13', 13],
+    ['i11', 11],
+  ]);
+});
+
+it('preserves an independently browser-pinned intermediate seen by a pinned update', async () => {
+  const w = await reviewFixture();
+  const intermediate = { ...tab(20), url: 'https://independent.test/' };
+  w.emit(api.tabs.onCreated, { ...intermediate, pinned: false, index: 3 });
+  await advance();
+  w.attach([intermediate, tab(11, 1), tab(12, 2)]);
+  w.emit(api.tabs.onUpdated, 20, { pinned: true }, intermediate);
+  await advance();
+  const independent = flattenItems(w.layout()).find((i) => i.tabId === 20)?.id;
+  expect(independent).toEqual(expect.any(String));
+  api.tabs.get.mockRejectedValueOnce(new Error('No tab with id 20')).mockResolvedValueOnce(tab(30));
+  w.replace(20, 10);
+  w.replace(30, 20);
+  w.attach([tab(30), tab(11, 1), tab(12, 2)]);
+  await advance();
+  expect(flattenItems(w.layout())).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: itemId(10), tabId: null }),
+      expect.objectContaining({ id: independent, tabId: null, homeUrl: intermediate.url }),
+      expect.objectContaining({ tabId: 30 }),
+    ]),
+  );
+});
+
+it('keeps processing pin order while an unrelated unpinned tab is replaced', async () => {
+  const ordinary = { ...tab(40, 3), pinned: false };
+  const saved = [tab(10), tab(11, 1), tab(12, 2)];
+  const w = await reviewFixture({ boot: [...saved, ordinary], saved });
+  api.tabs.get.mockReturnValueOnce(new Promise(() => {}));
+  w.replace(41, 40);
+  w.attach([tab(10), tab(11, 1), tab(12, 2), { ...ordinary, id: 41 }]);
+  await advance();
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(12),
+    dest: { zone: 'pinned', folderId, index: 1 },
+  });
+
+  await advance(1);
+  expect(api.tabs.move).toHaveBeenCalled();
 });

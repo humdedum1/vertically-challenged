@@ -30,6 +30,7 @@ export interface ReconcileResult {
   /** Chrome moves that bring the pinned block into layout order. */
   moves: SingleMove[];
   changed: boolean;
+  adopted: readonly PinItem[];
 }
 
 export function reconcile(
@@ -46,6 +47,7 @@ export function reconcile(
      */
     pending?: ReadonlyMap<number, number | null>;
     deferAdoption?: (tab: TabInfo) => boolean;
+    holdOrder?: boolean;
   },
 ): ReconcileResult {
   const pending = opts.pending ?? new Map<number, number | null>();
@@ -96,7 +98,7 @@ export function reconcile(
   // Rule 2: pinned tabs no item knows about become plain items; rule 3 then places them.
   // One on a URL the layout can't store stays a stray pinned tab until it navigates.
   const budget = MAX_ITEMS - flattenItems(out).length;
-  let deferred = false;
+  let deferred = opts.holdOrder ?? false;
   const fresh: PinItem[] = windowTabs
     .filter((t) => {
       if (!t.pinned || bound.has(t.id) || pending.has(t.id) || !isLayoutUrl(t.url)) return false;
@@ -136,7 +138,7 @@ export function reconcile(
       );
 
   const changed = out !== layout || transfers.length > 0;
-  return { layout: changed ? out : layout, transfers, moves, changed };
+  return { layout: changed ? out : layout, transfers, moves, changed, adopted: fresh };
 }
 
 function setFields(l: WindowLayout, id: string, patch: Partial<PinItem>): void {

@@ -138,6 +138,17 @@ interface LostPins {
   tabs: Map<number, { itemId: string; timer: ReturnType<typeof setTimeout> }>;
 }
 
+type PinScope = Pick<TabInfo, 'windowId' | 'incognito'>;
+type ReplacementHold = {
+  scope: () => PinScope | undefined;
+  active: () => boolean;
+  source: () => number | undefined;
+};
+
+function sameScope(scope: PinScope | undefined, tab: PinScope): boolean {
+  return scope?.windowId === tab.windowId && scope.incognito === tab.incognito;
+}
+
 export class PinManager {
   /** Storage read and restart matching done; every other operation queues behind it. */
   readonly loaded: Promise<void>;
@@ -193,7 +204,13 @@ export class PinManager {
   private readonly opening = new Set<string>();
   /** One recent loss per dormant item, scoped to the window and layout that owned it. */
   private readonly lost = new Map<number, LostPins>();
-  private readonly replacementAdoptions = new Map<number, (tab: TabInfo) => boolean>();
+  private readonly replacementAdoptions = new Map<number, ReplacementHold>();
+  private readonly releasedReplacements = new Map<number, PinScope>();
+  private readonly queryAdoptions = new Map<
+    number,
+    { scope: PinScope; layoutId: string; itemId: string; until: number }
+  >();
+  private readonly heldOrder = new Map<number, { layoutId: string; incognito: boolean }>();
 
   constructor(private readonly deps: PinManagerDeps) {
     this.loaded = this.load().catch((err: unknown) => {
@@ -340,15 +357,7 @@ export class PinManager {
     const bound = new Set(this.bindings.values());
     const matches = matchLayouts(
       [...this.layouts.values()].filter((x) => !bound.has(x.id)),
-      open.map((w) => ({
-        windowId: w.id,
-        incognito: w.incognito,
-        urls: this.deps.store.snapshot(w.id).tabs.map((t) => t.url),
-        pinned: this.deps.store
-          .snapshot(w.id)
-          .tabs.filter((t) => t.pinned)
-          .map((t) => ({ id: t.id, url: t.url, title: t.title })),
-      })),
+      open.map((w) => this.lateWindow(w.id, this.deps.store.snapshot(w.id).tabs)),
     );
     for (const [windowId, m] of matches) this.bindMatch(windowId, m);
     // Bound layouts were exempt from the stored cap; unmatched ones are setups now.
@@ -437,11 +446,14 @@ export class PinManager {
 
   /** A window as matchLayouts sees it. */
   private lateWindow(windowId: number, tabs: readonly TabInfo[]) {
+    const eligible = tabs.filter((t) => !this.skipRestartPair(t));
     return {
       windowId,
       incognito: this.incognitoOf(windowId) ?? true,
-      urls: tabs.map((t) => t.url),
-      pinned: tabs.filter((t) => t.pinned).map((t) => ({ id: t.id, url: t.url, title: t.title })),
+      urls: eligible.map((t) => t.url),
+      pinned: eligible
+        .filter((t) => t.pinned)
+        .map((t) => ({ id: t.id, url: t.url, title: t.title })),
     };
   }
 
@@ -451,6 +463,7 @@ export class PinManager {
     this.lateUntil = 0;
     this.lateCandidates.clear();
     this.restartMatched.clear();
+    this.releasedReplacements.clear();
     this.lateDone.clear();
     // Windows still waiting stay queued: resolveLate reconciles them without matching.
     this.lateDirty = true;
@@ -557,7 +570,9 @@ export class PinManager {
     if (!l) return false;
     const items = flattenItems(l);
     const known = new Set(items.map((i) => i.tabId));
-    const fresh = tabs.filter((t) => t.pinned && !known.has(t.id) && !this.pending.has(t.id));
+    const fresh = tabs.filter(
+      (t) => t.pinned && !known.has(t.id) && !this.pending.has(t.id) && !this.skipRestartPair(t),
+    );
     if (fresh.length === 0) return false;
     const dormant = items.filter((i) => i.tabId === null || !this.deps.store.get(i.tabId));
     if (dormant.length === 0) return false;
@@ -706,27 +721,47 @@ export class PinManager {
   // --- Events ----------------------------------------------------------------------------
 
   /** Called after each TabStore flush with the windows its patches touched. */
-  afterFlush(windowIds: Iterable<number>): Promise<void> {
+  afterFlush(windowIds: Iterable<number>, queryOnly?: (tabId: number) => boolean): Promise<void> {
     const ids = [...new Set(windowIds)];
     const seq = ++this.seq;
-    return this.exclusive(() => this.publish(this.pass(ids, seq, null)));
+    return this.exclusive(() => {
+      const now = this.now();
+      for (const [id, adoption] of this.queryAdoptions) {
+        if (now >= adoption.until) this.queryAdoptions.delete(id);
+      }
+      this.publish(this.pass(ids, seq, null, queryOnly));
+    });
+  }
+
+  keepAdoptedPin(tabId: number): void {
+    this.queryAdoptions.delete(tabId);
+  }
+
+  private skipRestartPair(tab: TabInfo): boolean {
+    return (
+      sameScope(this.replacementAdoptions.get(tab.id)?.scope(), tab) ||
+      sameScope(this.releasedReplacements.get(tab.id), tab)
+    );
   }
 
   /** Let a replacement claim its saved row before reconciliation adopts a new row. */
-  deferReplacementAdoption(tabId: number, matches: (tab: TabInfo) => boolean): () => void {
-    let deferred = false;
-    const hold = (tab: TabInfo) => {
-      if (!matches(tab)) return false;
-      deferred = true;
-      return true;
-    };
+  deferReplacementAdoption(
+    tabId: number,
+    scope: ReplacementHold['scope'],
+    active: ReplacementHold['active'],
+    source: ReplacementHold['source'],
+  ): () => void {
+    const hold = { scope, active, source };
     this.replacementAdoptions.set(tabId, hold);
     return () => {
       void this.exclusive(() => {
         if (this.replacementAdoptions.get(tabId) !== hold) return;
         this.replacementAdoptions.delete(tabId);
-        const tab = this.deps.store.get(tabId);
-        if (deferred && tab?.pinned) this.publish(this.pass([tab.windowId], 0, null));
+        const owner = scope();
+        if (!owner || this.closed.has(owner.windowId)) return;
+        // Expiry permits ordinary adoption while restart heuristics still ignore this id.
+        if (this.pendingMatch || this.inLateRestore()) this.releasedReplacements.set(tabId, owner);
+        this.publish(this.pass([owner.windowId], 0, null));
       });
     };
   }
@@ -741,8 +776,10 @@ export class PinManager {
     added: Pick<TabInfo, 'id' | 'windowId' | 'incognito' | 'pinned'>,
     removed: number,
     intermediate: readonly number[] = [],
+    claim?: () => boolean,
   ): void {
     void this.exclusive(() => {
+      if (claim && !claim()) return;
       const { id, windowId, incognito } = added;
       const cached = this.deps.store.get(id);
       if (
@@ -758,14 +795,31 @@ export class PinManager {
           ? losses.tabs
           : undefined;
       const items = layout ? flattenItems(layout) : [];
-      // Another saved row may already own an intermediate id. Keep both rows in that case.
-      if (
-        intermediate.some(
-          (tabId) => scopedLosses?.has(tabId) || items.some((item) => item.tabId === tabId),
-        )
-      )
-        return;
-
+      // An earlier flush may have left the original dormant and created a temporary copy.
+      const lostId = scopedLosses?.get(removed)?.itemId;
+      const own = items.find((i) => i.tabId === removed || (i.id === lostId && i.tabId === null));
+      const copies: [number, string][] = [];
+      for (const tabId of [...intermediate, id]) {
+        const loss = scopedLosses?.get(tabId)?.itemId;
+        for (const item of items) {
+          if (
+            item.id === own?.id ||
+            (item.tabId !== tabId && !(item.tabId === null && item.id === loss))
+          )
+            continue;
+          // A saved or explicitly edited row retains its own identity.
+          const adoption = this.queryAdoptions.get(tabId);
+          if (
+            !adoption ||
+            adoption.itemId !== item.id ||
+            adoption.layoutId !== layout?.id ||
+            adoption.until <= this.now() ||
+            !sameScope(adoption.scope, added)
+          )
+            return;
+          copies.push([tabId, item.id]);
+        }
+      }
       const p = this.pending.get(removed);
       if (p && (p.windowId === null || p.windowId === windowId)) {
         clearTimeout(p.timer);
@@ -780,14 +834,13 @@ export class PinManager {
         );
       }
 
-      // An earlier flush may have left the original dormant and created a temporary copy.
-      const lostId = scopedLosses?.get(removed)?.itemId;
-      if (losses?.tabs.has(removed)) this.forgetLoss(windowId, removed);
-      if (!layout || layout.incognito !== incognito || !(cached ?? added).pinned) return;
-      const own = items.find((i) => i.tabId === removed || (i.id === lostId && i.tabId === null));
-      if (!own) return;
-      for (const copy of items)
-        if (copy.tabId === id && copy.id !== own.id) layout = removeItem(layout, copy.id);
+      if (!layout || !own || layout.incognito !== incognito || !(cached ?? added).pinned) return;
+      this.forgetLoss(windowId, removed);
+      for (const [tabId, itemId] of copies) {
+        layout = removeItem(layout, itemId);
+        this.forgetLoss(windowId, tabId);
+        this.keepAdoptedPin(tabId);
+      }
       this.layouts.set(
         layout.id,
         withTabIds(layout, (i) => (i.id === own.id ? id : i.tabId)),
@@ -833,18 +886,94 @@ export class PinManager {
   }
 
   /** Applies a panel edit, then brings Chrome's pinned block into the edited order. */
-  mutate(windowId: number, fn: (l: WindowLayout) => WindowLayout): Promise<void> {
+  mutate(
+    windowId: number,
+    fn: (l: WindowLayout) => WindowLayout,
+    movedNode?: string,
+  ): Promise<void> {
     return this.exclusive(() => {
-      this.edit(windowId, fn);
+      this.edit(windowId, fn, movedNode);
     });
   }
 
+  private heldPinSources(scope: PinScope): number[] {
+    const sources: number[] = [];
+    const losses = this.lost.get(scope.windowId);
+    for (const [id, hold] of this.replacementAdoptions) {
+      if (!hold.active() || !sameScope(hold.scope(), scope)) continue;
+      const source = hold.source();
+      if (source === undefined) continue;
+      const original = this.deps.store.get(source);
+      const tail = this.deps.store.get(id);
+      if (
+        (original?.pinned && sameScope(original, scope)) ||
+        (tail?.pinned && sameScope(tail, scope)) ||
+        (losses?.incognito === scope.incognito && losses.tabs.has(source))
+      )
+        sources.push(source);
+    }
+    return sources;
+  }
+
+  private recordPanelEdit(
+    windowId: number,
+    before: WindowLayout,
+    after: WindowLayout,
+    moved: ReadonlySet<string> = new Set(),
+  ): void {
+    for (const [tabId, adoption] of this.queryAdoptions) {
+      if (
+        adoption.layoutId !== before.id ||
+        !sameScope(adoption.scope, { windowId, incognito: before.incognito })
+      )
+        continue;
+      const previous = findNode(before, adoption.itemId);
+      const next = findNode(after, adoption.itemId);
+      if (
+        moved.has(adoption.itemId) ||
+        !previous ||
+        !next ||
+        previous.zone !== next.zone ||
+        previous.parent?.id !== next.parent?.id ||
+        JSON.stringify(previous.node) !== JSON.stringify(next.node)
+      )
+        this.keepAdoptedPin(tabId);
+    }
+    const sources = this.heldPinSources({ windowId, incognito: before.incognito });
+    if (sources.length === 0) return;
+    const activeRows = new Set(
+      flattenItems(before)
+        .filter((item) => item.tabId !== null)
+        .map((item) => item.id),
+    );
+    for (const id of sources) {
+      const loss = this.lost.get(windowId)?.tabs.get(id);
+      if (loss) activeRows.add(loss.itemId);
+    }
+    const afterItems = flattenItems(after)
+      .filter((item) => activeRows.has(item.id))
+      .map((i) => i.id);
+    const beforeItems = flattenItems(before)
+      .map((item) => item.id)
+      .filter((id) => afterItems.includes(id));
+    if (beforeItems.some((id, index) => id !== afterItems[index]))
+      this.heldOrder.set(windowId, { layoutId: before.id, incognito: before.incognito });
+  }
+
   /** mutate's body, for operations already running inside the queue. */
-  private edit(windowId: number, fn: (l: WindowLayout) => WindowLayout): void {
+  private edit(windowId: number, fn: (l: WindowLayout) => WindowLayout, movedNode?: string): void {
     if (this.closed.has(windowId)) return;
     const l = this.layoutOf(windowId);
     const next = fn(l);
     if (next === l) return;
+    const moved = movedNode === undefined ? undefined : findNode(l, movedNode)?.node;
+    const movedItems =
+      moved?.kind === 'folder'
+        ? flattenItems({ ...l, essentials: [], pinned: [moved] }).map((item) => item.id)
+        : moved
+          ? [moved.id]
+          : [];
+    this.recordPanelEdit(windowId, l, next, new Set(movedItems));
     this.layouts.set(l.id, { ...next, id: l.id });
     // A fresh edit gets a fresh set of attempts at moving Chrome.
     this.stale.delete(windowId);
@@ -1013,9 +1142,12 @@ export class PinManager {
       work.set(target.id, next);
 
       const touched: number[] = [];
+      const movedItems = new Set(picked.map((item) => item.id));
       for (const [id, l] of work) {
-        this.layouts.set(id, l);
         const w = owner.get(id);
+        const before = this.layouts.get(id);
+        if (w !== undefined && before) this.recordPanelEdit(w, before, l, movedItems);
+        this.layouts.set(id, l);
         if (w !== undefined && w !== windowId) touched.push(w);
       }
       const chrome: number[] = [];
@@ -1188,7 +1320,12 @@ export class PinManager {
    * One reconcile pass. Returns the windows whose layout changed. `own` is a window whose
    * layout was just edited: the edit is the intent, so its Chrome order is not adopted.
    */
-  private pass(ids: readonly number[], seq: number, own: number | null): Set<number> {
+  private pass(
+    ids: readonly number[],
+    seq: number,
+    own: number | null,
+    queryOnly?: (tabId: number) => boolean,
+  ): Set<number> {
     if (this.pendingMatch) {
       if (!this.tryMatch()) return new Set();
       // Nothing was reconciled while matching waited.
@@ -1202,7 +1339,7 @@ export class PinManager {
       const n = (passes.get(w) ?? 0) + 1;
       if (n > MAX_PASSES) continue;
       passes.set(w, n);
-      const r = this.reconcileOne(w, w === own, seq);
+      const r = this.reconcileOne(w, w === own, seq, queryOnly);
       if (r) {
         if (r.changed) changed.add(w);
         // Fallback for transfers the pre-pass missed.
@@ -1222,7 +1359,12 @@ export class PinManager {
    * that first sees our moves still doesn't adopt them; new moves wait until no batch is
    * outstanding, because planning against a half-applied order would repeat them.
    */
-  private reconcileOne(windowId: number, own: boolean, seq: number): ReconcileResult | null {
+  private reconcileOne(
+    windowId: number,
+    own: boolean,
+    seq: number,
+    queryOnly?: (tabId: number) => boolean,
+  ): ReconcileResult | null {
     const moving = (this.inFlight.get(windowId) ?? 0) > 0;
     this.ackSettled(windowId, seq);
     if (this.closed.has(windowId)) return null;
@@ -1276,17 +1418,39 @@ export class PinManager {
     const resumed = this.resume.delete(windowId);
     const settling = this.settlePending(windowId);
     const pending = new Map([...this.pending].map(([id, p]) => [id, p.windowId]));
+    const scope = { windowId, incognito };
+    const holdOrder = this.heldPinSources(scope).length > 0;
+    const order = this.heldOrder.get(windowId);
+    const edited = order?.layoutId === layout.id && order.incognito === incognito;
+    if (order && !edited) this.heldOrder.delete(windowId);
     const r = reconcile(layout, windowId, tabs, store, {
-      inFlight: own || staleness !== 'none' || resumed || moving || settling,
+      inFlight: own || edited || staleness !== 'none' || resumed || moving || settling,
       pending,
-      deferAdoption: (tab) => this.replacementAdoptions.get(tab.id)?.(tab) ?? false,
+      holdOrder,
+      deferAdoption: (tab) => {
+        const hold = this.replacementAdoptions.get(tab.id);
+        return !!hold?.active() && sameScope(hold.scope(), tab);
+      },
     });
     if (r.changed) {
       this.layouts.set(layout.id, r.layout);
     }
+    for (const item of r.adopted) {
+      if (item.tabId === null || !queryOnly?.(item.tabId)) continue;
+      if (sameScope(this.releasedReplacements.get(item.tabId), scope)) continue;
+      this.queryAdoptions.set(item.tabId, {
+        scope,
+        layoutId: layout.id,
+        itemId: item.id,
+        until: this.now() + REPLACEMENT_TIMEOUT_MS,
+      });
+    }
     if (r.changed || this.lost.has(windowId)) this.rememberLosses(windowId, layout, r.layout);
-    if (r.moves.length === 0) this.retries.delete(windowId);
-    else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
+    if (!holdOrder) {
+      if (r.moves.length === 0) this.retries.delete(windowId);
+      else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
+      if (edited && !stale && !moving && !settling) this.heldOrder.delete(windowId);
+    }
     if (resumed) void this.writeMoving();
     return flipped || late || urlsChanged ? { ...r, changed: true } : r;
   }
@@ -1470,6 +1634,13 @@ export class PinManager {
 
   /** Incognito and empty layouts are dropped; anything else stays as a setup, all dormant. */
   private unbind(windowId: number, notify: boolean): void {
+    this.heldOrder.delete(windowId);
+    for (const [tabId, adoption] of this.queryAdoptions) {
+      if (adoption.scope.windowId === windowId) this.keepAdoptedPin(tabId);
+    }
+    for (const [tabId, scope] of this.releasedReplacements) {
+      if (scope.windowId === windowId) this.releasedReplacements.delete(tabId);
+    }
     for (const tabId of this.lost.get(windowId)?.tabs.keys() ?? [])
       this.forgetLoss(windowId, tabId);
     const id = this.bindings.get(windowId);

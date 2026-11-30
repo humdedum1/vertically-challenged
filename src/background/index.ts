@@ -244,6 +244,7 @@ export function startBackground(): void {
    * suspension in session storage. Waking up re-reads every window. Events that arrive before
    * this finishes accumulate in `pending` and are applied by the first flush.
    */
+  const startupChanges = new ChangeSet();
   const ready: Promise<void> = (async () => {
     await detachedReady;
     const all = await browser.tabs.query({});
@@ -268,7 +269,7 @@ export function startBackground(): void {
       list.push(g);
       groupsByWindow.set(g.windowId, list);
     }
-    store.apply(new ChangeSet(), byWindow, groupsByWindow);
+    store.apply(startupChanges, byWindow, groupsByWindow);
   })();
 
   /**
@@ -277,15 +278,20 @@ export function startBackground(): void {
    * Until `ready` every window counts as being queried.
    */
   let querying: Set<number> | 'all' = 'all';
-  let queryingChanges: ChangeSet | null = null;
+  let queryingChanges: ChangeSet | null = startupChanges;
   void ready.then(() => {
-    if (querying === 'all') querying = new Set();
+    if (querying === 'all') {
+      querying = new Set();
+      queryingChanges = null;
+    }
   });
 
   const batcher = createBatcher(async () => {
     await ready;
     const changes = pending;
     pending = new ChangeSet();
+    const replacementChecks = pendingReplacementChecks;
+    pendingReplacementChecks = new Map();
     if (changes.isEmpty) return;
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
     const resynced = new Map<number, TabInfo[]>();
@@ -301,6 +307,13 @@ export function startBackground(): void {
       querying = new Set();
       queryingChanges = null;
     }
+    const queryOnly = new Set<number>();
+    for (const tabs of resynced.values()) {
+      for (const tab of tabs) {
+        if (tab.pinned && !changes.arrivals.has(tab.id) && !store.get(tab.id))
+          queryOnly.add(tab.id);
+      }
+    }
     const patches = store.apply(changes, resynced, groups);
     for (const patch of patches) {
       if (replacements.size > 0) {
@@ -308,8 +321,21 @@ export function startBackground(): void {
       }
       broadcast(patch.windowId, { type: 'patch', patch });
     }
+    const tailOrders = new Map<number, Set<number>>();
+    for (const [chain, expected] of replacementChecks) {
+      if (!resynced.has(expected.windowId)) continue;
+      let order = tailOrders.get(expected.windowId);
+      if (!order) {
+        order = new Set(store.order(expected.windowId));
+        tailOrders.set(expected.windowId, order);
+      }
+      if (order.has(expected.id)) finishReplacement(chain, expected);
+    }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
-    await pins.afterFlush(patches.map((p) => p.windowId));
+    await pins.afterFlush(
+      patches.map((p) => p.windowId),
+      (id) => queryOnly.has(id) && !pending.arrivals.has(id) && !pending.removed.has(id),
+    );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   });
 
@@ -346,6 +372,13 @@ export function startBackground(): void {
   function markResync(windowId: number): void {
     pending.resync.add(windowId);
     batcher.schedule();
+  }
+
+  /** A closed or replaced id cannot be reintroduced by an already running query. */
+  function recordTabRemoval(tabId: number): void {
+    queryingChanges?.removed.add(tabId);
+    pending.removed.add(tabId);
+    pending.upserts.delete(tabId);
   }
 
   /**
@@ -389,7 +422,14 @@ export function startBackground(): void {
     setTimeout(() => browser.tabs.onUpdated.removeListener(onLoaded), 30_000);
   }
 
+  function recordNativeArrival(tabId: number): void {
+    pending.arrivals.add(tabId);
+    queryingChanges?.arrivals.add(tabId);
+    pins.keepAdoptedPin(tabId);
+  }
+
   browser.tabs.onCreated.addListener((tab) => {
+    if (tab.id !== undefined) recordNativeArrival(tab.id);
     const info = toTabInfo(tab);
     if (info) logOp({ kind: 'create', windowId: tab.windowId, tab: info, index: tab.index });
     else markResync(tab.windowId);
@@ -427,6 +467,7 @@ export function startBackground(): void {
       );
     const info = toTabInfo(tab);
     if (!info) return;
+    if (changeInfo.pinned !== undefined) recordNativeArrival(info.id);
     if (changeInfo.favIconUrl) noteIcons([info]);
     pending.upserts.set(info.id, info);
     // Pinning reorders the tab strip; group changes may too.
@@ -440,8 +481,10 @@ export function startBackground(): void {
     void detachedReady.then(async () => {
       if (detachedTabs.delete(tabId)) await saveDetached();
     });
-    pending.removed.add(tabId);
-    pending.upserts.delete(tabId);
+    recordTabRemoval(tabId);
+    pins.keepAdoptedPin(tabId);
+    const chain = replacements.get(tabId);
+    if (chain) chain.ambiguous = true;
     logOp({ kind: 'remove', windowId, tabId });
   });
   browser.tabs.onActivated.addListener(({ tabId, windowId }) => {
@@ -457,10 +500,16 @@ export function startBackground(): void {
   // The new window is queried rather than given the tab's last known state: Chrome
   // changes a tab on the way (a pinned tab moved by the API arrives unpinned) and reports
   // that against the old window, before the detach.
-  browser.tabs.onAttached.addListener((_id, { newWindowId }) => markResync(newWindowId));
-  browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) =>
-    logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition }),
-  );
+  browser.tabs.onAttached.addListener((id, { newWindowId }) => {
+    recordNativeArrival(id);
+    markResync(newWindowId);
+  });
+  browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) => {
+    recordNativeArrival(tabId);
+    const chain = replacements.get(tabId);
+    if (chain) chain.ambiguous = true;
+    logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition });
+  });
   type ReplacementScope = Pick<TabInfo, 'windowId' | 'incognito'>;
   type ReplacementChain = {
     ids: number[];
@@ -470,6 +519,7 @@ export function startBackground(): void {
     timer: ReturnType<typeof setTimeout>;
   };
   const replacements = new Map<number, ReplacementChain>();
+  let pendingReplacementChecks = new Map<ReplacementChain, TabInfo>();
   const MAX_REPLACEMENT_IDS = 2048;
   let replacementOverflowUntil = 0;
   const forgetReplacement = (chain: ReplacementChain) => {
@@ -486,10 +536,52 @@ export function startBackground(): void {
     const chain = replacements.get(tab.id);
     if (chain) checkReplacementScope(chain, tab);
   }
+  function currentTail(chain: ReplacementChain, id: number): boolean {
+    return (
+      replacements.get(id) === chain &&
+      chain.ids.at(-1) === id &&
+      !chain.ambiguous &&
+      Date.now() >= replacementOverflowUntil
+    );
+  }
+
+  function finishReplacement(
+    chain: ReplacementChain,
+    expected: ReplacementScope & { id: number },
+  ): void {
+    const { id, windowId, incognito } = expected;
+    const live = store.get(id);
+    const [first, ...rest] = chain.ids;
+    if (
+      first === undefined ||
+      !live?.pinned ||
+      live.windowId !== windowId ||
+      live.incognito !== incognito
+    )
+      return;
+    pins.onReplaced(live, first, rest.slice(0, -1), () => {
+      const newer = pending.upserts.get(id);
+      if (
+        !currentTail(chain, id) ||
+        pending.removed.has(id) ||
+        (newer && (!newer.pinned || newer.windowId !== windowId || newer.incognito !== incognito))
+      )
+        return false;
+      forgetReplacement(chain);
+      for (const [tabId, release] of chain.releaseAdoptions) {
+        // Keep deferring any intermediate still visible in an older structural snapshot.
+        if (tabId !== id && store.get(tabId)) continue;
+        chain.releaseAdoptions.delete(tabId);
+        release();
+      }
+      if (chain.releaseAdoptions.size === 0) clearTimeout(chain.timer);
+      return true;
+    });
+  }
+
   browser.tabs.onReplaced.addListener((added, removed) => {
     // Discards and prerender/instant swaps replace the tab id in place.
-    queryingChanges?.removed.add(removed);
-    pending.removed.add(removed);
+    recordTabRemoval(removed);
     batcher.schedule();
 
     // Record the link before tabs.get: a second swap can already have removed the added tab.
@@ -523,16 +615,15 @@ export function startBackground(): void {
         chain.ids.push(id);
         replacements.set(id, chain);
       }
-      if (!chain.ambiguous) {
+      if (!chain.releaseAdoptions.has(added)) {
         const entry = chain;
         entry.releaseAdoptions.set(
           added,
           pins.deferReplacementAdoption(
             added,
-            (tab) =>
-              !entry.ambiguous &&
-              entry.scope?.windowId === tab.windowId &&
-              entry.scope.incognito === tab.incognito,
+            () => entry.scope,
+            () => !entry.ambiguous,
+            () => entry.ids[0],
           ),
         );
       }
@@ -542,25 +633,13 @@ export function startBackground(): void {
         const info = toTabInfo(t);
         if (info?.id === added && chain && replacements.get(added) === chain) {
           checkReplacementScope(chain, info);
-          const [first, ...rest] = chain.ids;
-          if (
-            first !== undefined &&
-            !chain.ambiguous &&
-            rest.at(-1) === added &&
-            Date.now() >= replacementOverflowUntil
-          ) {
-            forgetReplacement(chain);
-            const release = chain.releaseAdoptions.get(added);
-            chain.releaseAdoptions.delete(added);
-            // A queued pass may still see an intermediate tab before its removal flush.
-            if (chain.releaseAdoptions.size === 0) clearTimeout(chain.timer);
-            pins.onReplaced(info, first, rest.slice(0, -1));
-            release?.();
-          }
+          if (info.pinned && currentTail(chain, added)) pendingReplacementChecks.set(chain, info);
         }
         markResync(t.windowId);
       },
-      () => {},
+      () => {
+        if (chain?.scope && currentTail(chain, added)) markResync(chain.scope.windowId);
+      },
     );
   });
 

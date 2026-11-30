@@ -1177,7 +1177,7 @@ describe('PinManager when Chrome replaces a tab id', () => {
   it('keeps one item in place when a flush shows the new id before onReplaced', async () => {
     const { t, pins } = await folderWindow();
     t.resync(1, swapped);
-    await pins.afterFlush([1]);
+    await pins.afterFlush([1], (id) => id === 20);
     pins.onReplaced(replacement, 10);
     await settle();
 
@@ -1207,7 +1207,7 @@ describe('PinManager when Chrome replaces a tab id', () => {
   it('keeps one item when a flush shows both ids before onReplaced', async () => {
     const { t, pins } = await folderWindow();
     t.resync(1, [pinned(10, 1, 'https://a.com/'), ...swapped]);
-    await pins.afterFlush([1]);
+    await pins.afterFlush([1], (id) => id === 20);
     pins.onReplaced(replacement, 10);
     t.resync(1, swapped);
     await pins.afterFlush([1]);
@@ -1271,7 +1271,7 @@ describe('PinManager when Chrome replaces a tab id', () => {
   it('keeps the same-URL sibling in the folder when a replacement appears first', async () => {
     const { t, pins } = await duplicateFolder(2);
     t.resync(1, [duplicateTab(20), duplicateTab(11)]);
-    await pins.afterFlush([1]);
+    await pins.afterFlush([1], (id) => id === 20);
     pins.onReplaced(duplicateTab(20), 10);
     await settle();
     const saved = (t.local.data.get(LAYOUTS_KEY) as LayoutStore).layouts[0];
@@ -1293,7 +1293,8 @@ describe('PinManager when Chrome replaces a tab id', () => {
       1,
       originals.map((old) => duplicateTab(old.id + 1000)),
     );
-    await pins.afterFlush([1]);
+    const queried = new Set(originals.map((old) => old.id + 1000));
+    await pins.afterFlush([1], (id) => queried.has(id));
     t.resync(2, []);
     await pins.afterFlush([2]);
     for (const old of originals) pins.onReplaced(duplicateTab(old.id + 1000), old.id);
@@ -1305,10 +1306,10 @@ describe('PinManager when Chrome replaces a tab id', () => {
   it('expires a lost binding independently of a newer loss in the same window', async () => {
     const { t, pins } = await duplicateFolder(2);
     t.resync(1, [duplicateTab(11), duplicateTab(20)]);
-    await pins.afterFlush([1]);
+    await pins.afterFlush([1], (id) => id === 20);
     await vi.advanceTimersByTimeAsync(4000);
     t.resync(1, [duplicateTab(20), duplicateTab(21)]);
-    await pins.afterFlush([1]);
+    await pins.afterFlush([1], (id) => id === 21);
     await vi.advanceTimersByTimeAsync(1500);
     pins.onReplaced(duplicateTab(20), 10);
     pins.onReplaced(duplicateTab(21), 11);
@@ -1334,7 +1335,7 @@ describe('PinManager when Chrome replaces a tab id', () => {
     expect(rows(pins.layoutOf(1))).toEqual([['i10', null]]);
 
     t.resync(1, [duplicateTab(21)]);
-    await pins.afterFlush([1]);
+    await pins.afterFlush([1], (id) => id === 21);
     pins.onReplaced(duplicateTab(21), 999);
     await pins.afterFlush([1]);
     expect(rows(pins.layoutOf(1))).toEqual([['i10', 21]]);
@@ -1376,7 +1377,7 @@ describe('PinManager when Chrome replaces a tab id', () => {
       await pins.loaded;
       await settle();
       t.resync(2, [pinned(20, 2, duplicateUrl, { incognito })]);
-      await pins.afterFlush([2]);
+      await pins.afterFlush([2], (id) => id === 20);
       pins.onReplaced(pinned(20, 2, duplicateUrl, { incognito }), 10);
       await settle();
       expect(rows(pins.layoutOf(1))).toEqual([['shared', null]]);

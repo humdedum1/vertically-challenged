@@ -212,6 +212,36 @@ describe('named window restart matching', () => {
     expect(matches.get(7)?.layoutId).toBe('Home');
     expect(matches.get(8)?.layoutId).toBe('Work');
   });
+
+  it.each([true, false])(
+    'keeps distinctive pin matches when one pin is shared (work has its own pins: %s)',
+    (distinctWork) => {
+      const mail = 'https://mail.test/';
+      const work = distinctWork ? [mail, 'https://work1.test/', 'https://work2.test/'] : [mail];
+      const home = [mail, 'https://home1.test/', 'https://home2.test/'];
+      const docs = ['https://docs.test/a', 'https://docs.test/b', 'https://docs.test/c'];
+      const matches = matchLayouts(
+        [
+          layout(
+            'Work',
+            work.map((url) => item(url)),
+            { name: 'Work', tabUrls: work },
+          ),
+          layout(
+            'Home',
+            home.map((url) => item(url)),
+            { name: 'Home', tabUrls: [...home, ...docs] },
+          ),
+        ],
+        [
+          { ...win(1, tabs(...work)), urls: [...work, ...docs] },
+          { ...win(2, tabs(...home)), urls: [...home, 'https://new-home.test/'] },
+        ],
+      );
+      expect(matches.get(1)?.layoutId).toBe('Work');
+      expect(matches.get(2)?.layoutId).toBe('Home');
+    },
+  );
 });
 
 it('does not swap named layouts with identical pinned and regular tabs', () => {
@@ -308,6 +338,14 @@ describe('pinned tabs copied into every window', () => {
       [open(1, own('one', 1)), open(2, work)],
     );
     expect(ids(m)).toEqual({ 1: 'Pins' });
+  });
+
+  it('does not claim a stale name through one URL when there is no pinned match', () => {
+    const m = matchLayouts(
+      [saved('Stale', [], own('one', 1))],
+      [open(1, own('one', 1)), open(2, work)],
+    );
+    expect(m.size).toBe(0);
   });
 
   it('never treats a pin as copied across the incognito boundary', () => {

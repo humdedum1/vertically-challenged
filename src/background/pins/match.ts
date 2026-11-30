@@ -79,7 +79,8 @@ interface MatchWindow {
  * Saved URLs break pinned-match ties and recover named windows without pins when a
  * strict majority overlaps. Ambiguous named windows stay unmatched.
  * Pinned tabs that another of the `open` windows also has cannot tell windows apart, so
- * saved URLs are compared without them, and then decide before the pinned tabs do.
+ * saved URLs are compared without them. Two or more matching URLs can take priority
+ * unless qualifying pinned evidence distinguishes the window or the layout.
  */
 export function matchLayouts(
   layouts: readonly WindowLayout[],
@@ -95,6 +96,8 @@ export function matchLayouts(
   }[] = [];
   const urlCandidates: typeof candidates = [];
   const copiedCandidates: typeof candidates = [];
+  const distinctiveWindows = new Set<number>();
+  const distinctiveLayouts = new Set<string>();
   const pinnedUrls = open.map((w) => ({
     ...w,
     set: new Set(w.pinned.map((t) => normalise(t.url))),
@@ -106,6 +109,9 @@ export function matchLayouts(
     const copied = new Set(
       w.pinned.map((t) => normalise(t.url)).filter((url) => others.some((o) => o.set.has(url))),
     );
+    const distinctivePins = new Set(
+      w.pinned.filter((t) => !copied.has(normalise(t.url))).map((t) => t.id),
+    );
     const own = (urls: readonly string[] = []) =>
       new Set(urls.map(normalise).filter((url) => !copied.has(url)));
     const need = Math.ceil(w.pinned.length / 2);
@@ -116,10 +122,18 @@ export function matchLayouts(
       const live = own(w.urls?.slice(0, MAX_ITEMS));
       const overlap = [...live].filter((url) => saved.has(url)).length;
       const c = { windowId: w.windowId, layout, bind, overlap };
-      const majority = layout.name && overlap > Math.max(saved.size, live.size) / 2;
-      if (majority && copied.size > 0 && overlap >= 2) copiedCandidates.push(c);
-      if (bind.size > 0 && bind.size >= need) candidates.push(c);
-      else if (majority) urlCandidates.push(c);
+      const majority =
+        layout.name &&
+        (copied.size === 0 || overlap >= 2) &&
+        overlap > Math.max(saved.size, live.size) / 2;
+      if (majority && copied.size > 0) copiedCandidates.push(c);
+      if (bind.size > 0 && bind.size >= need) {
+        candidates.push(c);
+        if ([...bind.values()].some((id) => distinctivePins.has(id))) {
+          distinctiveWindows.add(w.windowId);
+          distinctiveLayouts.add(layout.id);
+        }
+      } else if (majority) urlCandidates.push(c);
     }
   }
   candidates.sort(
@@ -153,7 +167,11 @@ export function matchLayouts(
       taken.add(c.layout.id);
     }
   };
-  matchUrls(copiedCandidates);
+  matchUrls(
+    copiedCandidates.filter(
+      (c) => !distinctiveWindows.has(c.windowId) && !distinctiveLayouts.has(c.layout.id),
+    ),
+  );
   for (const c of candidates) {
     if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
     if (

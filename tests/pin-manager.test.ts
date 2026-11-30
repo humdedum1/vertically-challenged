@@ -967,6 +967,30 @@ describe('PinManager late-restored windows', () => {
     expect(pins.setups().map((x) => x.id)).toEqual([ID(2)]);
   });
 
+  it('keeps a user-named layout when a waiting late window finishes settling', async () => {
+    const { t, pins, advance } = await coldStart();
+    advance(30_000);
+    t.setWindows([
+      { id: 7, incognito: false, focused: false },
+      { id: 8, incognito: false, focused: true },
+    ]);
+    t.resync(8, [pinned(20, 8, 'https://c.com/'), pinned(21, 8, 'https://d.com/')]);
+    await pins.afterFlush([8]);
+    const waiting = pins.layoutOf(8);
+    expect(flattenItems(waiting)).toEqual([]);
+
+    await pins.mutate(8, (l) => ({ ...l, name: 'Mine' }));
+    advance(2_000);
+    await settle();
+
+    const named = pins.layoutOf(8);
+    expect(named.name).toBe('Mine');
+    expect(named.id).toBe(waiting.id);
+    expect(named.essentials).toEqual([]);
+    expect(flattenItems(named).map((i) => i.tabId)).toEqual([20, 21]);
+    expect(pins.setups()).toMatchObject([{ id: ID(2), itemCount: 2 }]);
+  });
+
   it('keeps the grace period across a worker restart', async () => {
     const { t, advance } = await coldStart();
     advance(20_000);
@@ -1337,6 +1361,48 @@ describe('named windows without pinned tabs', () => {
     await settle();
     expect(pins.layoutOf(7).name).toBe('Home');
   });
+
+  it.each([[7], [7, 8]].map((batch) => ({ batch })))(
+    'keeps indistinguishable late windows unnamed when flushing $batch at timeout',
+    async ({ batch }) => {
+      const mail = 'https://mail.test/';
+      const pinUrls = [mail, 'https://chat.test/', 'https://calendar.test/', 'https://files.test/'];
+      const docs = ['https://docs.test/a', 'https://docs.test/b'];
+      const saved = layout(1, [item('mail', mail)], {
+        name: 'Work',
+        tabUrls: [mail, ...docs],
+      });
+      const t = setup({
+        windows: { 2: [tab(20, { windowId: 2, url: 'chrome://newtab/' })] },
+        local: { [LAYOUTS_KEY]: stored([saved]) },
+      });
+      let clock = 1_000_000;
+      t.deps.now = () => clock;
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+
+      t.setWindows([2, 7, 8].map((id) => ({ id, focused: false, incognito: false })));
+      for (const id of [7, 8]) {
+        t.resync(id, [
+          ...pinUrls.map((url, i) => pinned(id * 100 + i, id, url)),
+          ...docs.map((url, i) => tab(id * 100 + 10 + i, { windowId: id, url })),
+        ]);
+      }
+      await pins.afterFlush([7, 8]);
+      clock += 6000;
+      await pins.afterFlush(batch);
+      expect(pins.layoutOf(7).name).toBeNull();
+      expect(pins.layoutOf(8).name).toBeNull();
+      expect(flattenItems(pins.layoutOf(7))).toHaveLength(pinUrls.length);
+      expect(flattenItems(pins.layoutOf(8))).toHaveLength(batch.includes(8) ? pinUrls.length : 0);
+
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(pins.layoutOf(7).name).toBeNull();
+      expect(pins.layoutOf(8).name).toBeNull();
+      expect(pins.setups().map((setup) => setup.id)).toContain(saved.id);
+    },
+  );
 });
 
 it('keeps a named window after close and keeps incognito evidence off disk', async () => {

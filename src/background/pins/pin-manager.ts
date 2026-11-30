@@ -162,6 +162,8 @@ export class PinManager {
   private readonly restartMatched = new Set<number>();
   /** Late windows waiting for their tabs to settle, with when each was first seen. */
   private readonly lateWaiting = new Map<number, { since: number; signature: string }>();
+  /** Unmatched timeouts still compete for identity while their peers are waiting. */
+  private readonly lateTimedOut = new Set<number>();
   /** Late windows already matched (or found unmatched); they are reconciled normally. */
   private readonly lateDone = new Set<number>();
   private lateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -436,6 +438,7 @@ export class PinManager {
     this.lateCandidates.clear();
     this.restartMatched.clear();
     this.lateDone.clear();
+    this.lateTimedOut.clear();
     // Windows still waiting stay queued: resolveLate reconciles them without matching.
     this.lateDirty = true;
     this.markDirty(true);
@@ -487,6 +490,7 @@ export class PinManager {
     const w = this.lateWaiting.get(windowId);
     if (w && now - w.since >= LATE_SETTLE_MAX_MS) return false;
     if (!w || w.signature !== signature) {
+      this.lateTimedOut.delete(windowId);
       this.lateWaiting.set(windowId, { since: w?.since ?? now, signature });
       if (this.lateTimer !== null) clearTimeout(this.lateTimer);
       this.lateTimer = setTimeout(() => {
@@ -497,39 +501,45 @@ export class PinManager {
     return true;
   }
 
+  private matchWaitingLate(): Map<number, Match> {
+    const windows = [...this.lateWaiting.keys(), ...this.lateTimedOut].flatMap((windowId) => {
+      if (this.closed.has(windowId)) return [];
+      const l = this.boundLayout(windowId);
+      if (l && !isEmptyLayout(l) && (l.name || !this.lateTimedOut.has(windowId))) return [];
+      const w = this.matchWindow(windowId);
+      return w.urls.length > 0 ? [w] : [];
+    });
+    const matches = matchLayouts(
+      this.lateCandidateLayouts(),
+      windows,
+      this.deps.windows().map((w) => this.matchWindow(w.id)),
+    );
+    for (const windowId of this.lateTimedOut) matches.delete(windowId);
+    return matches;
+  }
+
   /** Matches every waiting late window at once, so the best pairs win, not the first. */
   private resolveLate(): void {
     const ids = [...this.lateWaiting.keys()].filter((w) => !this.closed.has(w));
+    const matches = ids.length > 0 && this.inLateRestore() ? this.matchWaitingLate() : null;
     this.lateWaiting.clear();
-    if (ids.length === 0) return;
-    if (this.inLateRestore()) {
-      const windows = ids.flatMap((windowId) => {
-        const tabs = this.deps.store.snapshot(windowId).tabs;
-        const l = this.boundLayout(windowId);
-        if ((l && !isEmptyLayout(l)) || tabs.length === 0) return [];
-        return [this.matchWindow(windowId)];
-      });
-      const matches = matchLayouts(
-        this.lateCandidateLayouts(),
-        windows,
-        this.deps.windows().map((w) => this.matchWindow(w.id)),
-      );
+    if (matches?.size) {
       // Only a match is final: restored tabs can show about:blank until their URL arrives, so
       // an unmatched window is tried again when its tabs change, until the grace period ends.
       for (const windowId of matches.keys()) this.lateDone.add(windowId);
       for (const [windowId, m] of matches) this.bindMatch(windowId, m);
-      if (matches.size > 0) this.publishSetups();
+      this.publishSetups();
     }
-    this.publish(this.pass(ids, 0, null));
+    if (ids.length > 0) this.publish(this.pass(ids, 0, null));
+    if (this.lateWaiting.size === 0) this.lateTimedOut.clear();
   }
 
-  /** resolveLate for one window that has waited LATE_SETTLE_MAX_MS. */
+  /** Applies only the timed-out window's result so younger waiters can keep settling. */
   private matchOneLate(windowId: number): boolean {
-    const m = matchLayouts(
-      this.lateCandidateLayouts(),
-      [this.matchWindow(windowId)],
-      this.deps.windows().map((w) => this.matchWindow(w.id)),
-    ).get(windowId);
+    const m = this.matchWaitingLate().get(windowId);
+    this.lateWaiting.delete(windowId);
+    if (this.lateWaiting.size === 0) this.lateTimedOut.clear();
+    else if (!m) this.lateTimedOut.add(windowId);
     if (!m) return false;
     this.bindMatch(windowId, m);
     this.publishSetups();
@@ -1163,9 +1173,8 @@ export class PinManager {
     let late = false;
     if (this.inLateRestore()) {
       // Left alone (no layout yet, nothing adopted) until resolveLate matches it.
-      if (this.lateEligible(windowId, tabs) && this.holdLate(windowId, tabs)) return null;
-      if (this.lateWaiting.delete(windowId)) {
-        // Waited its maximum: matched on its own, now (and again on a later change if not).
+      if (this.lateEligible(windowId, tabs)) {
+        if (this.holdLate(windowId, tabs)) return null;
         late = this.matchOneLate(windowId);
         if (late) this.lateDone.add(windowId);
       }

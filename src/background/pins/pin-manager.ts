@@ -110,6 +110,7 @@ const MAX_MOVE_RETRIES = 3;
 const MAX_PASSES = 4;
 /** How long a tab our command is pinning may take to show up pinned before reconcile stops waiting. */
 const PENDING_TIMEOUT_MS = 5000;
+export const REPLACEMENT_TIMEOUT_MS = 5000;
 /**
  * After a cold start Chrome may restore some windows, or some of a window's pinned tabs,
  * after restart matching ran. For this long, such arrivals are still matched against
@@ -129,6 +130,12 @@ interface Settled {
   /** Only an afterFlush called after this point has seen the moves' events. */
   seq: number;
   timer: ReturnType<typeof setTimeout>;
+}
+
+interface LostPins {
+  layoutId: string;
+  incognito: boolean;
+  tabs: Map<number, { itemId: string; timer: ReturnType<typeof setTimeout> }>;
 }
 
 export class PinManager {
@@ -184,8 +191,9 @@ export class PinManager {
   >();
   /** Dormant items whose tab is being created; a second open of the same item is dropped. */
   private readonly opening = new Set<string>();
-  /** Tab id → the item a pass made dormant when that tab vanished; onReplaced may give it back. */
-  private readonly lost = new Map<number, string>();
+  /** One recent loss per dormant item, scoped to the window and layout that owned it. */
+  private readonly lost = new Map<number, LostPins>();
+  private readonly replacementAdoptions = new Map<number, (tab: TabInfo) => boolean>();
 
   constructor(private readonly deps: PinManagerDeps) {
     this.loaded = this.load().catch((err: unknown) => {
@@ -704,55 +712,99 @@ export class PinManager {
     return this.exclusive(() => this.publish(this.pass(ids, seq, null)));
   }
 
+  /** Let a replacement claim its saved row before reconciliation adopts a new row. */
+  deferReplacementAdoption(tabId: number, matches: (tab: TabInfo) => boolean): () => void {
+    let deferred = false;
+    const hold = (tab: TabInfo) => {
+      if (!matches(tab)) return false;
+      deferred = true;
+      return true;
+    };
+    this.replacementAdoptions.set(tabId, hold);
+    return () => {
+      void this.exclusive(() => {
+        if (this.replacementAdoptions.get(tabId) !== hold) return;
+        this.replacementAdoptions.delete(tabId);
+        const tab = this.deps.store.get(tabId);
+        if (deferred && tab?.pinned) this.publish(this.pass([tab.windowId], 0, null));
+      });
+    };
+  }
+
   /**
    * Chrome can swap a tab for a new id in place (discarding it, prerender swaps). Items,
    * pending commands and given-up orders follow the new id, so the item keeps its tab
-   * instead of turning dormant next to a second item minted for the "new" tab. Queued, so
-   * it lands before the flush that shows the new id.
+   * instead of turning dormant next to a second item minted for the "new" tab. The added
+   * tab's browser metadata identifies the only window eligible for recovery.
    */
-  onReplaced(added: number, removed: number): void {
+  onReplaced(
+    added: Pick<TabInfo, 'id' | 'windowId' | 'incognito' | 'pinned'>,
+    removed: number,
+    intermediate: readonly number[] = [],
+  ): void {
     void this.exclusive(() => {
-      const changed = new Set<number>();
-      // A flush may have seen the new id first: the item went dormant (see `lost`) and the
-      // new tab was adopted as a second item. The original takes the tab back; the copy goes.
-      const lostItem = this.lost.get(removed);
-      this.lost.delete(removed);
-      for (const [w, id] of this.bindings) {
-        let l = this.layouts.get(id);
-        const own =
-          l &&
-          flattenItems(l).find(
-            (i) => i.tabId === removed || (i.id === lostItem && i.tabId === null),
-          );
-        if (!l || !own) continue;
-        for (const copy of flattenItems(l))
-          if (copy.tabId === added && copy.id !== own.id) l = removeItem(l, copy.id);
-        this.layouts.set(
-          id,
-          withTabIds(l, (i) => (i.id === own.id ? added : i.tabId)),
-        );
-        changed.add(w);
-      }
+      const { id, windowId, incognito } = added;
+      const cached = this.deps.store.get(id);
+      if (
+        this.closed.has(windowId) ||
+        (cached && (cached.windowId !== windowId || cached.incognito !== incognito))
+      )
+        return;
+
+      let layout = this.boundLayout(windowId);
+      const losses = this.lost.get(windowId);
+      const scopedLosses =
+        losses?.layoutId === layout?.id && losses?.incognito === incognito
+          ? losses.tabs
+          : undefined;
+      const items = layout ? flattenItems(layout) : [];
+      // Another saved row may already own an intermediate id. Keep both rows in that case.
+      if (
+        intermediate.some(
+          (tabId) => scopedLosses?.has(tabId) || items.some((item) => item.tabId === tabId),
+        )
+      )
+        return;
+
       const p = this.pending.get(removed);
-      if (p) {
+      if (p && (p.windowId === null || p.windowId === windowId)) {
+        clearTimeout(p.timer);
         this.pending.delete(removed);
-        this.pending.set(added, p);
+        this.expect(id, p.windowId);
       }
-      // Until the store has seen the new id, a flush would find the item's tab unknown and
-      // make it dormant, then adopt the new tab as a second item.
-      for (const w of changed) {
-        const t = this.deps.store.get(added);
-        if (!p && !(t?.pinned && t.windowId === w)) this.expect(added, w);
+      const order = this.stale.get(windowId);
+      if (order?.includes(removed)) {
+        this.stale.set(
+          windowId,
+          order.map((tabId) => (tabId === removed ? id : tabId)),
+        );
       }
-      for (const [w, order] of this.stale) {
-        if (order.includes(removed))
-          this.stale.set(
-            w,
-            order.map((id) => (id === removed ? added : id)),
-          );
-      }
-      this.publish(changed);
+
+      // An earlier flush may have left the original dormant and created a temporary copy.
+      const lostId = scopedLosses?.get(removed)?.itemId;
+      if (losses?.tabs.has(removed)) this.forgetLoss(windowId, removed);
+      if (!layout || layout.incognito !== incognito || !(cached ?? added).pinned) return;
+      const own = items.find((i) => i.tabId === removed || (i.id === lostId && i.tabId === null));
+      if (!own) return;
+      for (const copy of items)
+        if (copy.tabId === id && copy.id !== own.id) layout = removeItem(layout, copy.id);
+      this.layouts.set(
+        layout.id,
+        withTabIds(layout, (i) => (i.id === own.id ? id : i.tabId)),
+      );
+      // A flush can still lack the added id even though Chrome has reported it.
+      if (!cached && !this.pending.has(id)) this.expect(id, windowId);
+      this.publish(new Set([windowId]));
     });
+  }
+
+  private forgetLoss(windowId: number, tabId: number): void {
+    const losses = this.lost.get(windowId);
+    const entry = losses?.tabs.get(tabId);
+    if (!losses || !entry) return;
+    clearTimeout(entry.timer);
+    losses.tabs.delete(tabId);
+    if (losses.tabs.size === 0) this.lost.delete(windowId);
   }
 
   /** Freeze the last complete layout before shutdown's tab-removal events are flushed. */
@@ -1227,19 +1279,46 @@ export class PinManager {
     const r = reconcile(layout, windowId, tabs, store, {
       inFlight: own || staleness !== 'none' || resumed || moving || settling,
       pending,
+      deferAdoption: (tab) => this.replacementAdoptions.get(tab.id)?.(tab) ?? false,
     });
     if (r.changed) {
       this.layouts.set(layout.id, r.layout);
-      const now = new Map(flattenItems(r.layout).map((i) => [i.id, i.tabId]));
-      for (const i of flattenItems(layout))
-        if (i.tabId !== null && now.get(i.id) === null) this.lost.set(i.tabId, i.id);
-      // shortcut: oldest entries dropped past 100; onReplaced follows its discard within a flush or two.
-      for (const k of this.lost.keys()) if (this.lost.size > 100) this.lost.delete(k);
     }
+    if (r.changed || this.lost.has(windowId)) this.rememberLosses(windowId, layout, r.layout);
     if (r.moves.length === 0) this.retries.delete(windowId);
     else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
     if (resumed) void this.writeMoving();
     return flipped || late || urlsChanged ? { ...r, changed: true } : r;
+  }
+
+  private rememberLosses(windowId: number, before: WindowLayout, after: WindowLayout): void {
+    const previous = new Map(flattenItems(before).map((i) => [i.id, i.tabId]));
+    const current = new Map(flattenItems(after).map((i) => [i.id, i.tabId]));
+    const losses = this.lost.get(windowId);
+    if (losses) {
+      for (const [tabId, { itemId }] of losses.tabs) {
+        if (
+          losses.layoutId !== before.id ||
+          losses.incognito !== before.incognito ||
+          previous.get(itemId) !== null ||
+          current.get(itemId) !== null
+        )
+          this.forgetLoss(windowId, tabId);
+      }
+    }
+    for (const [itemId, tabId] of previous) {
+      if (tabId === null || current.get(itemId) !== null || this.deps.store.get(tabId)) continue;
+      const owner = this.lost.get(windowId) ?? {
+        layoutId: before.id,
+        incognito: before.incognito,
+        tabs: new Map(),
+      };
+      owner.tabs.set(tabId, {
+        itemId,
+        timer: setTimeout(() => this.forgetLoss(windowId, tabId), REPLACEMENT_TIMEOUT_MS),
+      });
+      this.lost.set(windowId, owner);
+    }
   }
 
   /**
@@ -1391,6 +1470,8 @@ export class PinManager {
 
   /** Incognito and empty layouts are dropped; anything else stays as a setup, all dormant. */
   private unbind(windowId: number, notify: boolean): void {
+    for (const tabId of this.lost.get(windowId)?.tabs.keys() ?? [])
+      this.forgetLoss(windowId, tabId);
     const id = this.bindings.get(windowId);
     if (id === undefined) return;
     this.bindings.delete(windowId);

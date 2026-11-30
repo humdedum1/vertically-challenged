@@ -128,6 +128,21 @@ describe('TabStore', () => {
     expect(patches).toEqual([{ windowId: 1, removed: [2], order: [1] }]);
   });
 
+  it('removes a replaced tab even when an in-flight query still returns it', () => {
+    const store = new TabStore();
+    const old = tab(1, { pinned: true });
+    const sibling = tab(2, { pinned: true });
+    load(store, [[1, [old, sibling]]]);
+    const cs = new ChangeSet();
+    cs.resync.add(1);
+    cs.removed.add(old.id);
+    expect(store.apply(cs, resync([1, [old, sibling]]))).toEqual([
+      { windowId: 1, removed: [old.id], order: [sibling.id] },
+    ]);
+    expect(store.snapshot(1).tabs).toEqual([sibling]);
+    expect(store.get(old.id)).toBeUndefined();
+  });
+
   it('activation flips exactly the old and new active tabs', () => {
     const store = new TabStore();
     load(store, [[1, [tab(1, { active: true }), tab(2), tab(3)]]]);

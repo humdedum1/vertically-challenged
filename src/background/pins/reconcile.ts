@@ -45,6 +45,7 @@ export function reconcile(
      * item keeps the binding, and no window adopts the tab as a new item.
      */
     pending?: ReadonlyMap<number, number | null>;
+    deferAdoption?: (tab: TabInfo) => boolean;
   },
 ): ReconcileResult {
   const pending = opts.pending ?? new Map<number, number | null>();
@@ -95,8 +96,14 @@ export function reconcile(
   // Rule 2: pinned tabs no item knows about become plain items; rule 3 then places them.
   // One on a URL the layout can't store stays a stray pinned tab until it navigates.
   const budget = MAX_ITEMS - flattenItems(out).length;
+  let deferred = false;
   const fresh: PinItem[] = windowTabs
-    .filter((t) => t.pinned && !bound.has(t.id) && !pending.has(t.id) && isLayoutUrl(t.url))
+    .filter((t) => {
+      if (!t.pinned || bound.has(t.id) || pending.has(t.id) || !isLayoutUrl(t.url)) return false;
+      if (!opts.deferAdoption?.(t)) return true;
+      deferred = true;
+      return false;
+    })
     .slice(0, Math.max(0, budget))
     .map((t) => ({
       kind: 'item',
@@ -114,16 +121,19 @@ export function reconcile(
   const liveItems = (l: WindowLayout) =>
     flattenItems(l).filter((i) => i.tabId !== null && pinnedIds.has(i.tabId));
 
+  // A deferred pin's layout position is unknown until the replacement is resolved.
   // Rule 3: the user reordered in Chrome's strip; adopt that order.
-  if (!opts.inFlight) out = adoptChromeOrder(out, windowTabs, liveItems(out));
+  if (!opts.inFlight && !deferred) out = adoptChromeOrder(out, windowTabs, liveItems(out), fresh);
 
   // Rule 4: whatever still differs is put right in Chrome.
   const firstUnpinned = windowTabs.find((t) => !t.pinned);
-  const moves = planMoves(
-    windowTabs.map((t) => t.id),
-    liveItems(out).map((i) => i.tabId as number),
-    firstUnpinned?.id ?? null,
-  );
+  const moves = deferred
+    ? []
+    : planMoves(
+        windowTabs.map((t) => t.id),
+        liveItems(out).map((i) => i.tabId as number),
+        firstUnpinned?.id ?? null,
+      );
 
   const changed = out !== layout || transfers.length > 0;
   return { layout: changed ? out : layout, transfers, moves, changed };
@@ -146,6 +156,7 @@ function adoptChromeOrder(
   l: WindowLayout,
   windowTabs: readonly TabInfo[],
   live: readonly PinItem[],
+  fresh: readonly PinItem[],
 ): WindowLayout {
   const byTab = new Map(live.map((i) => [i.tabId as number, i.id]));
   const chrome: string[] = [];
@@ -157,7 +168,18 @@ function adoptChromeOrder(
   if (chrome.every((id, k) => id === layoutOrder[k])) return l;
 
   const pos = new Map(chrome.map((id, k) => [id, k]));
-  const kept = new Set(longestIncreasing(layoutOrder, (id) => pos.get(id) as number));
+  const freshIds = new Set(fresh.map((i) => i.id));
+  // A freshly adopted tab may turn out to be a replacement. It must not displace
+  // existing rows from their folders, and fresh pins at the end keep their root position.
+  const kept = new Set(
+    longestIncreasing(
+      layoutOrder.filter((id) => !freshIds.has(id)),
+      (id) => pos.get(id) as number,
+    ),
+  );
+  const lastKept = [...kept].at(-1);
+  const end = lastKept === undefined ? -1 : (pos.get(lastKept) as number);
+  for (const id of freshIds) if ((pos.get(id) as number) > end) kept.add(id);
 
   let out = l;
   for (let k = 0; k < chrome.length; k++) {

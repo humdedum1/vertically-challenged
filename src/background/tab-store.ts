@@ -296,7 +296,11 @@ export class TabStore {
       }
     }
 
-    for (const [windowId, tabs] of resynced) this.replaceWindow(windowId, tabs, out);
+    for (const [windowId, tabs] of resynced) {
+      // A replacement can report a removal while this query is still in flight.
+      const live = changes.removed.size ? tabs.filter((t) => !changes.removed.has(t.id)) : tabs;
+      this.replaceWindow(windowId, live, out);
+    }
 
     for (const tab of changes.upserts.values()) {
       if (changes.removed.has(tab.id) || resynced.has(tab.windowId)) continue;

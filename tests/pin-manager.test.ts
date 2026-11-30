@@ -1128,7 +1128,7 @@ describe('PinManager when Chrome replaces a tab id', () => {
     await pins.loaded;
     await settle();
 
-    pins.onReplaced(20, 10);
+    pins.onReplaced(pinned(20, 1, 'https://a.com/'), 10);
     t.resync(1, [
       pinned(20, 1, 'https://a.com/', { discarded: true }),
       pinned(11, 1, 'https://b.com/'),
@@ -1171,17 +1171,14 @@ describe('PinManager when Chrome replaces a tab id', () => {
     await settle();
     return { t, pins };
   }
-  const swapped = [
-    pinned(20, 1, 'https://a.com/', { discarded: true }),
-    pinned(11, 1, 'https://b.com/'),
-    tab(12),
-  ];
+  const replacement = pinned(20, 1, 'https://a.com/', { discarded: true });
+  const swapped = [replacement, pinned(11, 1, 'https://b.com/'), tab(12)];
 
   it('keeps one item in place when a flush shows the new id before onReplaced', async () => {
     const { t, pins } = await folderWindow();
     t.resync(1, swapped);
     await pins.afterFlush([1]);
-    pins.onReplaced(20, 10);
+    pins.onReplaced(replacement, 10);
     await settle();
 
     const l = pins.layoutOf(1);
@@ -1194,7 +1191,7 @@ describe('PinManager when Chrome replaces a tab id', () => {
 
   it('keeps one item when a flush after onReplaced does not show the new id yet', async () => {
     const { t, pins } = await folderWindow();
-    pins.onReplaced(20, 10);
+    pins.onReplaced(replacement, 10);
     t.resync(1, [pinned(11, 1, 'https://b.com/'), tab(12)]);
     await pins.afterFlush([1]);
     t.resync(1, swapped);
@@ -1211,7 +1208,7 @@ describe('PinManager when Chrome replaces a tab id', () => {
     const { t, pins } = await folderWindow();
     t.resync(1, [pinned(10, 1, 'https://a.com/'), ...swapped]);
     await pins.afterFlush([1]);
-    pins.onReplaced(20, 10);
+    pins.onReplaced(replacement, 10);
     t.resync(1, swapped);
     await pins.afterFlush([1]);
     await settle();
@@ -1220,6 +1217,194 @@ describe('PinManager when Chrome replaces a tab id', () => {
       ['ia', 20],
       ['ib', 11],
     ]);
+  });
+
+  it('does not create a row from an old query that resolves after the replacement event', async () => {
+    const { t, pins } = await folderWindow();
+    pins.onReplaced(replacement, 10);
+    const changes = new ChangeSet();
+    changes.resync.add(1);
+    changes.removed.add(10);
+    const stale = t.store.snapshot(1).tabs;
+    const patches = t.store.apply(changes, new Map([[1, stale]]));
+    await pins.afterFlush(patches.map((patch) => patch.windowId));
+    t.resync(1, swapped);
+    await pins.afterFlush([1]);
+    await settle();
+    const saved = (t.local.data.get(LAYOUTS_KEY) as LayoutStore).layouts[0];
+    expect(saved && rows(saved)).toEqual([
+      ['ia', 20],
+      ['ib', 11],
+    ]);
+  });
+
+  const duplicateUrl = 'https://same.test/pin';
+  const duplicateTab = (id: number, windowId = 1) => pinned(id, windowId, duplicateUrl);
+  const rows = (l: WindowLayout) => flattenItems(l).map((i) => [i.id, i.tabId]);
+
+  async function duplicateFolder(count: number, otherCount = 0) {
+    const originals = Array.from({ length: count }, (_, i) => duplicateTab(10 + i));
+    const other = Array.from({ length: otherCount }, (_, i) => duplicateTab(2000 + i, 2));
+    const saved = layout(1, [], {
+      pinned: [
+        {
+          kind: 'folder',
+          id: 'fx',
+          name: 'Duplicates',
+          icon: 'folder',
+          collapsed: false,
+          children: originals.map((t) => item(`i${t.id}`, duplicateUrl, t.id)),
+        },
+      ],
+    });
+    const t = setup({
+      windows: otherCount ? { 1: originals, 2: other } : { 1: originals },
+      local: { [LAYOUTS_KEY]: stored([saved], [{ windowId: 1, layoutId: ID(1) }]) },
+      session: { [ALIVE_KEY]: true },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    return { t, pins, originals, other };
+  }
+
+  it('keeps the same-URL sibling in the folder when a replacement appears first', async () => {
+    const { t, pins } = await duplicateFolder(2);
+    t.resync(1, [duplicateTab(20), duplicateTab(11)]);
+    await pins.afterFlush([1]);
+    pins.onReplaced(duplicateTab(20), 10);
+    await settle();
+    const saved = (t.local.data.get(LAYOUTS_KEY) as LayoutStore).layouts[0];
+    expect(saved?.pinned).toMatchObject([
+      {
+        id: 'fx',
+        children: [
+          { id: 'i10', tabId: 20 },
+          { id: 'i11', tabId: 11 },
+        ],
+      },
+    ]);
+    expect(t.moves).toEqual([]);
+  });
+
+  it('recovers every item in a full burst despite ordinary closes in a different window', async () => {
+    const { t, pins, originals, other } = await duplicateFolder(MAX_ITEMS, MAX_ITEMS);
+    t.resync(
+      1,
+      originals.map((old) => duplicateTab(old.id + 1000)),
+    );
+    await pins.afterFlush([1]);
+    t.resync(2, []);
+    await pins.afterFlush([2]);
+    for (const old of originals) pins.onReplaced(duplicateTab(old.id + 1000), old.id);
+    await settle();
+    expect(rows(pins.layoutOf(1))).toEqual(originals.map((old) => [`i${old.id}`, old.id + 1000]));
+    expect(rows(pins.layoutOf(2)).map(([, id]) => id)).toEqual(other.map(() => null));
+  });
+
+  it('expires a lost binding independently of a newer loss in the same window', async () => {
+    const { t, pins } = await duplicateFolder(2);
+    t.resync(1, [duplicateTab(11), duplicateTab(20)]);
+    await pins.afterFlush([1]);
+    await vi.advanceTimersByTimeAsync(4000);
+    t.resync(1, [duplicateTab(20), duplicateTab(21)]);
+    await pins.afterFlush([1]);
+    await vi.advanceTimersByTimeAsync(1500);
+    pins.onReplaced(duplicateTab(20), 10);
+    pins.onReplaced(duplicateTab(21), 11);
+    await settle();
+    expect(rows(pins.layoutOf(1))).toEqual([
+      ['i10', null],
+      ['i11', 21],
+      [expect.any(String), 20],
+    ]);
+  });
+
+  it('forgets the old id when a dormant item is reopened and closed again', async () => {
+    const { t, pins } = await duplicateFolder(1);
+    t.resync(1, []);
+    await pins.afterFlush([1]);
+    expect(await pins.openItem(1, 'i10')).toBe(true);
+    t.resync(1, [duplicateTab(999)]);
+    await pins.afterFlush([1]);
+    t.resync(1, []);
+    await pins.afterFlush([1]);
+    pins.onReplaced(duplicateTab(20), 10);
+    await pins.afterFlush([1]);
+    expect(rows(pins.layoutOf(1))).toEqual([['i10', null]]);
+
+    t.resync(1, [duplicateTab(21)]);
+    await pins.afterFlush([1]);
+    pins.onReplaced(duplicateTab(21), 999);
+    await pins.afterFlush([1]);
+    expect(rows(pins.layoutOf(1))).toEqual([['i10', 21]]);
+  });
+
+  it('drops a closed window’s recovery timers immediately', async () => {
+    const { t, pins } = await duplicateFolder(1);
+    t.resync(1, []);
+    await pins.afterFlush([1]);
+    await settle();
+    const timers = vi.getTimerCount();
+    expect(timers).toBeGreaterThan(0);
+    pins.onWindowRemoved(1);
+    await settle();
+    expect(vi.getTimerCount()).toBe(timers - 1);
+  });
+
+  it.each([false, true])(
+    'scopes a late replacement to its owner when incognito is %s',
+    async (incognito) => {
+      const normal = layout(1, [item('shared', 'https://first.test/pin')]);
+      const saved = layout(2, [item('shared', duplicateUrl, 10)], { incognito });
+      const first = { windowId: 1, layoutId: ID(1) };
+      const second = { windowId: 2, layoutId: ID(2) };
+      const t = setup({
+        windows: { 1: [tab(50)], 2: [pinned(10, 2, duplicateUrl, { incognito })] },
+        incognito: incognito ? [2] : [],
+        local: {
+          [LAYOUTS_KEY]: incognito
+            ? stored([normal], [first])
+            : stored([normal, saved], [first, second]),
+        },
+        session: {
+          [ALIVE_KEY]: true,
+          [INCOGNITO_LAYOUTS_KEY]: incognito ? stored([saved], [second]) : undefined,
+        },
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      t.resync(2, [pinned(20, 2, duplicateUrl, { incognito })]);
+      await pins.afterFlush([2]);
+      pins.onReplaced(pinned(20, 2, duplicateUrl, { incognito }), 10);
+      await settle();
+      expect(rows(pins.layoutOf(1))).toEqual([['shared', null]]);
+      expect(rows(pins.layoutOf(2))).toEqual([['shared', 20]]);
+      const local = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+      const normalLayout = local.layouts.find((l) => l.id === ID(1));
+      expect(normalLayout && rows(normalLayout)).toEqual([['shared', null]]);
+      if (incognito) {
+        expect(JSON.stringify(t.local.sets)).not.toContain(duplicateUrl);
+        expect(JSON.stringify(pins.syncWorkspaces())).not.toContain(duplicateUrl);
+        expect(t.session.data.get(INCOGNITO_LAYOUTS_KEY)).toMatchObject({
+          layouts: [{ pinned: [{ id: 'shared', tabId: 20 }] }],
+        });
+      }
+    },
+  );
+
+  it('leaves a late replacement in a different window as a regular new pin', async () => {
+    const { t, pins } = await duplicateFolder(1, 1);
+    t.resync(1, []);
+    t.resync(2, [duplicateTab(20, 2)]);
+    await pins.afterFlush([1, 2]);
+    const targetRows = rows(pins.layoutOf(2));
+    pins.onReplaced(duplicateTab(20, 2), 10);
+    await settle();
+    expect(rows(pins.layoutOf(1))).toEqual([['i10', null]]);
+    expect(rows(pins.layoutOf(2))).toEqual(targetRows);
+    expect(targetRows).toContainEqual([expect.any(String), 20]);
   });
 });
 

@@ -39,7 +39,7 @@ import { createDisplay, launchAction, POPUP_WINDOW, type TargetTab } from './dis
 import { createEventRelay } from './event-relay';
 import { createMruCycle } from './mru';
 import { runPinCommand } from './pins/commands';
-import { PinManager } from './pins/pin-manager';
+import { PinManager, REPLACEMENT_TIMEOUT_MS } from './pins/pin-manager';
 import { planRelay, runRelay } from './relay';
 import { addSession, addSessions, listSessions, restoreSessionValue } from './sessions';
 import { SNOOZE_ALARM, scheduleSnoozeAlarm, wakeDue } from './snooze';
@@ -251,6 +251,7 @@ export function startBackground(): void {
     for (const tab of all.sort((a, b) => a.index - b.index)) {
       const info = toTabInfo(tab);
       if (!info) continue;
+      observeReplacementTab(info);
       noteIcons([info]);
       let list = byWindow.get(info.windowId);
       if (!list) {
@@ -276,6 +277,7 @@ export function startBackground(): void {
    * Until `ready` every window counts as being queried.
    */
   let querying: Set<number> | 'all' = 'all';
+  let queryingChanges: ChangeSet | null = null;
   void ready.then(() => {
     if (querying === 'all') querying = new Set();
   });
@@ -289,6 +291,7 @@ export function startBackground(): void {
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
     querying = new Set(changes.resync);
+    queryingChanges = changes;
     try {
       await Promise.all([
         ...[...changes.resync].map(async (w) => resynced.set(w, await queryWindow(w))),
@@ -296,9 +299,13 @@ export function startBackground(): void {
       ]);
     } finally {
       querying = new Set();
+      queryingChanges = null;
     }
     const patches = store.apply(changes, resynced, groups);
     for (const patch of patches) {
+      if (replacements.size > 0) {
+        for (const tab of patch.upserts ?? []) observeReplacementTab(tab);
+      }
       broadcast(patch.windowId, { type: 'patch', patch });
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
@@ -454,12 +461,105 @@ export function startBackground(): void {
   browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) =>
     logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition }),
   );
+  type ReplacementScope = Pick<TabInfo, 'windowId' | 'incognito'>;
+  type ReplacementChain = {
+    ids: number[];
+    ambiguous: boolean;
+    scope?: ReplacementScope;
+    releaseAdoptions: Map<number, () => void>;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  const replacements = new Map<number, ReplacementChain>();
+  const MAX_REPLACEMENT_IDS = 2048;
+  let replacementOverflowUntil = 0;
+  const forgetReplacement = (chain: ReplacementChain) => {
+    for (const id of chain.ids) if (replacements.get(id) === chain) replacements.delete(id);
+  };
+  const checkReplacementScope = (chain: ReplacementChain, tab: ReplacementScope | undefined) => {
+    if (!tab) return;
+    const { windowId, incognito } = tab;
+    if (chain.scope && (chain.scope.windowId !== windowId || chain.scope.incognito !== incognito))
+      chain.ambiguous = true;
+    else chain.scope = { windowId, incognito };
+  };
+  function observeReplacementTab(tab: TabInfo): void {
+    const chain = replacements.get(tab.id);
+    if (chain) checkReplacementScope(chain, tab);
+  }
   browser.tabs.onReplaced.addListener((added, removed) => {
     // Discards and prerender/instant swaps replace the tab id in place.
-    pins.onReplaced(added, removed);
+    queryingChanges?.removed.add(removed);
     pending.removed.add(removed);
+    batcher.schedule();
+
+    // Record the link before tabs.get: a second swap can already have removed the added tab.
+    let chain: ReplacementChain | undefined;
+    const now = Date.now();
+    if (now < replacementOverflowUntil || replacements.size > MAX_REPLACEMENT_IDS - 2) {
+      replacementOverflowUntil = now + REPLACEMENT_TIMEOUT_MS;
+    } else {
+      const before = replacements.get(removed);
+      const after = replacements.get(added);
+      chain = before ?? after;
+      if (!chain) {
+        const entry: ReplacementChain = {
+          ids: [],
+          ambiguous: false,
+          releaseAdoptions: new Map(),
+          timer: setTimeout(() => {
+            forgetReplacement(entry);
+            for (const release of entry.releaseAdoptions.values()) release();
+          }, REPLACEMENT_TIMEOUT_MS),
+        };
+        chain = entry;
+      }
+      if (after || added === removed || (before && before.ids.at(-1) !== removed)) {
+        chain.ambiguous = true;
+        if (after) after.ambiguous = true;
+      }
+      for (const id of [removed, added]) {
+        checkReplacementScope(chain, pending.upserts.get(id) ?? store.get(id));
+        if (replacements.has(id)) continue;
+        chain.ids.push(id);
+        replacements.set(id, chain);
+      }
+      if (!chain.ambiguous) {
+        const entry = chain;
+        entry.releaseAdoptions.set(
+          added,
+          pins.deferReplacementAdoption(
+            added,
+            (tab) =>
+              !entry.ambiguous &&
+              entry.scope?.windowId === tab.windowId &&
+              entry.scope.incognito === tab.incognito,
+          ),
+        );
+      }
+    }
     browser.tabs.get(added).then(
-      (t) => markResync(t.windowId),
+      (t) => {
+        const info = toTabInfo(t);
+        if (info?.id === added && chain && replacements.get(added) === chain) {
+          checkReplacementScope(chain, info);
+          const [first, ...rest] = chain.ids;
+          if (
+            first !== undefined &&
+            !chain.ambiguous &&
+            rest.at(-1) === added &&
+            Date.now() >= replacementOverflowUntil
+          ) {
+            forgetReplacement(chain);
+            const release = chain.releaseAdoptions.get(added);
+            chain.releaseAdoptions.delete(added);
+            // A queued pass may still see an intermediate tab before its removal flush.
+            if (chain.releaseAdoptions.size === 0) clearTimeout(chain.timer);
+            pins.onReplaced(info, first, rest.slice(0, -1));
+            release?.();
+          }
+        }
+        markResync(t.windowId);
+      },
       () => {},
     );
   });

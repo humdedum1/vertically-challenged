@@ -1,0 +1,64 @@
+name: VC50 native Windows x64 CMD post-move refusal
+run-name: vc50-native-1ce0ea9-win-x64-cmd-refusal
+
+on:
+  push:
+    branches: [qa/vc50-native-1ce0ea9-win-x64-cmd-refusal]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64-cmd-refusal:
+    if: github.repository_id == '1446252757' && github.ref == 'refs/heads/qa/vc50-native-1ce0ea9-win-x64-cmd-refusal'
+    name: Windows x64 CMD post-move refusal
+    runs-on: windows-2025
+    timeout-minutes: 6
+    env:
+      LAUNCHERS: .agents/skills/impeccable/scripts
+      FIXTURE: tests/native-launchers/check-windows-boundaries.py
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+
+      - name: Verify pinned launchers and runner prerequisites
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $osArch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          Write-Host "Windows build=$([Environment]::OSVersion.Version) arch=$osArch"
+          if ($osArch -ne 'X64') { throw 'Prerequisite failed: Windows x64 required' }
+          python -c 'import os, platform, struct; cpu=platform.machine().upper(); print(platform.python_version(), cpu); assert struct.calcsize("P") == 8 and cpu == os.environ.get("PROCESSOR_ARCHITECTURE") == "AMD64"'
+          if ($LASTEXITCODE) { throw 'Prerequisite failed: native AMD64 Python required' }
+          $tempRoot = [IO.Path]::GetTempPath()
+          if ($tempRoot -notmatch '^[A-Za-z0-9_ ./\\:\-]+$' -or [IO.DriveInfo]::new([IO.Path]::GetPathRoot($tempRoot)).DriveFormat -ne 'NTFS') { throw 'Prerequisite failed: CMD-safe ASCII path on NTFS scratch required' }
+          python $env:FIXTURE $env:LAUNCHERS --audit
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Native CMD refuses modified inert PE after promotion
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Prerequisite failed: Visual Studio locator is unavailable' }
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if ($LASTEXITCODE -or -not $vs) { throw 'Prerequisite failed: Visual Studio is unavailable' }
+          $vsDevCmd = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
+          if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) { throw 'Prerequisite failed: VS developer shell is unavailable' }
+          $source = (Resolve-Path 'tests/native-launchers/engine-fixture.c').Path
+          $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vc50 PE ' + [Guid]::NewGuid())
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          Push-Location $scratch
+          try {
+            & $env:ComSpec /d /c "call `"$vsDevCmd`" -no_logo -arch=x64 -host_arch=x64 && cl /MT /Bv /Fe:engine-x64.exe `"$source`""
+            if ($LASTEXITCODE -or -not (Test-Path -LiteralPath 'engine-x64.exe' -PathType Leaf)) { throw 'Prerequisite failed: inert x64 PE build failed' }
+          } finally {
+            Pop-Location
+          }
+          python $env:FIXTURE $env:LAUNCHERS --cmd-pe (Join-Path $scratch 'engine-x64.exe')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

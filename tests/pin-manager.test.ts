@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ALIVE_KEY,
+  LATE_KEY,
   MOVING_KEY,
   PinManager,
   type PinManagerDeps,
@@ -850,14 +851,13 @@ describe('PinManager late-restored windows', () => {
       lastUsed: 4,
     });
 
-  /** Cold start with window 7 restored first; `clock` drives the grace period. */
+  /** Cold start with window 7 restored first. */
   async function coldStart() {
+    vi.setSystemTime(1_000_000);
     const t = setup({
       windows: { 7: [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')] },
       local: { [LAYOUTS_KEY]: stored([work(), play()]) },
     });
-    let clock = 1_000_000;
-    t.deps.now = () => clock;
     const pins = new PinManager(t.deps);
     await pins.loaded;
     await settle();
@@ -873,7 +873,7 @@ describe('PinManager late-restored windows', () => {
       await pins.afterFlush([8]);
       await settle();
     };
-    return { t, pins, restore8, advance: (ms: number) => (clock += ms) };
+    return { t, pins, restore8, advance: (ms: number) => vi.setSystemTime(Date.now() + ms) };
   }
 
   it('re-attaches the setup to a window restored within the grace period', async () => {
@@ -919,8 +919,7 @@ describe('PinManager late-restored windows', () => {
       windows: { 7: [tab(1, { windowId: 7 })] },
       local: { [LAYOUTS_KEY]: stored([mailWork, mailHome]) },
     });
-    let clock = 1_000_000;
-    t.deps.now = () => clock;
+    vi.setSystemTime(1_000_000);
     const pins = new PinManager(t.deps);
     await pins.loaded;
     await settle();
@@ -933,7 +932,6 @@ describe('PinManager late-restored windows', () => {
     t.resync(8, [pinned(20, 8, 'https://mail.com/')]);
     await pins.afterFlush([8]);
     await vi.advanceTimersByTimeAsync(500);
-    clock += 500;
     t.resync(8, [
       pinned(20, 8, 'https://mail.com/'),
       pinned(21, 8, 'https://b.com/'),
@@ -1032,8 +1030,7 @@ describe('PinManager late-restored windows', () => {
       windows: { 7: [pinned(10, 7, 'https://a.com/')] },
       local: { [LAYOUTS_KEY]: stored([work()]) },
     });
-    let clock = 1_000_000;
-    t.deps.now = () => clock;
+    vi.setSystemTime(1_000_000);
     const pins = new PinManager(t.deps);
     await pins.loaded;
     await settle();
@@ -1042,7 +1039,7 @@ describe('PinManager late-restored windows', () => {
       ['ib', null],
     ]);
 
-    clock += 10_000;
+    await vi.advanceTimersByTimeAsync(10_000);
     // Same site, different page: paired by origin.
     t.resync(7, [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/later')]);
     await pins.afterFlush([7]);
@@ -1341,8 +1338,7 @@ describe('named windows without pinned tabs', () => {
         ]),
       },
     });
-    let clock = 1_000_000;
-    t.deps.now = () => clock;
+    vi.setSystemTime(1_000_000);
     const pins = new PinManager(t.deps);
     await pins.loaded;
     await settle();
@@ -1355,7 +1351,7 @@ describe('named windows without pinned tabs', () => {
     t.resync(7, copies(7, own));
     await pins.afterFlush([7]);
     if (waited) {
-      clock += waited;
+      vi.setSystemTime(Date.now() + waited);
       await pins.afterFlush([7]);
     }
     await settle();
@@ -1376,8 +1372,7 @@ describe('named windows without pinned tabs', () => {
         windows: { 2: [tab(20, { windowId: 2, url: 'chrome://newtab/' })] },
         local: { [LAYOUTS_KEY]: stored([saved]) },
       });
-      let clock = 1_000_000;
-      t.deps.now = () => clock;
+      vi.setSystemTime(1_000_000);
       const pins = new PinManager(t.deps);
       await pins.loaded;
       await settle();
@@ -1390,7 +1385,7 @@ describe('named windows without pinned tabs', () => {
         ]);
       }
       await pins.afterFlush([7, 8]);
-      clock += 6000;
+      vi.setSystemTime(Date.now() + 6000);
       await pins.afterFlush(batch);
       expect(pins.layoutOf(7).name).toBeNull();
       expect(pins.layoutOf(8).name).toBeNull();
@@ -1403,6 +1398,253 @@ describe('named windows without pinned tabs', () => {
       expect(pins.setups().map((setup) => setup.id)).toContain(saved.id);
     },
   );
+});
+
+describe('late startup restore across worker wakes and settle retries', () => {
+  const epoch = 1_000_000;
+  const mail = 'https://fixture.test/mail';
+  const chat = 'https://fixture.test/chat';
+  const pinUrls = [mail, chat, 'https://fixture.test/calendar', 'https://fixture.test/files'];
+  const docs = ['https://fixture.test/docs-a', 'https://fixture.test/docs-b'];
+  const saved = layout(1, [], {
+    name: 'Work',
+    tabUrls: [mail, chat, ...docs],
+    pinned: [
+      {
+        kind: 'folder',
+        id: 'saved-folder',
+        name: 'Saved folder',
+        icon: 'folder',
+        collapsed: false,
+        children: [item('saved-mail', mail)],
+      },
+    ],
+  });
+  const windowInfo = (id: number) => ({ id, focused: false, incognito: false });
+  // Fragment changes reset the quiet timer without changing the matcher's URL evidence.
+  const evidence = (id: number, revision = 0, distinct = false) => [
+    ...pinUrls.map((url, i) => pinned(id * 100 + i, id, url)),
+    ...docs.map((url, i) =>
+      tab(id * 100 + 10 + i, {
+        windowId: id,
+        url: `${url}${distinct ? '-distinct' : ''}#${revision}`,
+      }),
+    ),
+  ];
+  const adopted = (pins: PinManager, id: number) =>
+    flattenItems(pins.layoutOf(id)).map(({ tabId }) => tabId);
+  const published = (t: ReturnType<typeof setup>, id: number) =>
+    t.sent.flatMap(({ msg }) => (msg.type === 'layout' && msg.windowId === id ? [msg.layout] : []));
+
+  async function timedOutPeer() {
+    vi.setSystemTime(epoch);
+    const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(500);
+    t.setWindows([2, 7].map(windowInfo));
+    t.resync(7, evidence(7));
+    await pins.afterFlush([7]);
+    for (let n = 1; n <= 5; n++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      t.resync(7, evidence(7, n));
+      await pins.afterFlush([7]);
+    }
+    await vi.advanceTimersByTimeAsync(200);
+    t.setWindows([2, 7, 8].map(windowInfo));
+    t.resync(8, evidence(8));
+    await pins.afterFlush([8]);
+    await vi.advanceTimersByTimeAsync(799);
+    expect(published(t, 7)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    await pins.afterFlush([7]);
+    expect(adopted(pins, 7)).toEqual([700, 701, 702, 703]);
+    expect(published(t, 8)).toEqual([]);
+    expect(pins.setups()).toMatchObject([{ id: saved.id, name: 'Work' }]);
+    return { t, pins };
+  }
+
+  it.each([
+    { scenario: 'the same worker', matches: false },
+    { scenario: 'a worker wake with identical windows', matches: false },
+    { scenario: 'a worker wake with distinct windows', matches: true },
+    { scenario: 'a confirmed window removal after wake', matches: true },
+    { scenario: 'a partial list on wake', matches: false },
+    { scenario: 'a listed window without a tab snapshot on wake', matches: false },
+    { scenario: 'a legacy session payload', matches: false },
+    { scenario: 'a wake during layout persistence', matches: false },
+  ])('keeps attribution correct with $scenario', async ({ scenario, matches }) => {
+    const { t, pins } = await timedOutPeer();
+    const original = pins.layoutOf(7);
+    let interruptedSession: Record<string, unknown> | undefined;
+    if (scenario === 'a wake during layout persistence') {
+      const writeLocal = t.local.set;
+      vi.spyOn(t.local, 'set').mockImplementation(async (items) => {
+        await writeLocal(items);
+        interruptedSession = Object.fromEntries(t.session.data);
+      });
+    }
+    await vi.advanceTimersByTimeAsync(250);
+
+    let active = pins;
+    let current = t;
+    const partial = scenario === 'a partial list on wake';
+    const missingTabs = scenario === 'a listed window without a tab snapshot on wake';
+    const removed = scenario === 'a confirmed window removal after wake';
+    if (scenario !== 'the same worker') {
+      const wakeAt = Date.now();
+      vi.clearAllTimers();
+      vi.setSystemTime(wakeAt);
+      current = setup({
+        windows: partial
+          ? { 2: [], 8: evidence(8) }
+          : {
+              2: [],
+              7: missingTabs
+                ? []
+                : evidence(7, 5, scenario === 'a worker wake with distinct windows'),
+              8: evidence(8),
+            },
+      });
+      let { session } = t.deps.storage;
+      if (scenario === 'a legacy session payload') {
+        session = area({
+          [ALIVE_KEY]: true,
+          [LATE_KEY]: { until: epoch + 60_000, candidates: [saved.id], matched: [] },
+        });
+      }
+      if (scenario === 'a wake during layout persistence') {
+        expect(interruptedSession).toBeDefined();
+        session = area(interruptedSession);
+      }
+      active = new PinManager({ ...current.deps, storage: { local: t.local, session } });
+      await active.loaded;
+      await active.afterFlush([]);
+      if (removed) {
+        current.resync(7, []);
+        current.setWindows([2, 8].map(windowInfo));
+        active.onWindowRemoved(7);
+      }
+    }
+
+    await vi.advanceTimersByTimeAsync(1500);
+    if (partial || missingTabs) {
+      expect(published(current, 8)).toEqual([]);
+      if (missingTabs) expect(active.layoutOf(7)).toEqual(original);
+      current.resync(7, evidence(7, 5));
+      current.setWindows([2, 7, 8].map(windowInfo));
+      await active.afterFlush([7, 8]);
+      await vi.advanceTimersByTimeAsync(1500);
+    }
+    if (!removed) expect(active.layoutOf(7)).toEqual(original);
+    if (matches) {
+      expect(active.layoutOf(8)).toMatchObject({
+        id: saved.id,
+        name: 'Work',
+        pinned: [
+          { kind: 'folder', id: 'saved-folder', children: [{ id: 'saved-mail', tabId: 800 }] },
+          { kind: 'item' },
+          { kind: 'item' },
+          { kind: 'item' },
+        ],
+      });
+      expect(active.setups().map(({ id }) => id)).not.toContain(saved.id);
+    } else {
+      expect(published(current, 8)).toEqual([]);
+      expect(active.setups().map(({ id }) => id)).toContain(saved.id);
+      expect((t.local.data.get(LAYOUTS_KEY) as LayoutStore).layouts).toContainEqual(saved);
+      if (scenario === 'the same worker') {
+        await active.applySetup(saved.id, 8);
+        expect(active.layoutOf(8).pinned).toContainEqual(
+          expect.objectContaining({ kind: 'folder', name: 'Saved folder' }),
+        );
+        expect(active.setups().map(({ id }) => id)).not.toContain(saved.id);
+        expect(active.layoutOf(7)).toEqual(original);
+      }
+    }
+  });
+
+  it.each([
+    {
+      scenario: 'known incompatible pages',
+      peerUrls: ['data:text/plain,fixture', 'view-source:https://fixture.test/docs-a'],
+      matches: true,
+    },
+    { scenario: 'an unknown page', peerUrls: [''], matches: false },
+    {
+      scenario: 'known and unknown pages',
+      peerUrls: ['https://unrelated.test/home', ''],
+      matches: false,
+    },
+  ])(
+    'checks timeout peer URL evidence with $scenario after a worker wake',
+    async ({ peerUrls, matches }) => {
+      vi.setSystemTime(epoch);
+      const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await vi.advanceTimersByTimeAsync(500);
+      const peer = peerUrls.map((url, i) => tab(700 + i, { windowId: 7, url }));
+      t.setWindows([2, 7].map(windowInfo));
+      t.resync(7, peer);
+      await pins.afterFlush([7]);
+      await vi.advanceTimersByTimeAsync(6250);
+      expect(pins.setups()).toMatchObject([{ id: saved.id, name: 'Work' }]);
+
+      const wakeAt = Date.now();
+      vi.clearAllTimers();
+      vi.setSystemTime(wakeAt);
+      const current = setup({ windows: { 2: [], 7: peer, 8: evidence(8) } });
+      const active = new PinManager({ ...current.deps, storage: t.deps.storage });
+      await active.loaded;
+      await active.afterFlush([]);
+      await vi.advanceTimersByTimeAsync(6000);
+
+      const target = published(current, 8).at(-1);
+      if (matches) {
+        expect(target).toMatchObject({
+          id: saved.id,
+          name: 'Work',
+          pinned: [
+            { kind: 'folder', id: 'saved-folder', children: [{ id: 'saved-mail', tabId: 800 }] },
+            { kind: 'item' },
+            { kind: 'item' },
+            { kind: 'item' },
+          ],
+        });
+        expect(active.setups()).toEqual([]);
+      } else {
+        expect(target?.name).toBeNull();
+        expect(adopted(active, 8)).toEqual([800, 801, 802, 803]);
+        expect(active.setups()).toMatchObject([{ id: saved.id, name: 'Work' }]);
+      }
+      expect(published(current, 7)).toEqual([]);
+    },
+  );
+
+  it('adopts unresolved pins at their original six-second deadline across quiet retries', async () => {
+    const { t, pins } = await timedOutPeer();
+    // B has waited 800 ms. Let its first three quiet retries run.
+    await vi.advanceTimersByTimeAsync(4700);
+    t.setWindows([2, 7, 8, 9].map(windowInfo));
+    t.resync(9, evidence(9));
+    await pins.afterFlush([9]);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(published(t, 8)).toEqual([]);
+    expect(published(t, 9)).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(published(t, 8).at(-1)?.name).toBeNull();
+    expect(adopted(pins, 8)).toEqual([800, 801, 802, 803]);
+    expect(published(t, 9)).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(5499);
+    expect(published(t, 9)).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(published(t, 9).at(-1)?.name).toBeNull();
+    expect(adopted(pins, 9)).toEqual([900, 901, 902, 903]);
+    expect(pins.setups()).toMatchObject([{ id: saved.id, name: 'Work' }]);
+  });
 });
 
 it('keeps a named window after close and keeps incognito evidence off disk', async () => {

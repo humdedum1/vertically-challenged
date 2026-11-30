@@ -100,6 +100,8 @@ export const MOVING_KEY = 'vc:moving';
  * woken during it carries on matching late windows. Holds layout and window ids only.
  */
 export const LATE_KEY = 'vc:late';
+/** Session-only window IDs, written before the plain layouts they can block from matching. */
+const LATE_TIMEOUTS_KEY = 'vc:late-timeouts';
 const PERSIST_DELAY_MS = 250;
 const LAST_USED_THROTTLE_MS = 60_000;
 /** How long Chrome gets to report a batch of moves before it is re-planned. */
@@ -162,11 +164,13 @@ export class PinManager {
   private readonly restartMatched = new Set<number>();
   /** Late windows waiting for their tabs to settle, with when each was first seen. */
   private readonly lateWaiting = new Map<number, { since: number; signature: string }>();
-  /** Unmatched timeouts still compete for identity while their peers are waiting. */
+  /** Unmatched timeouts compete for identity without receiving a setup. */
   private readonly lateTimedOut = new Set<number>();
+  private savedLateTimeouts = '';
   /** Late windows already matched (or found unmatched); they are reconciled normally. */
   private readonly lateDone = new Set<number>();
   private lateTimer: ReturnType<typeof setTimeout> | null = null;
+  private lateQuietUntil = 0;
   /** The grace period changed and LATE_KEY needs writing. */
   private lateDirty = false;
   /** Set when the stored layouts couldn't be read: writing would replace them. */
@@ -218,6 +222,7 @@ export class PinManager {
       session.get(ALIVE_KEY),
       session.get(MOVING_KEY),
       session.get(LATE_KEY),
+      session.get(LATE_TIMEOUTS_KEY),
     ]);
   }
 
@@ -236,7 +241,7 @@ export class PinManager {
         return;
       }
     }
-    const [l = {}, s = {}, a = {}, mv = {}, lt = {}] = raw;
+    const [l = {}, s = {}, a = {}, mv = {}, lt = {}, timeouts = {}] = raw;
     const saved = parseLayoutStore(l[LAYOUTS_KEY]);
     const priv = parseLayoutStore(s[INCOGNITO_LAYOUTS_KEY]);
     // Each area only ever holds its own kind; anything else is ignored.
@@ -256,11 +261,15 @@ export class PinManager {
           taken.add(b.layoutId);
         }
       }
-      // Windows closed while the worker was gone. An empty list means the query failed,
-      // and dropping every binding on that basis would duplicate all layouts.
+      this.resumeLate(lt[LATE_KEY], timeouts[LATE_TIMEOUTS_KEY]);
+      // A partial list cannot distinguish a missing competitor from a closed one.
       const live = new Set(this.deps.windows().map((w) => w.id));
       if (live.size > 0) {
-        for (const w of [...this.bindings.keys()]) if (!live.has(w)) this.unbind(w, false);
+        for (const w of this.bindings.keys()) {
+          if (live.has(w) || this.lateTimedOut.has(w)) continue;
+          this.unbind(w, false);
+          this.restartMatched.delete(w);
+        }
       }
       const moving = mv[MOVING_KEY];
       if (Array.isArray(moving)) {
@@ -268,7 +277,6 @@ export class PinManager {
           if (typeof w === 'number' && this.bindings.has(w)) this.resume.add(w);
       }
       this.lastMoving = JSON.stringify(Array.isArray(moving) ? moving : []);
-      this.resumeLate(lt[LATE_KEY]);
     } else {
       // Updates clear storage.session too; live tab IDs can still identify their windows.
       for (const b of saved.bindings) {
@@ -446,10 +454,10 @@ export class PinManager {
   }
 
   /** Picks up a grace period saved by the previous worker, if it hasn't ended. */
-  private resumeLate(raw: unknown): void {
+  private resumeLate(raw: unknown, rawTimeouts: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
     const { until, candidates, matched } = raw as Record<string, unknown>;
-    if (typeof until !== 'number' || until <= this.now()) return;
+    if (typeof until !== 'number' || !Number.isFinite(until) || until <= this.now()) return;
     this.lateUntil = until;
     if (Array.isArray(candidates)) {
       for (const id of candidates)
@@ -459,6 +467,31 @@ export class PinManager {
       for (const w of matched)
         if (typeof w === 'number' && this.bindings.has(w)) this.restartMatched.add(w);
     }
+    const marker = rawTimeouts as { until?: unknown; windows?: unknown } | null | undefined;
+    if (marker?.until === until && Array.isArray(marker.windows)) {
+      for (const w of marker.windows) {
+        if (typeof w === 'number' && Number.isInteger(w) && w >= 0 && this.lateBlocker(w)) {
+          this.lateTimedOut.add(w);
+        }
+      }
+    } else {
+      // Older workers left only the plain binding as evidence of a possible timeout.
+      for (const [w, id] of this.bindings) {
+        const layout = this.layouts.get(id);
+        if (layout && !isEmptyLayout(layout) && this.lateBlocker(w)) this.lateTimedOut.add(w);
+      }
+      this.markDirty(true);
+    }
+  }
+
+  private lateBlocker(windowId: number): boolean {
+    const l = this.boundLayout(windowId);
+    return (
+      !this.closed.has(windowId) &&
+      !this.restartMatched.has(windowId) &&
+      this.incognitoOf(windowId) !== true &&
+      (!l || (!l.incognito && !l.name))
+    );
   }
 
   /**
@@ -467,7 +500,13 @@ export class PinManager {
    * command is pinning its tabs: that is the user, not Chrome restoring.
    */
   private lateEligible(windowId: number, tabs: readonly TabInfo[]): boolean {
-    if (this.lateDone.has(windowId) || this.lateCandidates.size === 0) return false;
+    if (
+      this.lateDone.has(windowId) ||
+      this.lateTimedOut.has(windowId) ||
+      this.lateCandidates.size === 0 ||
+      this.incognitoOf(windowId) !== false
+    )
+      return false;
     const l = this.boundLayout(windowId);
     if (l && !isEmptyLayout(l)) return false;
     const pinned = tabs.filter((t) => t.pinned);
@@ -490,57 +529,91 @@ export class PinManager {
     const w = this.lateWaiting.get(windowId);
     if (w && now - w.since >= LATE_SETTLE_MAX_MS) return false;
     if (!w || w.signature !== signature) {
-      this.lateTimedOut.delete(windowId);
       this.lateWaiting.set(windowId, { since: w?.since ?? now, signature });
-      if (this.lateTimer !== null) clearTimeout(this.lateTimer);
-      this.lateTimer = setTimeout(() => {
-        this.lateTimer = null;
-        void this.exclusive(() => this.resolveLate());
-      }, LATE_SETTLE_MS);
+      this.lateQuietUntil = now + LATE_SETTLE_MS;
+      this.armLateTimer();
     }
     return true;
   }
 
-  private matchWaitingLate(): Map<number, Match> {
-    const windows = [...this.lateWaiting.keys(), ...this.lateTimedOut].flatMap((windowId) => {
-      if (this.closed.has(windowId)) return [];
-      const l = this.boundLayout(windowId);
-      if (l && !isEmptyLayout(l) && (l.name || !this.lateTimedOut.has(windowId))) return [];
-      const w = this.matchWindow(windowId);
-      return w.urls.length > 0 ? [w] : [];
-    });
-    const matches = matchLayouts(
-      this.lateCandidateLayouts(),
-      windows,
-      this.deps.windows().map((w) => this.matchWindow(w.id)),
+  private armLateTimer(): void {
+    if (this.lateTimer !== null) clearTimeout(this.lateTimer);
+    this.lateTimer = null;
+    if (this.lateWaiting.size === 0) return;
+    let next = Math.min(this.lateQuietUntil, this.lateUntil || Infinity);
+    for (const { since } of this.lateWaiting.values()) {
+      next = Math.min(next, since + LATE_SETTLE_MAX_MS);
+    }
+    this.lateTimer = setTimeout(
+      () => {
+        this.lateTimer = null;
+        void this.exclusive(() => this.resolveLate());
+      },
+      Math.max(0, next - this.now()),
     );
+  }
+
+  private matchWaitingLate(): Map<number, Match> {
+    const open = new Map(
+      this.deps
+        .windows()
+        .flatMap(({ id, incognito }) =>
+          this.closed.has(id) || incognito ? [] : [[id, this.matchWindow(id)] as const],
+        ),
+    );
+    const windows = [...this.lateWaiting.keys()].flatMap((id) => {
+      const w = open.get(id);
+      return w?.urls.length && this.lateEligible(id, this.deps.store.snapshot(id).tabs) ? [w] : [];
+    });
+    for (const id of this.lateTimedOut) {
+      if (!this.lateBlocker(id)) continue;
+      const w = open.get(id);
+      // A missing window, tab snapshot, or URL can hide competing evidence.
+      if (!w?.urls.length || w.urls.includes('')) return new Map();
+      windows.push(w);
+    }
+    const matches = matchLayouts(this.lateCandidateLayouts(), windows, [...open.values()]);
     for (const windowId of this.lateTimedOut) matches.delete(windowId);
     return matches;
   }
 
-  /** Matches every waiting late window at once, so the best pairs win, not the first. */
+  /** Scores all waiting windows together, then reconciles the windows that are due. */
   private resolveLate(): void {
-    const ids = [...this.lateWaiting.keys()].filter((w) => !this.closed.has(w));
-    const matches = ids.length > 0 && this.inLateRestore() ? this.matchWaitingLate() : null;
-    this.lateWaiting.clear();
-    if (matches?.size) {
-      // Only a match is final: restored tabs can show about:blank until their URL arrives, so
-      // an unmatched window is tried again when its tabs change, until the grace period ends.
-      for (const windowId of matches.keys()) this.lateDone.add(windowId);
-      for (const [windowId, m] of matches) this.bindMatch(windowId, m);
-      this.publishSetups();
+    const now = this.now();
+    const inGrace = this.inLateRestore();
+    const quiet = now >= this.lateQuietUntil;
+    if (quiet) this.lateQuietUntil = now + LATE_SETTLE_MS;
+    const ids: number[] = [];
+    for (const [id, { since }] of this.lateWaiting) {
+      if (this.closed.has(id)) this.lateWaiting.delete(id);
+      else if (!inGrace || quiet || now - since >= LATE_SETTLE_MAX_MS) ids.push(id);
     }
-    if (ids.length > 0) this.publish(this.pass(ids, 0, null));
-    if (this.lateWaiting.size === 0) this.lateTimedOut.clear();
+    if (ids.length > 0) {
+      const matches = inGrace ? this.matchWaitingLate() : null;
+      let bound = false;
+      for (const id of ids) {
+        const m = matches?.get(id);
+        if (!m) continue;
+        this.lateWaiting.delete(id);
+        this.lateDone.add(id);
+        this.bindMatch(id, m);
+        bound = true;
+      }
+      if (bound) this.publishSetups();
+      this.publish(this.pass(ids, 0, null));
+    }
+    this.armLateTimer();
   }
 
   /** Applies only the timed-out window's result so younger waiters can keep settling. */
   private matchOneLate(windowId: number): boolean {
     const m = this.matchWaitingLate().get(windowId);
     this.lateWaiting.delete(windowId);
-    if (this.lateWaiting.size === 0) this.lateTimedOut.clear();
-    else if (!m) this.lateTimedOut.add(windowId);
-    if (!m) return false;
+    if (!m) {
+      this.lateTimedOut.add(windowId);
+      this.markDirty(true);
+      return false;
+    }
     this.bindMatch(windowId, m);
     this.publishSetups();
     return true;
@@ -754,6 +827,8 @@ export class PinManager {
   onWindowRemoved(windowId: number): void {
     this.closed.add(windowId);
     void this.exclusive(() => {
+      this.lateWaiting.delete(windowId);
+      if (this.lateTimedOut.delete(windowId)) this.markDirty(true);
       this.unbind(windowId, true);
       this.publishSetups();
     });
@@ -1172,6 +1247,9 @@ export class PinManager {
     // Bindings made here are changes even when reconcile below finds nothing to do.
     let late = false;
     if (this.inLateRestore()) {
+      // A missing tab snapshot cannot invalidate a live competitor's own pin identities.
+      if (!tabs.length && this.lateTimedOut.has(windowId) && this.lateBlocker(windowId))
+        return null;
       // Left alone (no layout yet, nothing adopted) until resolveLate matches it.
       if (this.lateEligible(windowId, tabs)) {
         if (this.holdLate(windowId, tabs)) return null;
@@ -1180,6 +1258,7 @@ export class PinManager {
       }
       late = this.pairDormant(windowId, tabs) || late;
     }
+    this.lateWaiting.delete(windowId);
     // A window without pinned tabs needs no layout until a panel asks for one.
     if (!this.bindings.has(windowId) && !tabs.some((t) => t.pinned)) return null;
     let layout = this.layoutOf(windowId);
@@ -1458,9 +1537,16 @@ export class PinManager {
         }
       : null;
     this.lateDirty = false;
+    const timeouts = { until: this.lateUntil, windows: [...this.lateTimedOut] };
+    const timeoutKey = JSON.stringify(timeouts);
     const data = { local: this.storeFor(false), session: this.storeFor(true) };
     this.writes = this.writes
       .then(async () => {
+        // A wake during this save must already know about competitors with durable plain pins.
+        if (timeoutKey !== this.savedLateTimeouts) {
+          await this.deps.storage.session.set({ [LATE_TIMEOUTS_KEY]: timeouts });
+          this.savedLateTimeouts = timeoutKey;
+        }
         if (local) await this.deps.storage.local.set({ [LAYOUTS_KEY]: data.local });
         // After the local write, so a wake never trusts bindings that weren't saved.
         if (session || alive || late) {

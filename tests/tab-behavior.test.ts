@@ -161,8 +161,8 @@ it('hands off from an active selected pin to a loaded survivor before any select
     return found;
   });
   api.tabs.query.mockResolvedValue(live);
-  api.tabs.remove.mockImplementation(async (ids: number[]) => {
-    for (const id of ids)
+  api.tabs.remove.mockImplementation(async (ids: number | number[]) => {
+    for (const id of Array.isArray(ids) ? ids : [ids])
       live.splice(
         live.findIndex((t) => t.id === id),
         1,
@@ -197,13 +197,19 @@ it('hands off from an active selected pin to a loaded survivor before any select
       ...[select, close, isGone]: Parameters<PinManager['removeAfterClose']>
     ) => {
       const rows = select();
-      await close([], async (ids) => {
-        for (const { windowId, item } of rows) {
-          if (item.tabId !== null && ids.includes(item.tabId) && (await isGone(item.tabId))) {
-            forget(windowId, item);
-          }
-        }
-      });
+      await close(
+        rows.flatMap(({ item }) => (item.tabId === null ? [] : [item.tabId])),
+        {
+          prepare: async () => true,
+          confirm: async (id, succeeded = true) => {
+            for (const { windowId, item } of rows) {
+              if (succeeded && item.tabId === id && (await isGone(id))) {
+                forget(windowId, item);
+              }
+            }
+          },
+        },
+      );
     },
   } as unknown as PinManager;
   const deps = { chrome: api } as unknown as CommandDeps;
@@ -236,7 +242,7 @@ it('hands off from an active selected pin to a loaded survivor before any select
   expect(api.tabs.update.mock.invocationCallOrder[0]).toBeLessThan(
     api.tabs.remove.mock.invocationCallOrder[0] ?? 0,
   );
-  expect(api.tabs.remove).toHaveBeenCalledWith([active.id, selected.id]);
+  expect(api.tabs.remove.mock.calls).toEqual([[active.id], [[selected.id]]]);
   expect(forget).toHaveBeenCalledExactlyOnceWith(2, item);
   expect(flattenItems(layout).map((i) => i.id)).toEqual(['ibbbbbbbbbb', 'icccccccccc']);
 });

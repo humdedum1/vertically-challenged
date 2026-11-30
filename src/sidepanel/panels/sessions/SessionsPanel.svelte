@@ -2,6 +2,7 @@
 import { onMount } from 'svelte';
 import { browser } from 'wxt/browser';
 import { displayUrl } from '../../../lib/search/search-index';
+import { MAX_SETUPS } from '../../../shared/layout';
 import type { SetupSummary } from '../../../shared/protocol';
 import { sessionToBookmarksHtml, sessionToMarkdown } from '../../../shared/session-export';
 import {
@@ -45,8 +46,11 @@ let renaming = $state<{ id: string; value: string } | null>(null);
 
 let renamingSetup = $state<{ id: string; value: string } | null>(null);
 let confirmDeleteSetup = $state<string | null>(null);
+let confirmDiscardRecovery = $state<string | null>(null);
 
 const setups = $derived(tabState.setups);
+const recovery = $derived(tabState.recovery);
+const setupsFull = $derived(setups.length >= MAX_SETUPS);
 const sorted = $derived([...sessions].sort((a, b) => b.createdAt - a.createdAt));
 const canSaveAll = $derived(tabState.windowList.length > 1);
 const canSave = $derived(tabState.windowId !== null);
@@ -229,7 +233,44 @@ function onRenameKey(e: KeyboardEvent): void {
 const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
 </script>
 
-<div class="panel">
+<div class="panel" class:with-recovery={tabState.incognito === false && recovery.length > 0}>
+  {#if tabState.incognito === false && recovery.length > 0}
+    <SegmentCard title="Setup recovery">
+      <p class="message">
+        Firefox closed these windows before the extension could confirm the close. Recovery entries stay on this device and are excluded from sync and backups until recovered. Restoring a backup here keeps recovery entries and recovered setups.
+      </p>
+      {#if setupsFull}
+        <p class="message">All {MAX_SETUPS} setup slots are in use. Open a setup in a new window or delete one to free a slot.</p>
+      {/if}
+      <ul class="list setups" aria-label="Setups waiting for recovery">
+        {#each recovery as u (u.id)}
+          <li class="item">
+            <div class="meta setup-meta">
+              <span class="name" title={u.name}>{u.name}</span>
+              <span class="sub">{setupCounts(u)}</span>
+            </div>
+            {#if confirmDiscardRecovery === u.id}
+              <div class="actions setup-actions confirm" role="group" aria-label="Discard {u.name}?">
+                <span>Discard this recovery entry?</span>
+                <Button variant="danger" onclick={() => {
+                  tabState.send({ type: 'setupDiscardRecovery', setupId: u.id });
+                  confirmDiscardRecovery = null;
+                }}>Discard</Button>
+                <Button variant="text" onclick={() => (confirmDiscardRecovery = null)}>Keep</Button>
+              </div>
+            {:else}
+              <div class="actions setup-actions" role="group" aria-label="Actions for {u.name}">
+                <Button variant="tonal" disabled={setupsFull} onclick={() =>
+                  tabState.send({ type: 'setupRecover', setupId: u.id })}>Recover</Button>
+                <Button variant="text" onclick={() => (confirmDiscardRecovery = u.id)}>Discard</Button>
+              </div>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </SegmentCard>
+  {/if}
+
   <SegmentCard title="Save">
     {#snippet icon()}<Icon name="sessions" size={12} />{/snippet}
     <div class="save">
@@ -475,6 +516,10 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
     display: flex;
     flex-direction: column;
     gap: var(--gap);
+  }
+
+  .panel.with-recovery {
+    flex: 1 0 auto;
   }
 
   .panel :global(.card.fill) {

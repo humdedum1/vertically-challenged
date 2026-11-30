@@ -54,15 +54,17 @@ export async function runPinCommand(
             const item = itemOf(pins, msg.windowId, msg.itemId);
             return item ? [{ windowId: msg.windowId, item }] : [];
           },
-          async (ids, confirm) => {
-            if (ids.length === 0) return;
+          async (ids, saved) => {
+            const [id] = ids;
+            if (id === undefined) return;
+            if (saved && !(await saved.prepare(id))) return;
             try {
               await deps.chrome.tabs.remove(ids);
             } catch (err) {
               if (!isMissingTabError(err)) throw err;
               return;
             }
-            await confirm?.(ids);
+            await saved?.confirm(id);
           },
           (id) => tabIsGone(id, deps),
         );
@@ -181,6 +183,10 @@ export async function runPinCommand(
     case 'setupDelete':
       await pins.deleteSetup(msg.setupId);
       return null;
+    case 'setupRecover':
+    case 'setupDiscardRecovery':
+      if (incognito === false) await pins.resolveRecovery(msg.setupId, msg.type === 'setupRecover');
+      return null;
   }
 }
 
@@ -281,7 +287,7 @@ async function closeSelection(
       }
       return pins.removeAfterClose(
         () => pins.selectedPins(selected, incognito),
-        (_ids, confirm) => close(confirm),
+        (ids, saved) => close(saved ? { tabIds: ids, ...saved } : undefined),
         (id) => tabIsGone(id, deps),
       );
     },

@@ -6,6 +6,7 @@
 import type { Browser } from 'wxt/browser';
 import { FIREFOX } from '../../shared/browser-urls';
 import {
+  type CloseIntent,
   emptyLayout,
   type FolderIcon,
   findNode,
@@ -132,13 +133,18 @@ interface Settled {
   timer: ReturnType<typeof setTimeout>;
 }
 
-export type ConfirmClose = (tabIds: number[]) => Promise<void>;
+export interface SavedPinClose {
+  prepare(tabId: number): Promise<boolean>;
+  confirm(tabId: number, succeeded?: boolean): Promise<void>;
+}
 
 interface ClosingPin {
   itemId: string;
   incognito: boolean;
   setupId?: string;
 }
+
+export class CloseRecoveryError extends Error {}
 
 export class PinManager {
   /** Storage read and restart matching done; every other operation queues behind it. */
@@ -163,6 +169,10 @@ export class PinManager {
   private readonly resume = new Set<number>();
   /** Restart matching waits for a window list; see tryMatch. */
   private pendingMatch = false;
+  private restartBindings: LayoutStore['bindings'] = [];
+  private pendingWake = false;
+  private readonly interruptedCloses = new Map<string, CloseIntent>();
+  private readonly recoveryLayouts = new Map<string, WindowLayout>();
   /** End of the late-restore grace period (LATE_RESTORE_MS); 0 when there is none. */
   private lateUntil = 0;
   /** Layouts restart matching left unmatched, still eligible for a late window. */
@@ -193,6 +203,7 @@ export class PinManager {
   >();
   /** Firefox rows waiting for the current native close to report back. */
   private readonly closingPins = new Map<number, ClosingPin>();
+  private readonly deferredUnbinds = new Set<number>();
   /** Dormant items whose tab is being created; a second open of the same item is dropped. */
   private readonly opening = new Set<string>();
 
@@ -251,6 +262,9 @@ export class PinManager {
     // Each area only ever holds its own kind; anything else is ignored.
     for (const x of saved.layouts) if (!x.incognito) this.layouts.set(x.id, x);
     for (const x of priv.layouts) if (x.incognito) this.layouts.set(x.id, x);
+    for (const intent of saved.closeRecovery?.pending ?? [])
+      this.interruptedCloses.set(intent.layoutId, intent);
+    for (const l of saved.closeRecovery?.layouts ?? []) this.recoveryLayouts.set(l.id, l);
 
     if (a[ALIVE_KEY] === true) {
       const taken = new Set<string>();
@@ -265,12 +279,8 @@ export class PinManager {
           taken.add(b.layoutId);
         }
       }
-      // Windows closed while the worker was gone. An empty list means the query failed,
-      // and dropping every binding on that basis would duplicate all layouts.
-      const live = new Set(this.deps.windows().map((w) => w.id));
-      if (live.size > 0) {
-        for (const w of [...this.bindings.keys()]) if (!live.has(w)) this.unbind(w, false);
-      }
+      this.pendingWake = true;
+      this.recoverWake();
       const moving = mv[MOVING_KEY];
       if (Array.isArray(moving)) {
         for (const w of moving)
@@ -279,46 +289,81 @@ export class PinManager {
       this.lastMoving = JSON.stringify(Array.isArray(moving) ? moving : []);
       this.resumeLate(lt[LATE_KEY]);
     } else {
-      // Updates clear storage.session too; live tab IDs can still identify their windows.
-      for (const b of saved.bindings) {
-        const x = this.layouts.get(b.layoutId);
-        if (!x || this.bindings.has(b.windowId) || [...this.bindings.values()].includes(x.id))
-          continue;
-        const items = flattenItems(x);
-        const tabs = this.deps.store.snapshot(b.windowId).tabs;
-        if (
-          !tabs.some(
-            (t) =>
-              t.pinned &&
-              t.incognito === x.incognito &&
-              items.some((i) => i.tabId === t.id && (i.lastUrl === t.url || i.homeUrl === t.url)),
-          )
-        )
-          continue;
-        this.bindMatch(b.windowId, {
-          layoutId: x.id,
-          bind: new Map(
-            items.flatMap((i) =>
-              i.tabId !== null && tabs.some((t) => t.id === i.tabId)
-                ? [[i.id, i.tabId] as const]
-                : [],
-            ),
-          ),
-        });
-      }
-      const bound = new Set(this.bindings.values());
-      for (const [id, x] of this.layouts) {
-        if (x.incognito) this.layouts.delete(id);
-        else if (!bound.has(id))
-          this.layouts.set(
-            id,
-            withTabIds(x, () => null),
-          );
-      }
+      this.restartBindings = saved.bindings;
       this.pendingMatch = true;
       this.tryMatch();
     }
-    this.lastSetups = JSON.stringify(this.setups());
+    this.lastSetups = JSON.stringify(this.setupMessage());
+  }
+
+  private recoverWake(): boolean {
+    const windows = this.deps.windows();
+    if (!windows.length) return false;
+    const live = new Map(
+      windows.filter((w) => !this.closed.has(w.id)).map((w) => [w.id, w.incognito]),
+    );
+    this.pendingWake = false;
+    const uncertain = this.interruptedLayouts();
+    const interrupted = this.takeInterruptedLayouts(
+      uncertain.filter((l) => live.get(this.interruptedCloses.get(l.id)?.windowId ?? -1) !== false),
+    );
+    for (const [w, id] of this.bindings) {
+      if (live.get(w) !== this.layouts.get(id)?.incognito) this.unbind(w, false);
+    }
+    this.finishInterruptedRecovery(interrupted);
+    return true;
+  }
+
+  private matchStoredBindings(): void {
+    // Updates clear storage.session too; live tab IDs can still identify their windows.
+    for (const b of this.restartBindings) {
+      const x = this.layouts.get(b.layoutId);
+      if (
+        !x ||
+        x.incognito ||
+        this.closed.has(b.windowId) ||
+        this.bindings.has(b.windowId) ||
+        [...this.bindings.values()].includes(x.id)
+      )
+        continue;
+      const items = flattenItems(x);
+      const tabs = this.deps.store.snapshot(b.windowId).tabs;
+      if (
+        !tabs.some(
+          (t) =>
+            t.pinned &&
+            t.incognito === x.incognito &&
+            items.some((i) => i.tabId === t.id && (i.lastUrl === t.url || i.homeUrl === t.url)),
+        )
+      )
+        continue;
+      this.bindMatch(b.windowId, {
+        layoutId: x.id,
+        bind: new Map(
+          items.flatMap((i) =>
+            i.tabId !== null &&
+            tabs.some(
+              (t) =>
+                t.id === i.tabId &&
+                (!this.interruptedCloses.has(x.id) ||
+                  (t.pinned && !t.incognito && (t.url === i.lastUrl || t.url === i.homeUrl))),
+            )
+              ? [[i.id, i.tabId] as const]
+              : [],
+          ),
+        ),
+      });
+    }
+    const bound = new Set(this.bindings.values());
+    for (const [id, x] of this.layouts) {
+      if (x.incognito) this.layouts.delete(id);
+      else if (!bound.has(id))
+        this.layouts.set(
+          id,
+          withTabIds(x, () => null),
+        );
+    }
+    this.restartBindings = [];
   }
 
   /**
@@ -331,9 +376,12 @@ export class PinManager {
     const windows = this.deps.windows();
     if (windows.length === 0) return false;
     this.pendingMatch = false;
+    const uncertain = this.interruptedLayouts();
+    this.matchStoredBindings();
     const now = this.now();
     this.lateUntil = now + LATE_RESTORE_MS;
     const open = windows.filter((w) => {
+      if (this.closed.has(w.id)) return false;
       const id = this.bindings.get(w.id);
       const l = id === undefined ? undefined : this.layouts.get(id);
       return !l || isEmptyLayout(l);
@@ -350,18 +398,77 @@ export class PinManager {
           .tabs.filter((t) => t.pinned)
           .map((t) => ({ id: t.id, url: t.url, title: t.title })),
       })),
+      new Set(this.interruptedCloses.keys()),
     );
     for (const [windowId, m] of matches) this.bindMatch(windowId, m);
+    const matched = new Set(this.bindings.values());
+    const interrupted = this.takeInterruptedLayouts(uncertain.filter((l) => !matched.has(l.id)));
+    this.rebindInterruptedCloses();
     // Bound layouts were exempt from the stored cap; unmatched ones are setups now.
     this.evictSetups(null);
     for (const l of this.layouts.values()) {
       if (this.setupLayout(l.id)) this.lateCandidates.add(l.id);
     }
+    this.finishInterruptedRecovery(interrupted);
     this.lateDirty = true;
     this.aliveDue = true;
     this.markDirty(false);
     this.markDirty(true);
     return true;
+  }
+
+  private interruptedLayouts(): WindowLayout[] {
+    return [...this.interruptedCloses.values()].flatMap((intent) => {
+      const l = this.layouts.get(intent.layoutId);
+      return l &&
+        onlyClosingPins(l, (row) =>
+          intent.pins.some((pin) => pin.itemId === row.id && pin.tabId === row.tabId),
+        )
+        ? [l]
+        : [];
+    });
+  }
+
+  private takeInterruptedLayouts(layouts: WindowLayout[]): WindowLayout[] {
+    for (const l of layouts) {
+      const intent = this.interruptedCloses.get(l.id);
+      if (intent && this.bindings.get(intent.windowId) === l.id)
+        this.bindings.delete(intent.windowId);
+      this.interruptedCloses.delete(l.id);
+      this.layouts.delete(l.id);
+      this.lateCandidates.delete(l.id);
+    }
+    return layouts.map((l) => withTabIds(l, () => null));
+  }
+
+  private rebindInterruptedCloses(): void {
+    const windows = new Map([...this.bindings].map(([windowId, layoutId]) => [layoutId, windowId]));
+    for (const [id, intent] of this.interruptedCloses) {
+      const windowId = windows.get(id);
+      const l = this.layouts.get(id);
+      const pins =
+        l && !l.incognito
+          ? flattenItems(l).flatMap(({ id: itemId, tabId }) =>
+              tabId !== null && intent.pins.some((p) => p.itemId === itemId)
+                ? [{ itemId, tabId }]
+                : [],
+            )
+          : [];
+      if (windowId === undefined || pins.length === 0) this.interruptedCloses.delete(id);
+      else this.interruptedCloses.set(id, { layoutId: id, windowId, pins });
+    }
+  }
+
+  private finishInterruptedRecovery(layouts: WindowLayout[]): void {
+    if (!layouts.length) return;
+    let free = MAX_SETUPS - this.setups().length;
+    for (const l of layouts.sort((a, b) => b.lastUsed - a.lastUsed)) {
+      if (free > 0) {
+        this.layouts.set(l.id, l);
+        free--;
+      } else this.recoveryLayouts.set(l.id, l);
+    }
+    this.markDirty(false);
   }
 
   /**
@@ -381,6 +488,14 @@ export class PinManager {
       if (w.incognito || this.closed.has(w.id)) return false;
       const id = this.bindings.get(w.id);
       const l = id === undefined ? undefined : this.layouts.get(id);
+      if (
+        l &&
+        (this.interruptedCloses.has(l.id) ||
+          flattenItems(l).some(
+            (i) => i.tabId !== null && this.closingPins.get(i.tabId)?.itemId === i.id,
+          ))
+      )
+        return false;
       return (
         !l || (!l.name && l.essentials.length === 0 && l.pinned.every((n) => n.kind === 'item'))
       );
@@ -428,6 +543,10 @@ export class PinManager {
   private boundLayout(windowId: number): WindowLayout | undefined {
     const id = this.bindings.get(windowId);
     return id === undefined ? undefined : this.layouts.get(id);
+  }
+
+  private boundLayoutIds(): Set<string> {
+    return new Set([...this.bindings.values(), ...this.restartBindings.map((b) => b.layoutId)]);
   }
 
   private lateCandidateLayouts(): WindowLayout[] {
@@ -601,18 +720,64 @@ export class PinManager {
 
   /** Layouts no window is bound to, most recently used first. Incognito ones never qualify. */
   setups(): SetupSummary[] {
-    const bound = new Set(this.bindings.values());
+    const bound = this.boundLayoutIds();
     return [...this.layouts.values()]
       .filter((l) => !l.incognito && !bound.has(l.id))
       .sort((a, b) => b.lastUsed - a.lastUsed)
-      .map((l) => ({
-        id: l.id,
-        name: setupName(l),
-        essentials: l.essentials.map((i) => ({ url: i.homeUrl, title: i.title })),
-        itemCount: flattenItems(l).length,
-        folderCount: countFolders(l.pinned),
-        lastUsed: l.lastUsed,
-      }));
+      .map(setupSummary);
+  }
+
+  setupMessage(includeRecovery = true): Extract<WorkerMessage, { type: 'setups' }> {
+    return {
+      type: 'setups',
+      setups: this.setups(),
+      ...(includeRecovery && this.recoveryLayouts.size
+        ? { recovery: [...this.recoveryLayouts.values()].map(setupSummary) }
+        : {}),
+    };
+  }
+
+  private setupCapacityError(added: number, fullMessage: string): string | null {
+    if (this.setups().length + added > MAX_SETUPS) return fullMessage;
+    if (!this.pendingMatch && !this.pendingWake) return null;
+    // Reserve room for old bindings until startup knows which windows still exist.
+    const bound = new Set(this.pendingWake ? [] : this.bindings.values());
+    const possibleSetups = [...this.layouts.values()].filter(
+      (l) => !l.incognito && !bound.has(l.id),
+    );
+    return possibleSetups.length + added > MAX_SETUPS
+      ? 'Browser windows are still loading. Try again shortly.'
+      : null;
+  }
+
+  resolveRecovery(id: string, recover: boolean): Promise<void> {
+    return this.exclusive(async () => {
+      const l = this.recoveryLayouts.get(id);
+      if (!l || this.layouts.has(id)) return;
+      if (recover) {
+        const error = this.setupCapacityError(
+          1,
+          'Open or delete a saved setup to free a slot before recovering.',
+        );
+        if (error) throw new CloseRecoveryError(error);
+      }
+      const data = this.storeFor(false);
+      if (!data.closeRecovery) return;
+      data.closeRecovery.layouts = data.closeRecovery.layouts.filter((entry) => entry.id !== id);
+      const recovered = { ...l, lastUsed: this.now() };
+      if (recover) data.layouts.push(recovered);
+      try {
+        await this.writeLocal(data);
+      } catch (err) {
+        throw new CloseRecoveryError('Could not save the change. Try again.', { cause: err });
+      }
+      this.recoveryLayouts.delete(id);
+      if (recover) {
+        this.layouts.set(id, recovered);
+        this.deps.onChange?.();
+      }
+      this.publishSetups();
+    });
   }
 
   /**
@@ -623,7 +788,7 @@ export class PinManager {
   syncWorkspaces(): SyncWorkspace[] {
     const out: SyncWorkspace[] = [];
     for (const w of this.deps.windows()) {
-      if (w.incognito) continue;
+      if (w.incognito || this.closed.has(w.id)) continue;
       const l = this.layoutOf(w.id);
       const snapshot = this.deps.store.snapshot(w.id);
       if (!l || l.incognito || snapshot.tabs.some((t) => t.incognito)) continue;
@@ -657,7 +822,13 @@ export class PinManager {
    */
   importSetup(layout: WindowLayout): Promise<string | null> {
     return this.exclusive(() => {
-      if (layout.incognito || isEmptyLayout(layout) || this.layouts.has(layout.id)) return null;
+      if (
+        layout.incognito ||
+        isEmptyLayout(layout) ||
+        this.layouts.has(layout.id) ||
+        this.recoveryLayouts.has(layout.id)
+      )
+        return null;
       this.layouts.set(layout.id, { ...withTabIds(layout, () => null), lastUsed: Date.now() });
       this.evictSetups(null);
       this.markDirty(false);
@@ -667,18 +838,27 @@ export class PinManager {
   }
 
   backupLayouts(): Promise<WindowLayout[]> {
-    return this.exclusive(() => parseBackupLayouts(this.storeFor(false).layouts));
+    return this.exclusive(() => {
+      const data = this.storeFor(false);
+      const hidden = new Set(
+        data.closeRecovery?.pending
+          .filter((p) => this.closed.has(p.windowId) || this.pendingWake || this.pendingMatch)
+          .map((p) => p.layoutId),
+      );
+      return parseBackupLayouts(data.layouts.filter((l) => !hidden.has(l.id)));
+    });
   }
 
   /** Add portable layouts as dormant setups; never evict existing user data. */
   restoreBackupLayouts(raw: unknown): Promise<number> {
     return this.exclusive(async () => {
       const layouts = parseBackupLayouts(raw);
-      if (this.setups().length + layouts.length > MAX_SETUPS)
-        throw new Error(
-          `Not enough room: at most ${MAX_SETUPS} saved window setups. Remove some setups and try again.`,
-        );
       if (!layouts.length) return 0;
+      const error = this.setupCapacityError(
+        layouts.length,
+        `Not enough room: at most ${MAX_SETUPS} saved window setups. Remove some setups and try again.`,
+      );
+      if (error) throw new Error(error);
       if (this.noPersist)
         throw new Error('Browser is closing; try importing the backup again after restarting');
       const restored = layouts.map((source) => {
@@ -693,9 +873,7 @@ export class PinManager {
       }
       const data = this.storeFor(false);
       data.layouts.push(...restored);
-      const write = this.writes.then(() => this.deps.storage.local.set({ [LAYOUTS_KEY]: data }));
-      this.writes = write.catch(() => {});
-      await write;
+      await this.writeLocal(data);
       for (const l of restored) this.layouts.set(l.id, l);
       this.rebindRestored(restored);
       this.deps.onChange?.();
@@ -731,7 +909,7 @@ export class PinManager {
         );
         changed.add(w);
       }
-      this.closingPins.delete(removed);
+      const stoppedClose = this.closingPins.delete(removed);
       const p = this.pending.get(removed);
       if (p) {
         this.pending.delete(removed);
@@ -745,6 +923,7 @@ export class PinManager {
           );
       }
       this.publish(changed);
+      if (stoppedClose) this.finishDeferredUnbinds();
     });
   }
 
@@ -756,6 +935,7 @@ export class PinManager {
   onWindowRemoved(windowId: number): void {
     this.closed.add(windowId);
     void this.exclusive(() => {
+      if (this.pendingMatch || this.pendingWake) return;
       this.unbind(windowId, true);
       this.publishSetups();
     });
@@ -817,22 +997,20 @@ export class PinManager {
   /** Starts the native close outside the queue, after capturing the selected rows. */
   async removeAfterClose(
     select: () => { windowId: number; item: PinItem }[],
-    close: (tabIds: number[], confirm?: ConfirmClose) => Promise<void>,
+    close: (tabIds: number[], saved?: SavedPinClose) => Promise<void>,
     isGone: (tabId: number) => Promise<boolean>,
   ): Promise<void> {
     const requests = await this.exclusive(() => {
       const requests = new Map<number, ClosingPin>();
       for (const { windowId, item } of select()) {
         const l = this.boundLayout(windowId);
-        if (!l || this.closed.has(windowId)) continue;
-        if (item.tabId === null) {
-          this.edit(windowId, (layout) => removeItem(layout, item.id));
-          continue;
-        }
+        if (!l || this.closed.has(windowId) || item.tabId === null) continue;
         if (requests.has(item.tabId)) continue;
-        const pin = { itemId: item.id, incognito: l.incognito };
+        const pin = {
+          itemId: item.id,
+          incognito: l.incognito || this.incognitoOf(windowId) !== false,
+        };
         requests.set(item.tabId, pin);
-        if (FIREFOX) this.closingPins.set(item.tabId, pin);
       }
       return requests;
     });
@@ -841,40 +1019,98 @@ export class PinManager {
     if (!FIREFOX) return close([...requests.keys()]);
 
     try {
-      await close([...requests.keys()], async (ids) => {
-        await Promise.all(
-          ids.map(async (id) => {
+      await close([...requests.keys()], {
+        prepare: (id) =>
+          this.exclusive(async () => {
             const pin = requests.get(id);
-            if (!pin || this.closingPins.get(id) !== pin || !(await isGone(id))) return;
-            await this.exclusive(() => {
-              if (this.closingPins.get(id) === pin) this.forgetClosedPin(id, pin);
-            });
+            if (!pin) return false;
+            const previous = this.closingPins.get(id);
+            this.closingPins.set(id, pin);
+            if (pin.incognito) return true;
+            const data = this.storeFor(false);
+            const recorded = data.closeRecovery?.pending.some(
+              (p) =>
+                !this.closed.has(p.windowId) &&
+                p.pins.some((p) => p.tabId === id && p.itemId === pin.itemId),
+            );
+            if (!recorded) {
+              if (previous) this.closingPins.set(id, previous);
+              else this.closingPins.delete(id);
+              return false;
+            }
+            try {
+              await this.writeLocal(data);
+            } catch (err) {
+              if (previous) this.closingPins.set(id, previous);
+              else this.closingPins.delete(id);
+              throw new CloseRecoveryError(
+                'Could not save Firefox close recovery. Try closing the tab again.',
+                { cause: err },
+              );
+            }
+            return true;
           }),
-        );
+        confirm: async (id, succeeded = true) => {
+          const pin = requests.get(id);
+          if (!pin || this.closingPins.get(id) !== pin) return;
+          const gone = succeeded && (await isGone(id));
+          await this.exclusive(async () => {
+            if (this.closingPins.get(id) !== pin) return;
+            if (gone) this.forgetClosedPin(id, pin);
+            await this.settleClosingPins(requests, [id]);
+          });
+        },
       });
     } finally {
-      await this.exclusive(() => {
-        const released = new Set<number>();
-        for (const [id, pin] of requests) {
-          if (this.closingPins.get(id) !== pin) continue;
-          this.closingPins.delete(id);
-          if (!this.deps.store.get(id)) released.add(id);
+      await this.exclusive(() => this.settleClosingPins(requests, requests.keys()));
+    }
+  }
+
+  private async settleClosingPins(
+    requests: ReadonlyMap<number, ClosingPin>,
+    ids: Iterable<number>,
+  ): Promise<void> {
+    const released = new Set<number>();
+    let normal = false;
+    for (const id of ids) {
+      const pin = requests.get(id);
+      if (!pin || this.closingPins.get(id) !== pin) continue;
+      this.closingPins.delete(id);
+      if (!pin.incognito) {
+        normal = true;
+        for (const [layoutId, intent] of this.interruptedCloses) {
+          const pins = intent.pins.filter((p) => p.tabId !== id || p.itemId !== pin.itemId);
+          if (!pins.length) this.interruptedCloses.delete(layoutId);
+          else if (pins.length !== intent.pins.length)
+            this.interruptedCloses.set(layoutId, { ...intent, pins });
         }
-        if (released.size === 0) return;
-        const windows = [...this.bindings].flatMap(([windowId, layoutId]) => {
-          const l = this.layouts.get(layoutId);
-          return l &&
-            flattenItems(l).some((item) => item.tabId !== null && released.has(item.tabId))
-            ? [windowId]
-            : [];
-        });
-        this.publish(this.pass(windows, 0, null));
+      }
+      if (!this.deps.store.get(id)) released.add(id);
+    }
+    this.finishDeferredUnbinds();
+    if (released.size) {
+      const windows = [...this.bindings].flatMap(([windowId, layoutId]) => {
+        const l = this.layouts.get(layoutId);
+        return l && flattenItems(l).some((item) => item.tabId !== null && released.has(item.tabId))
+          ? [windowId]
+          : [];
       });
+      this.publish(this.pass(windows, 0, null));
+    }
+    if (normal) {
+      this.markDirty(false);
+      try {
+        await this.writeLocal(this.storeFor(false));
+      } catch (err) {
+        throw new CloseRecoveryError(
+          'Could not save the Firefox close result. Check Setup recovery after restarting.',
+          { cause: err },
+        );
+      }
     }
   }
 
   private forgetClosedPin(tabId: number, pin: ClosingPin): void {
-    this.closingPins.delete(tabId);
     // Find the original binding even if a drag moved it into another window.
     for (const [windowId, layoutId] of this.bindings) {
       const l = this.layouts.get(layoutId);
@@ -1151,7 +1387,7 @@ export class PinManager {
   /** A layout no window is bound to; incognito layouts are never setups. */
   private setupLayout(setupId: string): WindowLayout | undefined {
     const l = this.layouts.get(setupId);
-    if (!l || l.incognito || [...this.bindings.values()].includes(setupId)) return undefined;
+    if (!l || l.incognito || this.boundLayoutIds().has(setupId)) return undefined;
     return l;
   }
 
@@ -1233,8 +1469,8 @@ export class PinManager {
    * layout was just edited: the edit is the intent, so its Chrome order is not adopted.
    */
   private pass(ids: readonly number[], seq: number, own: number | null): Set<number> {
-    if (this.pendingMatch) {
-      if (!this.tryMatch()) return new Set();
+    if (this.pendingMatch || this.pendingWake) {
+      if (!(this.pendingMatch ? this.tryMatch() : this.recoverWake())) return new Set();
       // Nothing was reconciled while matching waited.
       ids = [...ids, ...this.deps.windows().map((w) => w.id)];
       this.publishSetups();
@@ -1492,12 +1728,48 @@ export class PinManager {
 
   // --- Setups ----------------------------------------------------------------------------
 
+  private finishDeferredUnbinds(): void {
+    if (!this.deferredUnbinds.size) return;
+    for (const windowId of this.deferredUnbinds) this.unbind(windowId, true);
+    this.publishSetups();
+  }
+
+  private hasOnlyClosingPins(l: WindowLayout): boolean {
+    return (
+      this.closingPins.size > 0 &&
+      onlyClosingPins(l, (row) => {
+        const pin = this.closingPins.get(row.tabId);
+        return pin?.itemId === row.id && !pin.incognito;
+      })
+    );
+  }
+
   /** Incognito and empty layouts are dropped; anything else stays as a setup, all dormant. */
   private unbind(windowId: number, notify: boolean): void {
     const id = this.bindings.get(windowId);
     if (id === undefined) return;
-    this.bindings.delete(windowId);
     const l = this.layouts.get(id);
+    // Keep the closed window's binding on disk too, so parsing storage cannot evict a setup.
+    if (l && this.hasOnlyClosingPins(l)) {
+      this.deferredUnbinds.add(windowId);
+      return;
+    }
+    this.deferredUnbinds.delete(windowId);
+    const intent = this.interruptedCloses.get(id);
+    // A native prompt can outlive its background. A wake that finds the original window
+    // still open cannot settle that request, even if the window only closes much later.
+    if (
+      l &&
+      intent?.windowId === windowId &&
+      onlyClosingPins(l, (row) =>
+        intent.pins.some((p) => p.tabId === row.tabId && p.itemId === row.id),
+      )
+    ) {
+      this.finishInterruptedRecovery(this.takeInterruptedLayouts([l]));
+      return;
+    }
+    this.interruptedCloses.delete(id);
+    this.bindings.delete(windowId);
     if (!l) return;
     this.markDirty(l.incognito);
     if (l.incognito || isEmptyLayout(l)) {
@@ -1520,7 +1792,7 @@ export class PinManager {
 
   /** Drops the least recently used setups past the cap; `closing` is the window that caused it. */
   private evictSetups(closing: number | null): void {
-    const bound = new Set(this.bindings.values());
+    const bound = this.boundLayoutIds();
     const setups = [...this.layouts.values()]
       .filter((l) => !l.incognito && !bound.has(l.id))
       .sort((a, b) => a.lastUsed - b.lastUsed);
@@ -1548,11 +1820,11 @@ export class PinManager {
   }
 
   private publishSetups(): void {
-    const setups = this.setups();
-    const json = JSON.stringify(setups);
+    const msg = this.setupMessage();
+    const json = JSON.stringify(msg);
     if (json === this.lastSetups) return;
     this.lastSetups = json;
-    this.deps.broadcast(null, { type: 'setups', setups });
+    this.deps.broadcast(null, msg);
   }
 
   /**
@@ -1566,8 +1838,20 @@ export class PinManager {
     if (incognito) this.dirty.session = true;
     else this.dirty.local = true;
     if (this.persistTimer === null) {
-      this.persistTimer = setTimeout(() => this.persist(), PERSIST_DELAY_MS);
+      const timer = setTimeout(() => {
+        void this.exclusive(() => {
+          if (this.persistTimer === timer) this.persist();
+        });
+      }, PERSIST_DELAY_MS);
+      this.persistTimer = timer;
     }
+  }
+
+  private writeLocal(data: LayoutStore): Promise<void> {
+    if (this.noPersist) return Promise.reject(new Error('Saved layouts are unavailable.'));
+    const write = this.writes.then(() => this.deps.storage.local.set({ [LAYOUTS_KEY]: data }));
+    this.writes = write.catch(() => {});
+    return write;
   }
 
   /** Queued like src/background/sessions.ts `mutate`, so two writes never land out of order. */
@@ -1614,11 +1898,52 @@ export class PinManager {
       (l) => l.incognito === incognito && (incognito || !held.has(l.id)),
     );
     const ids = new Set(layouts.map((l) => l.id));
-    const bindings = [...this.bindings]
+    const current = new Map(this.bindings);
+    if (!incognito) {
+      for (const b of this.restartBindings) current.set(b.windowId, b.layoutId);
+    }
+    const bindings = [...current]
       .filter(([, layoutId]) => ids.has(layoutId))
       .map(([windowId, layoutId]) => ({ windowId, layoutId }));
-    return { v: 1, layouts, bindings };
+    const data: LayoutStore = { v: 1, layouts, bindings };
+    if (incognito) return data;
+    const pending =
+      this.closingPins.size || this.interruptedCloses.size
+        ? bindings.flatMap((b) => {
+            const l = this.layouts.get(b.layoutId);
+            if (!l) return [];
+            const old = this.interruptedCloses.get(b.layoutId);
+            const pins = flattenItems(l).flatMap(({ id: itemId, tabId }) => {
+              if (tabId === null) return [];
+              const pin = this.closingPins.get(tabId);
+              const wasInterrupted =
+                old?.windowId === b.windowId &&
+                old.pins.some((p) => p.tabId === tabId && p.itemId === itemId);
+              return (pin?.itemId === itemId && !pin.incognito) || wasInterrupted
+                ? [{ tabId, itemId }]
+                : [];
+            });
+            return pins.length ? [{ ...b, pins }] : [];
+          })
+        : [];
+    if (pending.length || this.recoveryLayouts.size)
+      data.closeRecovery = { v: 1, pending, layouts: [...this.recoveryLayouts.values()] };
+    return data;
   }
+}
+
+function onlyClosingPins(
+  l: WindowLayout,
+  match: (row: PinItem & { tabId: number }) => boolean,
+): boolean {
+  if (l.incognito || !isEmptyLayout({ ...l, essentials: [], pinned: [] })) return false;
+  const rows = [...l.essentials, ...l.pinned];
+  return (
+    rows.length > 0 &&
+    rows.every(
+      (row) => row.kind === 'item' && row.tabId !== null && match({ ...row, tabId: row.tabId }),
+    )
+  );
 }
 
 function withTabIds(l: WindowLayout, f: (i: PinItem) => number | null): WindowLayout {
@@ -1635,6 +1960,17 @@ function countFolders(nodes: readonly PinNode[]): number {
 
 function setupName(l: WindowLayout): string {
   return l.name ?? (flattenItems(l)[0]?.title || 'Untitled setup');
+}
+
+function setupSummary(l: WindowLayout): SetupSummary {
+  return {
+    id: l.id,
+    name: setupName(l),
+    essentials: l.essentials.map((i) => ({ url: i.homeUrl, title: i.title })),
+    itemCount: flattenItems(l).length,
+    folderCount: countFolders(l.pinned),
+    lastUsed: l.lastUsed,
+  };
 }
 
 function hasPin(layout: WindowLayout, itemId: string, tabId: number | null): boolean {

@@ -46,6 +46,7 @@ export class TabState {
   layouts = $state.raw<ReadonlyMap<number, WindowLayout>>(new Map());
   /** Saved setups (layouts of closed windows), most recently used first. */
   setups = $state.raw<SetupSummary[]>([]);
+  recovery = $state.raw<SetupSummary[]>([]);
   status = $state<ConnectionStatus>('connecting');
   error = $state<string | null>(null);
   windowId: number | null = null;
@@ -228,6 +229,7 @@ export class TabState {
         return;
       case 'setups':
         this.setups = msg.setups;
+        this.recovery = msg.recovery ?? [];
         return;
       case 'focusSearch':
         this.onFocusSearch?.();

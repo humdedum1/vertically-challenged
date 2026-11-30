@@ -40,6 +40,7 @@ function originOf(url: string): string | null {
 export function pair(
   items: readonly PinItem[],
   tabs: readonly PinnedTabLite[],
+  exactOnly = false,
 ): Map<string, number> {
   const keyed = items.map((item) => ({
     item,
@@ -59,6 +60,7 @@ export function pair(
     const u = normalise(tab.url);
     if (!take(tab, (k) => k.urls.includes(u))) left.push(tab);
   }
+  if (exactOnly) return bind;
   for (const tab of left) {
     const o = originOf(tab.url);
     if (o !== null) take(tab, (k) => k.origins.includes(o));
@@ -80,6 +82,7 @@ export function matchLayouts(
     pinned: readonly PinnedTabLite[];
     urls?: readonly string[];
   }[],
+  exactOnly: ReadonlySet<string> = new Set(),
 ): Map<number, Match> {
   const flat = new Map(layouts.map((l) => [l.id, flattenItems(l)]));
   const candidates: {
@@ -93,7 +96,7 @@ export function matchLayouts(
     const need = Math.ceil(w.pinned.length / 2);
     for (const layout of layouts) {
       if (layout.incognito !== w.incognito) continue;
-      const bind = pair(flat.get(layout.id) ?? [], w.pinned);
+      const bind = pair(flat.get(layout.id) ?? [], w.pinned, exactOnly.has(layout.id));
       const saved = new Set(layout.tabUrls?.map(normalise));
       const live = new Set(w.urls?.slice(0, MAX_ITEMS).map(normalise));
       const overlap = [...live].filter((url) => saved.has(url)).length;
@@ -115,8 +118,7 @@ export function matchLayouts(
   for (const c of candidates) {
     if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
     if (
-      c.layout.name &&
-      c.layout.tabUrls?.length &&
+      (exactOnly.has(c.layout.id) || (c.layout.name && c.layout.tabUrls?.length)) &&
       candidates.some(
         (other) =>
           other !== c &&

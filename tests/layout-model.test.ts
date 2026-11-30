@@ -137,6 +137,49 @@ describe('parseLayoutStore', () => {
     expect(parseLayoutStore(raw).bindings).toEqual([{ windowId: 1, layoutId: lid(1) }]);
   });
 
+  it('migrates the v1 layouts unchanged and validates the independently versioned local recovery data', () => {
+    const regular = layout(1, {
+      pinned: [folder('work', [item('i1')], { icon: 'work', collapsed: true })],
+    });
+    const active = layout(2, { essentials: [item('i2', { tabId: 7 })], collapsed: [lid(1)] });
+    const legacy = store([regular, active], [{ windowId: 6, layoutId: lid(2) }]);
+    expect(parseLayoutStore(legacy)).toEqual(legacy);
+    const closeRecovery = {
+      v: 1,
+      pending: [
+        { windowId: 9, layoutId: lid(2), pins: [{ tabId: 7, itemId: 'i2' }] },
+        {
+          windowId: 6,
+          layoutId: lid(2),
+          pins: [
+            { tabId: 8, itemId: 'i2' },
+            { tabId: 7, itemId: 'i2' },
+          ],
+        },
+      ],
+      layouts: [
+        regular,
+        layout(3, { pinned: [item('i3')], incognito: true }),
+        layout(4, { pinned: [item('i4', { tabId: 9 })], collapsed: [lid(1)] }),
+      ],
+    };
+    expect(parseLayoutStore({ ...legacy, closeRecovery })).toEqual({
+      ...legacy,
+      closeRecovery: {
+        v: 1,
+        pending: [{ windowId: 6, layoutId: lid(2), pins: [{ tabId: 7, itemId: 'i2' }] }],
+        layouts: [layout(4, { pinned: [item('i4')], collapsed: [lid(1)] })],
+      },
+    });
+    expect(parseLayoutStore({ ...legacy, closeRecovery: { ...closeRecovery, v: 2 } })).toEqual(
+      legacy,
+    );
+    for (const type of ['setupRecover', 'setupDiscardRecovery']) {
+      expect(parsePanelMessage({ type, setupId: lid(4) })).toEqual({ type, setupId: lid(4) });
+      expect(parsePanelMessage({ type, setupId: 4 })).toBeNull();
+    }
+  });
+
   it('binds a layout to at most one window; the first binding wins', () => {
     const raw = store(
       [layout(1), layout(2)],

@@ -7,8 +7,11 @@ import {
   findNode,
   flattenItems,
   LAYOUTS_KEY,
+  type LayoutStore,
   MAX_ITEMS,
+  MAX_SETUPS,
   type PinItem,
+  parseLayoutStore,
   type WindowLayout,
 } from '../src/shared/layout';
 import type { PinMessage } from '../src/shared/protocol';
@@ -61,20 +64,26 @@ const pinned = (id: number, windowId: number, url: string, o: Partial<TabInfo> =
  */
 function sim(opts: {
   windows: Record<number, TabInfo[]>;
+  windowList?: WindowInfo[];
   layouts?: WindowLayout[];
   bindings?: { windowId: number; layoutId: string }[];
   incognito?: number[];
+  saved?: LayoutStore;
+  alive?: boolean;
+  failRead?: boolean;
 }) {
   const tabs = new Map<number, TabInfo[]>(
     Object.entries(opts.windows).map(([k, v]) => [+k, v.map((t) => ({ ...t, windowId: +k }))]),
   );
   const calls: string[] = [];
   let nextId = 900;
-  let windows: WindowInfo[] = [...tabs.keys()].map((id) => ({
-    id,
-    incognito: opts.incognito?.includes(id) ?? false,
-    focused: false,
-  }));
+  let windows: WindowInfo[] =
+    opts.windowList ??
+    [...tabs.keys()].map((id) => ({
+      id,
+      incognito: opts.incognito?.includes(id) ?? false,
+      focused: false,
+    }));
   const store = new TabStore();
   store.apply(new ChangeSet(), new Map(tabs));
 
@@ -162,6 +171,7 @@ function sim(opts: {
   if (opts.layouts) {
     local.set(LAYOUTS_KEY, { v: 1, layouts: opts.layouts, bindings: opts.bindings ?? [] });
   }
+  if (opts.saved) local.set(LAYOUTS_KEY, structuredClone(opts.saved));
   const area = (data: Map<string, unknown>) => ({
     async get(key: string) {
       return data.has(key) ? { [key]: structuredClone(data.get(key)) } : {};
@@ -170,6 +180,9 @@ function sim(opts: {
       for (const [k, v] of Object.entries(items)) data.set(k, structuredClone(v));
     },
   });
+  const localArea = area(local);
+  const writes = vi.spyOn(localArea, 'set');
+  if (opts.failRead) vi.spyOn(localArea, 'get').mockRejectedValue(new Error('read failed'));
   let creates = 0;
   const pinDeps: PinManagerDeps = {
     store,
@@ -196,7 +209,7 @@ function sim(opts: {
       discard: (id) => api.tabs.discard(id),
       remove: (ids) => api.tabs.remove(ids),
     },
-    storage: { local: area(local), session: area(new Map([[ALIVE_KEY, true]])) },
+    storage: { local: localArea, session: area(new Map([[ALIVE_KEY, opts.alive ?? true]])) },
     windows: () => windows,
     broadcast: () => {},
     notice: () => {},
@@ -219,7 +232,7 @@ function sim(opts: {
     await vi.advanceTimersByTimeAsync(100);
   };
   const run = async (msg: PinMessage) => {
-    const text = await runPinCommand(msg, pins, deps);
+    const text = await runPinCommand(msg, pins, deps, false);
     await vi.advanceTimersByTimeAsync(10);
     return text;
   };
@@ -231,9 +244,13 @@ function sim(opts: {
     tabs,
     calls,
     flush,
+    setWindows: (next: WindowInfo[]) => {
+      windows = next;
+    },
     run,
     order,
     local,
+    writes,
     creates: () => creates,
   };
 }
@@ -243,6 +260,370 @@ const itemIn = (l: WindowLayout, id: string) => findNode(l, id)?.node as PinItem
 
 /** Item ids and tab ids of a window's layout, flattened. */
 const items = (l: WindowLayout) => flattenItems(l).map((i) => [i.id, i.tabId]);
+
+describe('Firefox setup recovery', () => {
+  const savedSetups = (count = MAX_SETUPS) =>
+    Array.from({ length: count }, (_, n) => layout(100 + n, { name: `Setup ${n}` }));
+  const source = (n: number, id: string) =>
+    layout(n, {
+      lastUsed: 10_000 + n,
+      pinned: [item(id, `https://recovery.test/${n}`, n + 10)],
+    });
+  const storage = (s: ReturnType<typeof sim>) => parseLayoutStore(s.local.get(LAYOUTS_KEY));
+  const recoveries = (s: ReturnType<typeof sim>) =>
+    s.pins.setupMessage().recovery?.map((l) => l.id) ?? [];
+  const close = (s: ReturnType<typeof sim>, n = 1, id = IT('a')) =>
+    s.run({
+      type: 'pinRemove',
+      windowId: n,
+      itemId: id,
+      mode: 'close',
+    });
+  const restart = (saved: LayoutStore, alive: boolean, tabs = [tab(30)]) =>
+    sim({
+      saved,
+      alive,
+      windows: { 3: tabs },
+    });
+  const original = (count = MAX_SETUPS, second = false) => {
+    const windows: Record<number, TabInfo[]> = {
+      1: [pinned(11, 1, 'https://recovery.test/1')],
+      3: [tab(30)],
+    };
+    if (second) windows[2] = [pinned(12, 2, 'https://recovery.test/2')];
+    return sim({
+      windows,
+      layouts: [source(1, IT('a')), ...(second ? [source(2, IT('b'))] : []), ...savedSetups(count)],
+      bindings: [
+        { windowId: 1, layoutId: ID(1) },
+        ...(second ? [{ windowId: 2, layoutId: ID(2) }] : []),
+      ],
+    });
+  };
+
+  async function holdRemove(s: ReturnType<typeof sim>) {
+    await s.flush();
+    const remove = s.deps.chrome.tabs.remove;
+    return vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementation(async (ids) => {
+      await remove(ids);
+      const w = Number(Array.isArray(ids) ? ids[0] : ids) - 10;
+      s.pins.onWindowClosing(w);
+      s.pins.onWindowRemoved(w);
+      await new Promise<void>(() => {});
+    });
+  }
+
+  it.each([true, false])(
+    'keeps all 50 and offers the interrupted setup after restart (ALIVE=%s)',
+    async (alive) => {
+      const s = original();
+      const remove = await holdRemove(s);
+      void close(s);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(remove).toHaveBeenCalledOnce();
+      const saved = storage(s);
+      const next = restart(saved, alive);
+      await next.flush();
+      expect(next.pins.setups()).toHaveLength(MAX_SETUPS);
+      expect(next.pins.setups().map((l) => l.id)).toContain(ID(100));
+      expect(recoveries(next)).toEqual([ID(1)]);
+      expect(saved.closeRecovery?.pending).toEqual([
+        { windowId: 1, layoutId: ID(1), pins: [{ tabId: 11, itemId: IT('a') }] },
+      ]);
+      expect((await s.pins.backupLayouts()).map((l) => l.id)).not.toContain(ID(1));
+      expect(s.pins.syncWorkspaces().map((l) => l.id)).not.toContain(ID(1));
+      await vi.advanceTimersByTimeAsync(300);
+      const settled = storage(next);
+      expect(settled.closeRecovery?.pending).toEqual([]);
+      expect(settled.closeRecovery?.layouts[0]?.pinned).toEqual([
+        expect.objectContaining({ id: IT('a'), tabId: null }),
+      ]);
+      const wokeAgain = restart(settled, !alive);
+      await wokeAgain.flush();
+      expect(recoveries(wokeAgain)).toEqual([ID(1)]);
+    },
+  );
+
+  it.each([true, false])(
+    'admits the interrupted layout when room remains (ALIVE=%s)',
+    async (alive) => {
+      const s = original(MAX_SETUPS - 1);
+      await holdRemove(s);
+      void close(s);
+      await vi.advanceTimersByTimeAsync(300);
+      const next = restart(storage(s), alive);
+      await next.flush();
+      expect(next.pins.setups()).toHaveLength(MAX_SETUPS);
+      expect(next.pins.setups().map((l) => l.id)).toContain(ID(1));
+      expect(recoveries(next)).toEqual([]);
+    },
+  );
+
+  it.each([true, false])(
+    'makes an ordinary missed window close count toward the cap (ALIVE=%s)',
+    async (alive) => {
+      const s = original(MAX_SETUPS - 1, true);
+      await holdRemove(s);
+      void close(s);
+      await vi.advanceTimersByTimeAsync(300);
+      const next = restart(storage(s), alive);
+      await next.flush();
+      expect(next.pins.setups()).toHaveLength(MAX_SETUPS);
+      expect(next.pins.setups().map((l) => l.id)).toContain(ID(2));
+      expect(next.pins.setups().map((l) => l.id)).toContain(ID(100));
+      expect(recoveries(next)).toEqual([ID(1)]);
+      const ordinary = original();
+      const missed = restart(storage(ordinary), alive);
+      await missed.flush();
+      expect(missed.pins.setups().map((l) => l.id)).toContain(ID(1));
+      expect(missed.pins.setups().map((l) => l.id)).not.toContain(ID(100));
+      expect(recoveries(missed)).toEqual([]);
+    },
+  );
+
+  it('journals only the saved pin whose native request has actually started', async () => {
+    const s = original(MAX_SETUPS, true);
+    await s.flush();
+    browserTabs.get.mockImplementation((id: number) => s.deps.chrome.tabs.get(id));
+    browserTabs.query.mockImplementation(s.deps.chrome.tabs.query);
+    browserTabs.update.mockImplementation(s.deps.chrome.tabs.update);
+    browserTabs.remove.mockImplementation(() => new Promise<void>(() => {}));
+    void s.run({ type: 'pinCloseSelection', tabIds: [11, 12] });
+    await vi.advanceTimersByTimeAsync(300);
+    expect(browserTabs.remove).toHaveBeenCalledWith(11);
+    expect(storage(s).closeRecovery?.pending.map((p) => p.layoutId)).toEqual([ID(1)]);
+    const next = restart(storage(s), true);
+    await next.flush();
+    expect(recoveries(next)).toEqual([ID(1)]);
+    expect(next.pins.setups().map((l) => l.id)).toContain(ID(2));
+    expect(next.pins.setups().map((l) => l.id)).not.toContain(ID(100));
+    vi.clearAllMocks();
+  });
+
+  it('keeps the original pending close when restoring a backup fills the last slot', async () => {
+    const s = original(MAX_SETUPS - 1);
+    await s.flush();
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementation(() => new Promise<void>(() => {}));
+    void close(s);
+    await vi.advanceTimersByTimeAsync(300);
+    await s.pins.restoreBackupLayouts([
+      layout(500, {
+        name: 'Restored',
+        essentials: [item(IT('b'), 'https://recovery.test/1')],
+      }),
+    ]);
+    expect(s.pins.layoutOf(1).id).toBe(ID(1));
+    expect(storage(s).closeRecovery?.pending[0]?.layoutId).toBe(ID(1));
+    const next = restart(storage(s), true);
+    await next.flush();
+    expect(recoveries(next)).toEqual([ID(1)]);
+    expect(next.pins.setups()).toHaveLength(MAX_SETUPS);
+    expect(next.pins.setups().map((l) => l.name)).toContain('Restored');
+  });
+
+  it('requires a free slot, keeps local entries on restore, and ignores stale or private actions', async () => {
+    const s = original(MAX_SETUPS, true);
+    await holdRemove(s);
+    void close(s);
+    void close(s, 2, IT('b'));
+    await vi.advanceTimersByTimeAsync(300);
+    const next = restart(storage(s), true);
+    await next.flush();
+    expect(recoveries(next)).toEqual([ID(2), ID(1)]);
+    expect(next.pins.setupMessage(false).recovery).toBeUndefined();
+    const recover = { type: 'setupRecover', setupId: ID(1) } as const;
+    const discard = { type: 'setupDiscardRecovery', setupId: ID(2) } as const;
+    await expect(next.run(recover)).rejects.toThrow('free a slot');
+    await runPinCommand(discard, next.pins, next.deps, true);
+    expect(recoveries(next)).toEqual([ID(2), ID(1)]);
+    await next.run({ type: 'setupDelete', setupId: ID(100) });
+    await next.run({ type: 'setupDelete', setupId: ID(101) });
+    for (const msg of [recover, discard]) {
+      next.writes.mockRejectedValueOnce(new Error('disk failed'));
+      await expect(next.run(msg)).rejects.toThrow('Could not save the change');
+      expect(recoveries(next)).toEqual([ID(2), ID(1)]);
+    }
+    await Promise.all([next.run(recover), next.run(recover)]);
+    expect(next.pins.setups().filter((l) => l.id === ID(1))).toHaveLength(1);
+    expect(recoveries(next)).toEqual([ID(2)]);
+    expect((await next.pins.backupLayouts()).map((l) => l.id)).toContain(ID(1));
+    expect((await next.pins.backupLayouts()).map((l) => l.id)).not.toContain(ID(2));
+    expect(next.pins.syncWorkspaces().map((l) => l.id)).toContain(ID(1));
+    expect(next.pins.syncWorkspaces().map((l) => l.id)).not.toContain(ID(2));
+    await next.pins.restoreBackupLayouts([layout(500, { name: 'Restored' })]);
+    const afterImport = restart(storage(next), true);
+    await afterImport.flush();
+    expect(recoveries(afterImport)).toEqual([ID(2)]);
+    expect(afterImport.pins.setups().map((l) => l.name)).toContain('Restored');
+    expect(afterImport.pins.setups().map((l) => l.id)).toContain(ID(1));
+    await Promise.all([afterImport.run(discard), afterImport.run(discard)]);
+    expect(recoveries(afterImport)).toEqual([]);
+    expect(storage(afterImport).closeRecovery?.layouts ?? []).toEqual([]);
+    expect(afterImport.pins.setups().map((l) => l.id)).toContain(ID(1));
+  });
+
+  it.each([false, true])(
+    'refuses Recover while startup windows are missing and capacity is uncertain (ALIVE=%s)',
+    async (alive) => {
+      const regular = [
+        layout(1, { name: 'Was open', lastUsed: 10_000 }),
+        ...savedSetups(MAX_SETUPS - 1),
+      ];
+      const s = sim({
+        alive,
+        windows: { 3: [tab(30)] },
+        windowList: [],
+        saved: {
+          v: 1,
+          layouts: regular,
+          bindings: [{ windowId: 1, layoutId: ID(1) }],
+          closeRecovery: {
+            v: 1,
+            pending: [],
+            layouts: [layout(2, { name: 'Recover me' }), layout(4, { name: 'Discard me' })],
+          },
+        },
+      });
+      await s.pins.loaded;
+      expect(s.pins.setups()).toHaveLength(MAX_SETUPS - 1);
+      await s.run({ type: 'setupRecover', setupId: ID(9) });
+      expect(s.writes).not.toHaveBeenCalled();
+
+      const recover = { type: 'setupRecover', setupId: ID(2) } as const;
+      const [outcome] = await Promise.allSettled([s.run(recover)]);
+      await s.run({ type: 'setupDiscardRecovery', setupId: ID(4) });
+      s.setWindows([{ id: 3, incognito: false, focused: true }]);
+      await s.flush();
+      await vi.advanceTimersByTimeAsync(300);
+
+      const originalIds = regular.map((l) => l.id);
+      expect(s.pins.setups()).toHaveLength(MAX_SETUPS);
+      expect(s.pins.setups().map((l) => l.id)).toEqual(expect.arrayContaining(originalIds));
+      expect(storage(s).layouts.map((l) => l.id)).toEqual(expect.arrayContaining(originalIds));
+      expect(recoveries(s)).toEqual([ID(2)]);
+      expect(storage(s).closeRecovery?.layouts.map((l) => l.id)).toEqual([ID(2)]);
+      expect(outcome).toMatchObject({
+        status: 'rejected',
+        reason: { message: expect.stringContaining('still loading') },
+      });
+
+      await s.run({ type: 'setupDelete', setupId: ID(100) });
+      await s.run(recover);
+      expect(s.pins.setups()).toHaveLength(MAX_SETUPS);
+      expect(s.pins.setups().map((l) => l.id)).toContain(ID(2));
+      expect(recoveries(s)).toEqual([]);
+    },
+  );
+
+  it.each([true, false])(
+    'reconciles a live source and rejects reused IDs on cold restart (ALIVE=%s)',
+    async (alive) => {
+      const s = original();
+      await s.flush();
+      vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementation(() => new Promise<void>(() => {}));
+      void close(s);
+      await vi.advanceTimersByTimeAsync(300);
+      const saved = storage(s);
+      const next = sim({
+        saved,
+        alive,
+        windows: {
+          [alive ? 1 : 8]: [pinned(alive ? 11 : 81, alive ? 1 : 8, 'https://recovery.test/1')],
+          3: [tab(30)],
+        },
+      });
+      await next.flush();
+      expect(next.pins.layoutOf(alive ? 1 : 8).id).toBe(ID(1));
+      expect(recoveries(next)).toEqual([]);
+      expect(next.pins.setups().map((l) => l.id)).not.toContain(ID(1));
+      await vi.advanceTimersByTimeAsync(300);
+      const targetWindow = alive ? 1 : 8;
+      const targetTab = alive ? 11 : 81;
+      const woken = storage(next);
+      expect(woken.closeRecovery?.pending).toEqual([
+        { layoutId: ID(1), windowId: targetWindow, pins: [{ tabId: targetTab, itemId: IT('a') }] },
+      ]);
+      const again = sim({
+        saved: woken,
+        alive: true,
+        windows: {
+          [targetWindow]: [pinned(targetTab, targetWindow, 'https://recovery.test/1')],
+          3: [tab(30)],
+        },
+      });
+      await again.flush();
+      expect(recoveries(again)).toEqual([]);
+      again.pins.onWindowClosing(targetWindow);
+      again.pins.onWindowRemoved(targetWindow);
+      await again.flush();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(again.pins.setups().map((l) => l.id)).toContain(ID(100));
+      expect(recoveries(again)).toEqual([ID(1)]);
+      expect(storage(again).closeRecovery?.pending).toEqual([]);
+      if (!alive) {
+        const reused = sim({
+          saved,
+          alive,
+          windows: {
+            1: [pinned(11, 1, 'https://recovery.test/unrelated')],
+            3: [tab(30)],
+          },
+        });
+        await reused.flush();
+        expect(reused.pins.layoutOf(1).id).not.toBe(ID(1));
+        expect(recoveries(reused)).toEqual([ID(1)]);
+      }
+    },
+  );
+
+  it('does not issue a normal Firefox close when the durable snapshot cannot be saved', async () => {
+    const s = original();
+    await s.flush();
+    const remove = vi.spyOn(s.deps.chrome.tabs, 'remove');
+    s.writes.mockRejectedValueOnce(new Error('disk failed'));
+    await expect(close(s)).rejects.toThrow('Could not save Firefox close recovery');
+    expect(remove).not.toHaveBeenCalled();
+    expect(storage(s).closeRecovery).toBeUndefined();
+    await close(s);
+    expect(remove).toHaveBeenCalledOnce();
+    expect(storage(s).closeRecovery).toBeUndefined();
+    expect(storage(s).layouts.find((l) => l.id === ID(1))?.pinned ?? []).toEqual([]);
+  });
+
+  it('preserves the prior snapshot when reading it fails', async () => {
+    const saved = storage(original());
+    const s = sim({
+      saved,
+      failRead: true,
+      windows: { 1: [pinned(11, 1, 'https://recovery.test/1')] },
+    });
+    await s.flush();
+    const id = flattenItems(s.pins.layoutOf(1))[0]?.id as string;
+    const remove = vi.spyOn(s.deps.chrome.tabs, 'remove');
+    await expect(close(s, 1, id)).rejects.toThrow('Could not save Firefox close recovery');
+    expect(remove).not.toHaveBeenCalled();
+    expect(s.writes).not.toHaveBeenCalled();
+    expect(storage(s)).toEqual(saved);
+  });
+
+  it('keeps private close intents and layouts off disk and out of portable data', async () => {
+    const t = pinned(11, 1, 'https://private.test/', { incognito: true });
+    const s = sim({ windows: { 1: [t], 3: [tab(30)] }, incognito: [1], layouts: savedSetups() });
+    await s.flush();
+    const id = flattenItems(s.pins.layoutOf(1))[0]?.id as string;
+    const remove = vi
+      .spyOn(s.deps.chrome.tabs, 'remove')
+      .mockImplementation(() => new Promise<void>(() => {}));
+    void close(s, 1, id);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(remove).toHaveBeenCalledOnce();
+    expect(storage(s).closeRecovery).toBeUndefined();
+    expect(JSON.stringify(s.local.get(LAYOUTS_KEY))).not.toContain('private.test');
+    expect(JSON.stringify(await s.pins.backupLayouts())).not.toContain('private.test');
+    expect(JSON.stringify(s.pins.syncWorkspaces())).not.toContain('private.test');
+    expect(recoveries(s)).toEqual([]);
+  });
+});
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -401,6 +782,54 @@ describe('pinClose', () => {
 });
 
 describe('pinCloseSelection', () => {
+  it.each(['saved', 'ordinary'])(
+    'keeps a pin closed independently after Stay while a later %s prompt is open',
+    async (prompt) => {
+      const s = sim({
+        windows: {
+          1: [
+            pinned(2, 1, 'https://b.com/'),
+            pinned(6, 1, 'https://f.com/'),
+            tab(7),
+            tab(8),
+            tab(9, { active: true }),
+          ],
+        },
+        layouts: [
+          layout(1, {
+            pinned: [item(IT('b'), 'https://b.com/', 2), item(IT('f'), 'https://f.com/', 6)],
+          }),
+        ],
+        bindings: [{ windowId: 1, layoutId: ID(1) }],
+      });
+      await s.flush();
+      browserTabs.get.mockReset().mockImplementation(s.deps.chrome.tabs.get);
+      browserTabs.query.mockReset().mockImplementation(s.deps.chrome.tabs.query);
+      const later = async () => {
+        // Stay on tab 2, then close it independently during another tab's native prompt.
+        await s.deps.chrome.tabs.remove([2]);
+        await s.flush();
+      };
+      browserTabs.remove.mockReset().mockImplementation(async (ids: number | number[]) => {
+        const list = Array.isArray(ids) ? ids : [ids];
+        if (list.includes(prompt === 'saved' ? 6 : 7)) await later();
+        await s.deps.chrome.tabs.remove(list.filter((id) => id !== 2));
+      });
+
+      await runPinCommand(
+        { type: 'pinCloseSelection', tabIds: [2, 6, 7, 8] },
+        s.pins,
+        s.deps,
+        false,
+      );
+      await s.flush();
+
+      expect(items(s.pins.layoutOf(1))).toEqual([[IT('b'), null]]);
+      expect(s.order(1)).toEqual([9]);
+      expect(browserTabs.remove.mock.calls).toEqual([[2], [6], [[7, 8]]]);
+    },
+  );
+
   it('keeps bulk survivors and reconciles an ambiguous Chromium removal while native close is pending', async () => {
     const s = sim({
       windows: {
@@ -448,13 +877,8 @@ describe('pinCloseSelection', () => {
     ]);
   });
 
-  it.each([
-    'rejected bulk',
-    'partially completed bulk',
-    'partially completed retry',
-    'resolved partial bulk',
-  ])(
-    'removes only confirmed selected rows after a %s, preserving the MRU handoff',
+  it.each(['first rejection', 'later rejection', 'missing first tab', 'Stay on first tab'])(
+    'removes only confirmed selected rows with %s, preserving the MRU handoff',
     async (scenario) => {
       const s = sim({
         windows: {
@@ -495,13 +919,9 @@ describe('pinCloseSelection', () => {
       const folder = before[0];
       if (folder?.kind !== 'folder') throw new Error('Missing fixture folder');
       const err = new Error('Tabs cannot be edited right now');
-      const partial = scenario !== 'rejected bulk';
-      const retry = scenario === 'partially completed retry';
-      const resolved = scenario === 'resolved partial bulk';
-      let releaseRetry!: () => void;
-      const retryCanClose = new Promise<void>((resolve) => {
-        releaseRetry = resolve;
-      });
+      const missing = scenario === 'missing first tab';
+      const stay = scenario === 'Stay on first tab';
+      const resolved = missing || stay;
       browserTabs.get.mockReset().mockImplementation(async (id: number) => {
         const found = [...s.tabs.values()].flat().find((t) => t.id === id);
         if (!found) throw new Error(`No tab with id: ${id}.`);
@@ -510,19 +930,12 @@ describe('pinCloseSelection', () => {
       browserTabs.query.mockImplementation(s.deps.chrome.tabs.query);
       browserTabs.update.mockReset().mockImplementation(s.deps.chrome.tabs.update);
       browserTabs.remove.mockReset().mockImplementation(async (ids: number | number[]) => {
-        if (Array.isArray(ids)) {
-          if (retry) {
-            await s.deps.chrome.tabs.remove([7]);
-            throw new Error('No tab with id: 7.');
-          }
-          if (partial) await s.deps.chrome.tabs.remove([2]);
-          if (resolved) return;
+        if ((ids === 2 && scenario === 'first rejection') || (ids === 6 && !resolved)) {
           throw err;
         }
-        if (ids === 7) throw new Error('No tab with id: 7.');
-        if (ids === 6) throw err;
-        await retryCanClose;
-        await s.deps.chrome.tabs.remove([ids]);
+        if (ids === 2 && stay) return;
+        await s.deps.chrome.tabs.remove(Array.isArray(ids) ? ids : [ids]);
+        if (ids === 2 && missing) throw new Error('Invalid tab ID: 2');
       });
 
       const run = runPinCommand(
@@ -531,26 +944,26 @@ describe('pinCloseSelection', () => {
         s.deps,
         false,
       );
-      const outcome = resolved ? expect(run).resolves.toBeNull() : expect(run).rejects.toBe(err);
-      await vi.advanceTimersByTimeAsync(1);
-      releaseRetry();
-      await outcome;
+      if (resolved) await expect(run).resolves.toBeNull();
+      else await expect(run).rejects.toBe(err);
       await s.flush();
 
       expect(browserTabs.update.mock.calls).toEqual([[9, { active: true }]]);
       expect(browserTabs.update.mock.invocationCallOrder[0]).toBeLessThan(
         browserTabs.remove.mock.invocationCallOrder[0] ?? 0,
       );
-      expect(s.order(1).filter((id) => [2, 6].includes(id))).toEqual(partial ? [6] : [2, 6]);
+      const first = folder.children[0] as PinItem;
+      const live = s.order(1);
+      expect(live.includes(2)).toBe(stay || scenario === 'first rejection');
+      expect(live.includes(6)).toBe(!resolved);
+      expect(live.includes(7)).toBe(!resolved);
       expect(s.pins.layoutOf(1).pinned).toEqual([
         {
           ...folder,
-          children:
-            retry || resolved
-              ? folder.children.slice(1)
-              : partial
-                ? [{ ...folder.children[0], tabId: null }, ...folder.children.slice(1)]
-                : folder.children,
+          children: [
+            ...(missing ? [{ ...first, tabId: null }] : live.includes(2) ? [first] : []),
+            ...(resolved ? [] : folder.children.slice(1)),
+          ],
         },
         ...before.slice(1),
       ]);
@@ -612,6 +1025,29 @@ describe('pinRemove', () => {
     expect(items(s.pins.layoutOf(1)).map(([id]) => id)).toEqual([IT('a'), IT('b')]);
   });
 
+  it.each([true, false])(
+    'ignores a stale close command on a now dormant row (Firefox %s)',
+    async (firefox) => {
+      platform.firefox = firefox;
+      try {
+        const s = two();
+        await s.flush();
+        await s.deps.chrome.tabs.remove([2]);
+        await s.flush();
+        const row = itemIn(s.pins.layoutOf(1), IT('b'));
+        expect(row?.tabId).toBeNull();
+        s.calls.length = 0;
+
+        await s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+
+        expect(itemIn(s.pins.layoutOf(1), IT('b'))).toEqual(row);
+        expect(s.calls).toEqual([]);
+      } finally {
+        platform.firefox = true;
+      }
+    },
+  );
+
   it('close removes the item and closes its tab, leaving no dormant tile', async () => {
     const s = two();
     await s.flush();
@@ -648,6 +1084,141 @@ describe('pinRemove', () => {
     expect(s.pins.setups()).toMatchObject([{ id: ID(1), name: 'Work', itemCount: 1 }]);
     const saved = (await s.pins.backupLayouts()).find((l) => l.id === ID(1));
     expect(saved?.pinned).toEqual([item(IT('c'), 'https://c.com/')]);
+  });
+
+  it.each(['confirmed', 'missing', 'named', 'unrelated', 'Chromium'])(
+    'applies setup eviction only when the closed layout is worth keeping (%s)',
+    async (scenario) => {
+      platform.firefox = scenario !== 'Chromium';
+      try {
+        const saved = Array.from({ length: MAX_SETUPS }, (_, n) =>
+          layout(100 + n, { name: `S${n}` }),
+        );
+        const s = sim({
+          windows: { 1: [pinned(2, 1, 'https://b.com/')], 2: [tab(3)], 3: [tab(4)] },
+          layouts: [
+            layout(1, {
+              name: scenario === 'named' ? 'Named' : null,
+              pinned: [item(IT('b'), 'https://b.com/', 2)],
+              lastUsed: 10_000,
+            }),
+            layout(2, { name: 'Other', lastUsed: 10_001 }),
+            ...saved,
+          ],
+          bindings: [
+            { windowId: 1, layoutId: ID(1) },
+            { windowId: 2, layoutId: ID(2) },
+          ],
+        });
+        await s.flush();
+        const remove = s.deps.chrome.tabs.remove;
+        let finish!: () => void;
+        const canFinish = new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(async (ids) => {
+          await remove(ids);
+          s.pins.onWindowClosing(1);
+          s.pins.onWindowRemoved(1);
+          await canFinish;
+          if (scenario === 'missing') throw new Error('No tab with id: 2.');
+        });
+
+        const close = s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+        await vi.advanceTimersByTimeAsync(300);
+        const immediate = scenario === 'named' || scenario === 'Chromium';
+        const pending = s.pins.setups();
+        const persisted = parseLayoutStore(s.local.get(LAYOUTS_KEY));
+        if (scenario === 'unrelated') {
+          await remove([3]);
+          s.pins.onWindowClosing(2);
+          s.pins.onWindowRemoved(2);
+          await vi.advanceTimersByTimeAsync(300);
+        }
+        const during = s.pins.setups();
+        finish();
+        await close;
+        await vi.advanceTimersByTimeAsync(300);
+        const final = s.pins.setups();
+
+        expect(pending).toHaveLength(MAX_SETUPS);
+        expect(pending.some((l) => l.id === ID(1))).toBe(immediate);
+        expect(persisted.layouts.some((l) => l.id === ID(100))).toBe(!immediate);
+        expect(persisted.layouts.some((l) => l.id === ID(1))).toBe(true);
+        expect(persisted.bindings.some((b) => b.windowId === 1)).toBe(!immediate);
+        if (scenario === 'unrelated') {
+          expect(during.some((l) => l.id === ID(100))).toBe(false);
+          expect(during.some((l) => l.id === ID(101))).toBe(true);
+          expect(during.some((l) => l.id === ID(2))).toBe(true);
+        }
+        expect(final).toHaveLength(MAX_SETUPS);
+        expect(final.some((l) => l.id === ID(100))).toBe(scenario === 'confirmed');
+        expect(final.find((l) => l.id === ID(1))?.itemCount).toBe(
+          scenario === 'named'
+            ? 0
+            : scenario === 'missing' || scenario === 'Chromium'
+              ? 1
+              : undefined,
+        );
+        const stored = parseLayoutStore(s.local.get(LAYOUTS_KEY));
+        expect(stored.bindings.some((b) => b.windowId === 1)).toBe(false);
+        expect(stored.layouts.some((l) => l.id === ID(100))).toBe(scenario === 'confirmed');
+      } finally {
+        platform.firefox = true;
+      }
+    },
+  );
+
+  it('waits for each pending pin before saving a provisional setup', async () => {
+    const saved = Array.from({ length: MAX_SETUPS }, (_, n) => layout(100 + n, { name: `S${n}` }));
+    const s = sim({
+      windows: {
+        1: [pinned(2, 1, 'https://b.com/'), pinned(6, 1, 'https://f.com/')],
+        2: [tab(3, { active: true })],
+      },
+      layouts: [
+        layout(1, {
+          pinned: [item(IT('b'), 'https://b.com/', 2), item(IT('f'), 'https://f.com/', 6)],
+          lastUsed: 10_000,
+        }),
+        ...saved,
+      ],
+      bindings: [{ windowId: 1, layoutId: ID(1) }],
+    });
+    await s.flush();
+    const native = s.deps.chrome.tabs.remove;
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    vi.spyOn(s.deps.chrome.tabs, 'remove')
+      .mockImplementationOnce(async (ids) => {
+        await native(ids);
+        await first.promise;
+      })
+      .mockImplementationOnce(async (ids) => {
+        await native(ids);
+        s.pins.onWindowClosing(1);
+        s.pins.onWindowRemoved(1);
+        await second.promise;
+        throw new Error('Invalid tab ID: 6');
+      });
+    const a = s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+    const b = s.run({ type: 'pinRemove', windowId: 1, itemId: IT('f'), mode: 'close' });
+    await vi.advanceTimersByTimeAsync(0);
+    const initial = s.pins.setups();
+    first.resolve();
+    await a;
+    const pending = s.pins.setups();
+    second.resolve();
+    await b;
+
+    expect(pending).toEqual(initial);
+    expect(pending.some((l) => l.id === ID(100))).toBe(true);
+    expect(s.pins.setups()).toHaveLength(MAX_SETUPS);
+    expect(s.pins.setups().some((l) => l.id === ID(100))).toBe(false);
+    const stored = await s.pins.backupLayouts();
+    expect(stored.find((l) => l.id === ID(1))?.pinned).toEqual([
+      { ...item(IT('f'), 'https://f.com/'), title: 'T6' },
+    ]);
   });
 
   it('keeps layout edits and reconcile live while native close never settles', async () => {

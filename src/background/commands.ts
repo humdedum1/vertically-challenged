@@ -4,7 +4,7 @@ import type { MoveTarget, PanelMessage, PinMessage } from '../shared/protocol';
 import { saveSummary } from '../shared/sessions';
 import type { GroupColor, GroupInfo, TabInfo } from '../shared/types';
 import { planGroupMove, planMoves } from './move-plan';
-import type { ConfirmClose } from './pins/pin-manager';
+import type { SavedPinClose } from './pins/pin-manager';
 import type { SessionLayouts } from './sessions';
 import { deleteSession, renameSession, restoreSession, saveSession } from './sessions';
 import { deleteSnoozed, snoozeTabs, wakeNow } from './snooze';
@@ -318,7 +318,7 @@ export async function closeTabs(
     incognito: boolean;
     remove(
       tabs: Browser.tabs.Tab[],
-      close: (confirm?: ConfirmClose) => Promise<void>,
+      close: (saved?: SavedPinClose & { tabIds: number[] }) => Promise<void>,
     ): Promise<void>;
   },
 ): Promise<void> {
@@ -348,20 +348,39 @@ export async function closeTabs(
       .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0];
     if (next?.id !== undefined) await browser.tabs.update(next.id, { active: true });
   }
-  const remove = async (confirm?: ConfirmClose) => {
+  const remove = async (saved?: SavedPinClose & { tabIds: number[] }) => {
+    let batch = tabIds;
+    // Firefox's batch stays pending across every beforeunload prompt in the batch.
+    // Check each saved pin's result before another tab can open its prompt.
+    if (saved?.tabIds.length) {
+      const separately = new Set(saved.tabIds);
+      batch = tabIds.filter((id) => !separately.has(id));
+      for (const id of tabIds) {
+        if (!separately.delete(id)) continue;
+        if (!(await saved.prepare(id))) continue;
+        try {
+          await browser.tabs.remove(id);
+        } catch (err) {
+          if (!isMissingTabError(err)) throw err;
+          await saved.confirm(id, false);
+          continue;
+        }
+        await saved.confirm(id);
+      }
+    }
+    if (!batch.length) return;
     try {
-      await browser.tabs.remove(tabIds);
+      await browser.tabs.remove(batch);
     } catch (err) {
       if (!isMissingTabError(err)) throw err;
       // A rejected Chromium batch may already have closed some tabs.
-      const removals = tabIds.map(async (id) => {
+      const removals = batch.map(async (id) => {
         try {
           await browser.tabs.remove(id);
         } catch (err) {
           if (!isMissingTabError(err)) throw err;
           return;
         }
-        await confirm?.([id]);
       });
       try {
         await Promise.all(removals);
@@ -371,7 +390,6 @@ export async function closeTabs(
       }
       return;
     }
-    await confirm?.(tabIds);
   };
   if (selection) await selection.remove(tabs, remove);
   else await remove();

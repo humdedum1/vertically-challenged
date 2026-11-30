@@ -1423,6 +1423,70 @@ describe('layout backups', () => {
     ).rejects.toThrow(/room|limit|50/i);
     expect(pins.setups()).toEqual(before);
   });
+
+  it.each([false, true])(
+    'refuses restore while startup windows are missing and capacity is uncertain (ALIVE=%s)',
+    async (alive) => {
+      const regular = [
+        layout(1, [], { name: 'Was open', lastUsed: 10_000 }),
+        ...Array.from({ length: MAX_SETUPS - 1 }, (_, i) =>
+          layout(100 + i, [], { name: `Setup ${i}` }),
+        ),
+      ];
+      const liveUrl = 'https://live.test/';
+      const live = layout(2, [item('live', liveUrl, 20)], { name: 'Still open' });
+      const t = setup({
+        windows: { 2: [pinned(20, 2, liveUrl)] },
+        windowList: [],
+        local: {
+          [LAYOUTS_KEY]: stored(
+            [...regular, live],
+            [
+              { windowId: 1, layoutId: ID(1) },
+              { windowId: 2, layoutId: ID(2) },
+            ],
+          ),
+        },
+        session: { [ALIVE_KEY]: alive },
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      expect(pins.setups()).toHaveLength(MAX_SETUPS - 1);
+      expect(await pins.restoreBackupLayouts([])).toBe(0);
+      expect(t.local.sets).toHaveLength(0);
+
+      const backup = [layout(99, [item('new', 'https://new.test/')], { name: 'Restored' })];
+      const [outcome] = await Promise.allSettled([pins.restoreBackupLayouts(backup)]);
+      t.setWindows([{ id: 2, incognito: false, focused: true }]);
+      await pins.afterFlush([2]);
+      await settle();
+
+      const originalIds = regular.map((l) => l.id);
+      expect(pins.setups()).toHaveLength(MAX_SETUPS);
+      expect(pins.setups().map((l) => l.id)).toEqual(expect.arrayContaining(originalIds));
+      const saved = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+      expect(saved.layouts.map((l) => l.id)).toEqual(expect.arrayContaining(originalIds));
+      expect(pins.layoutOf(2).id).toBe(ID(2));
+      expect(outcome).toMatchObject({
+        status: 'rejected',
+        reason: { message: expect.stringContaining('still loading') },
+      });
+
+      await pins.deleteSetup(ID(100));
+      const attempts = await Promise.allSettled([
+        pins.restoreBackupLayouts(backup),
+        pins.restoreBackupLayouts(backup),
+      ]);
+      expect(attempts[0]).toEqual({ status: 'fulfilled', value: 1 });
+      expect(attempts[1]).toMatchObject({
+        status: 'rejected',
+        reason: { message: expect.stringContaining('Not enough room') },
+      });
+      expect(pins.setups()).toHaveLength(MAX_SETUPS);
+      expect(pins.setups().filter((l) => l.name === 'Restored')).toHaveLength(1);
+      expect(pins.layoutOf(2).id).toBe(ID(2));
+    },
+  );
 });
 
 it('does not report a successful backup restore or add setups when storage fails', async () => {

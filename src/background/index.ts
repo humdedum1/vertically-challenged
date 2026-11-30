@@ -39,7 +39,7 @@ import { createDisplay, launchAction, POPUP_WINDOW, type TargetTab } from './dis
 import { createEventRelay } from './event-relay';
 import { createMruCycle } from './mru';
 import { runPinCommand } from './pins/commands';
-import { PinManager } from './pins/pin-manager';
+import { CloseRecoveryError, PinManager } from './pins/pin-manager';
 import { planRelay, runRelay } from './relay';
 import { addSession, addSessions, listSessions, restoreSessionValue } from './sessions';
 import { SNOOZE_ALARM, scheduleSnoozeAlarm, wakeDue } from './snooze';
@@ -327,7 +327,9 @@ export function startBackground(): void {
       const out =
         msg.type === 'windows'
           ? { ...msg, windows: visibleWindows(sub.incognito, msg.windows) }
-          : msg;
+          : msg.type === 'setups' && sub.incognito !== false
+            ? { type: 'setups', setups: msg.setups }
+            : msg;
       try {
         port.postMessage(out);
       } catch {
@@ -864,7 +866,7 @@ export function startBackground(): void {
               layout: pins.layoutOf(id),
             } satisfies WorkerMessage);
           }
-          port.postMessage({ type: 'setups', setups: pins.setups() } satisfies WorkerMessage);
+          port.postMessage(pins.setupMessage(!incognito));
           if (pendingFocus.delete(msg.windowId))
             port.postMessage({ type: 'focusSearch' } satisfies WorkerMessage);
         } catch {
@@ -920,6 +922,7 @@ export function startBackground(): void {
           msg.type === 'moveToNewWindow' ||
           msg.type === 'autoGroup' ||
           msg.type === 'setupOpen' ||
+          err instanceof CloseRecoveryError ||
           isSyncMessage(msg)
         ) {
           const text = `Couldn't complete that: ${err instanceof Error ? err.message : 'unknown error'}`;

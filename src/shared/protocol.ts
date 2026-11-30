@@ -129,6 +129,8 @@ export type PanelMessage =
   | { type: 'setupApply'; setupId: string; windowId: number }
   | { type: 'setupRename'; setupId: string; name: string }
   | { type: 'setupDelete'; setupId: string }
+  | { type: 'setupRecover'; setupId: string }
+  | { type: 'setupDiscardRecovery'; setupId: string }
   /**
    * Another device's workspace (see shared/sync.ts): open it in a new window, apply it to
    * `windowId`, or keep it here as a saved setup.
@@ -193,7 +195,9 @@ export type PinMessage = Extract<
       | 'setupOpen'
       | 'setupApply'
       | 'setupRename'
-      | 'setupDelete';
+      | 'setupDelete'
+      | 'setupRecover'
+      | 'setupDiscardRecovery';
   }
 >;
 
@@ -218,6 +222,8 @@ const PIN_TYPES = new Set<string>([
   'setupApply',
   'setupRename',
   'setupDelete',
+  'setupRecover',
+  'setupDiscardRecovery',
 ] satisfies PinMessage['type'][]);
 
 export const isPinMessage = (m: PanelMessage): m is PinMessage => PIN_TYPES.has(m.type);
@@ -242,7 +248,7 @@ export type WorkerMessage =
   /** A window's full layout; sent on subscribe and whenever it changes. */
   | { type: 'layout'; windowId: number; layout: WindowLayout }
   /** Saved setups (layouts of closed windows), most recently used first. */
-  | { type: 'setups'; setups: SetupSummary[] };
+  | { type: 'setups'; setups: SetupSummary[]; recovery?: SetupSummary[] };
 
 /** Enough of a saved setup to list it without shipping its whole tree. */
 export interface SetupSummary {
@@ -411,6 +417,8 @@ function parsePinMessage(m: Record<string, unknown>): PinMessage | null {
         : null;
     case 'setupOpen':
     case 'setupDelete':
+    case 'setupRecover':
+    case 'setupDiscardRecovery':
       return isNodeId(m.setupId) ? { type: m.type, setupId: m.setupId } : null;
     case 'setupApply':
       return isNodeId(m.setupId) && isId(m.windowId)

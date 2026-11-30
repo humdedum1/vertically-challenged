@@ -69,6 +69,20 @@ export interface LayoutStore {
   v: 1;
   layouts: WindowLayout[];
   bindings: { windowId: number; layoutId: string }[];
+  closeRecovery?: CloseRecoveryStore;
+}
+
+export interface CloseIntent {
+  layoutId: string;
+  windowId: number;
+  pins: { tabId: number; itemId: string }[];
+}
+
+/** Local extension to the v1 layout snapshot. Older readers can still load regular layouts. */
+export interface CloseRecoveryStore {
+  v: 1;
+  pending: CloseIntent[];
+  layouts: WindowLayout[];
 }
 
 /** Where a node lands; `index` counts siblings after removing the moved node. Shared because it travels on the wire. */
@@ -394,6 +408,37 @@ export function parseLayoutStore(raw: unknown): LayoutStore {
     .sort((a, b) => b.lastUsed - a.lastUsed)
     .slice(0, MAX_SETUPS);
   const keep = new Set([...bound, ...unbound.map((l) => l.id)]);
+  const recovery = raw.closeRecovery;
+  const recovered: WindowLayout[] = [];
+  const pending: CloseIntent[] = [];
+  if (isObj(recovery) && recovery.v === 1) {
+    for (const entry of Array.isArray(recovery.layouts) ? recovery.layouts : []) {
+      if (!isObj(entry)) continue;
+      const l = parseLayout(entry);
+      if (!l || l.incognito || isEmptyLayout(l) || seen.has(l.id)) continue;
+      seen.add(l.id);
+      keep.add(l.id);
+      for (const pin of flattenItems(l)) pin.tabId = null;
+      recovered.push(l);
+    }
+    for (const entry of Array.isArray(recovery.pending) ? recovery.pending : []) {
+      if (!isObj(entry) || !Array.isArray(entry.pins)) continue;
+      const b = bindings.find(
+        (b) => b.layoutId === entry.layoutId && b.windowId === entry.windowId,
+      );
+      if (!b || pending.some((p) => p.layoutId === b.layoutId)) continue;
+      const l = parsed.find((l) => l.id === b.layoutId);
+      if (!l || l.incognito) continue;
+      const markers = entry.pins;
+      const pins = flattenItems(l).flatMap((item) =>
+        item.tabId !== null &&
+        markers.some((p) => isObj(p) && p.tabId === item.tabId && p.itemId === item.id)
+          ? [{ tabId: item.tabId, itemId: item.id }]
+          : [],
+      );
+      if (pins.length) pending.push({ ...b, pins });
+    }
+  }
 
   const layouts = parsed
     .filter((l) => keep.has(l.id))
@@ -402,7 +447,17 @@ export function parseLayoutStore(raw: unknown): LayoutStore {
       // Collapsed markers for layouts that were dropped would never match anything.
       collapsed: [...new Set(l.collapsed)].filter((id) => id !== l.id && keep.has(id)),
     }));
-  return { v: 1, layouts, bindings };
+  for (const l of recovered) {
+    l.collapsed = [...new Set(l.collapsed)].filter((id) => id !== l.id && keep.has(id));
+  }
+  return {
+    v: 1,
+    layouts,
+    bindings,
+    ...(pending.length || recovered.length
+      ? { closeRecovery: { v: 1, pending, layouts: recovered } }
+      : {}),
+  };
 }
 
 /** Portable layouts only: no incognito content, browser IDs or ordinary-tab history. */

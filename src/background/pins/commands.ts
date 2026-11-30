@@ -15,7 +15,7 @@ import {
 } from '../../shared/layout';
 import type { PinMessage } from '../../shared/protocol';
 import type { TabInfo } from '../../shared/types';
-import type { CommandDeps } from '../commands';
+import { type CommandDeps, closeTabs } from '../commands';
 import { canDiscardManually } from '../suspend/eligibility';
 import { createFolder, deleteFolder, moveNode, removeItem, updateFolder } from './ops';
 import type { PinManager } from './pin-manager';
@@ -29,6 +29,7 @@ export async function runPinCommand(
   msg: PinMessage,
   pins: PinManager,
   deps: CommandDeps,
+  incognito: boolean | null = null,
 ): Promise<string | null> {
   await pins.loaded;
   switch (msg.type) {
@@ -41,6 +42,9 @@ export async function runPinCommand(
       return null;
     case 'pinClose':
       await closeItems(msg.windowId, msg.itemIds, pins, deps);
+      return null;
+    case 'pinCloseSelection':
+      if (incognito !== null) await closeSelection(msg.tabIds, incognito, pins);
       return null;
     case 'pinRemove': {
       const it = itemOf(pins, msg.windowId, msg.itemId);
@@ -236,6 +240,43 @@ async function closeItems(
       await deps.chrome.tabs.update(next.id, { active: true });
     }
     await deps.chrome.tabs.discard(id).catch(() => {});
+  }
+}
+
+async function closeSelection(
+  tabIds: number[],
+  incognito: boolean,
+  pins: PinManager,
+): Promise<void> {
+  const pending: number[] = [];
+  try {
+    await closeTabs(tabIds, {
+      incognito,
+      async beforeRemove(tabs) {
+        const byWindow = new Map<number, Set<number>>();
+        for (const t of tabs) {
+          if (!t.pinned || t.id === undefined) continue;
+          const selected = byWindow.get(t.windowId) ?? new Set<number>();
+          selected.add(t.id);
+          byWindow.set(t.windowId, selected);
+        }
+        for (const [windowId, selected] of byWindow) {
+          await pins.mutate(windowId, (layout) => {
+            for (const item of flattenItems(layout)) {
+              if (item.tabId === null || !selected.has(item.tabId)) continue;
+              // Keep the live tab from being adopted again before the batch removes it.
+              pins.expectGone([item.tabId]);
+              pending.push(item.tabId);
+              layout = removeItem(layout, item.id);
+            }
+            return layout;
+          });
+        }
+      },
+    });
+  } catch (err) {
+    if (pending.length) await pins.dropPending(pending);
+    throw err;
   }
 }
 

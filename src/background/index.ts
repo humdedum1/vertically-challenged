@@ -890,7 +890,7 @@ export function startBackground(): void {
       }
       try {
         const text = isPinMessage(msg)
-          ? await runPinCommand(msg, pins, deps)
+          ? await runPinCommand(msg, pins, deps, kind)
           : isSyncMessage(msg)
             ? await runSyncCommand(msg, syncDeps)
             : await runCommand(msg, deps);

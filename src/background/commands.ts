@@ -1,4 +1,4 @@
-import { browser } from 'wxt/browser';
+import { type Browser, browser } from 'wxt/browser';
 import { EXTENSION_SCHEME } from '../shared/browser-urls';
 import type { MoveTarget, PanelMessage, PinMessage } from '../shared/protocol';
 import { saveSummary } from '../shared/sessions';
@@ -310,9 +310,26 @@ export async function runCommand(
 }
 
 /** Choose a loaded survivor before Chrome can activate an unloaded neighbour. */
-async function closeTabs(tabIds: number[]): Promise<void> {
+export async function closeTabs(
+  requested: number[],
+  selection?: { incognito: boolean; beforeRemove(tabs: Browser.tabs.Tab[]): Promise<void> },
+): Promise<void> {
+  // A tab may close after the panel chose it; the rest of the batch still closes.
+  const found = await Promise.all(
+    requested.map((id) =>
+      browser.tabs.get(id).catch((err) => {
+        if (isMissingTabError(err)) return null;
+        throw err;
+      }),
+    ),
+  );
+  const tabs = found.filter((t): t is NonNullable<typeof t> => t !== null);
+  if (selection && tabs.some((t) => t.incognito !== selection.incognito)) {
+    throw new Error("Can't close a selection across normal and incognito windows");
+  }
+  const tabIds = tabs.flatMap((t) => (t.id !== undefined ? [t.id] : []));
+  if (!tabIds.length) return;
   const closing = new Set(tabIds);
-  const tabs = await Promise.all(tabIds.map((id) => browser.tabs.get(id)));
   for (const windowId of new Set(tabs.map((t) => t.windowId))) {
     const windowTabs = await browser.tabs.query({ windowId });
     if (!windowTabs.some((t) => t.active && t.id !== undefined && closing.has(t.id))) continue;
@@ -323,7 +340,26 @@ async function closeTabs(tabIds: number[]): Promise<void> {
       .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0];
     if (next?.id !== undefined) await browser.tabs.update(next.id, { active: true });
   }
-  await browser.tabs.remove(tabIds);
+  await selection?.beforeRemove(tabs);
+  try {
+    await browser.tabs.remove(tabIds);
+  } catch (err) {
+    if (!isMissingTabError(err)) throw err;
+    // A rejected bulk removal may already have closed some tabs.
+    await Promise.all(
+      tabIds.map((id) =>
+        browser.tabs.remove(id).catch((err) => {
+          if (!isMissingTabError(err)) throw err;
+        }),
+      ),
+    );
+  }
+}
+
+function isMissingTabError(err: unknown): boolean {
+  return (
+    err instanceof Error && /^(?:No tab with id: \d+\.|Invalid tab ID: \d+)$/.test(err.message)
+  );
 }
 
 /** An accepted API call can be a silent no-op; allow one retry only if no load was reported. */

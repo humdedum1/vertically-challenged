@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_ITEMS } from '../src/shared/layout';
-import { parsePanelMessage } from '../src/shared/protocol';
+import { isPinMessage, parsePanelMessage } from '../src/shared/protocol';
 
 const I = 'iabcdefghij';
 const F = 'f0123456789';
@@ -36,6 +36,7 @@ const valid = [
   { type: 'pinMove', windowId: 1, nodeId: F, toWindowId: 2, dest: root },
   { type: 'pinOpen', windowId: 1, itemId: I },
   { type: 'pinClose', windowId: 1, itemIds: [I] },
+  { type: 'pinCloseSelection', tabIds: [1, 2] },
   { type: 'pinRemove', windowId: 1, itemId: I, mode: 'unpin' },
   { type: 'pinRemove', windowId: 1, itemId: I, mode: 'close' },
   { type: 'pinHome', windowId: 1, itemId: I },
@@ -91,6 +92,20 @@ describe('pin messages: valid', () => {
 });
 
 describe('pin messages: invalid', () => {
+  it('accepts only a bounded list of distinct tab ids for selection close', () => {
+    const msg = parsePanelMessage({ type: 'pinCloseSelection', tabIds: [0, 2] });
+    expect(msg && isPinMessage(msg)).toBe(true);
+    for (const tabIds of [
+      [],
+      [1, 1],
+      ['1', 2],
+      [-1, 2],
+      Array.from({ length: 5001 }, (_, i) => i),
+    ]) {
+      expect(parsePanelMessage({ type: 'pinCloseSelection', tabIds })).toBeNull();
+    }
+  });
+
   it('rejects every message with a field removed', () => {
     for (const m of valid) {
       for (const key of Object.keys(m)) {

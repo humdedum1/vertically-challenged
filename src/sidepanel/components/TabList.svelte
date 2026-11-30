@@ -708,11 +708,14 @@ function openMenu(i: number, x: number, y: number): void {
         essentialsCount: layoutOf(row.windowId)?.essentials.length ?? 0,
         send,
         onNewFolder: () => expectFolder(row.windowId),
+        // Resolved on activation: the menu may stay open while the tab moves or closes.
         itemOfTab: (t) => {
-          const it = flattenItems(layoutOf(t.windowId) ?? emptyLayout(false)).find(
-            (i) => i.tabId === t.id,
+          const now = tabById.get(t.id);
+          if (!now) return null;
+          const it = flattenItems(layoutOf(now.windowId) ?? emptyLayout(false)).find(
+            (i) => i.tabId === now.id,
           );
-          return it ? { windowId: t.windowId, itemId: it.id } : null;
+          return it ? { windowId: now.windowId, itemId: it.id } : null;
         },
       }),
     };

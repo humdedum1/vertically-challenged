@@ -95,10 +95,27 @@ describe('pinMenu', () => {
     ];
     const { items, sent } = build(item(), selected[0] ?? null, 2, selected);
     find(items, 'Close tabs (4)').onselect();
-    expect(sent).toEqual([
-      { type: 'pinRemove', windowId: 1, itemId: 'i7', mode: 'close' },
-      { type: 'pinRemove', windowId: 2, itemId: 'i8', mode: 'close' },
-      { type: 'close', tabIds: [9, 10] },
+    expect(sent).toEqual([{ type: 'pinCloseSelection', tabIds: [7, 8, 9, 10] }]);
+  });
+
+  it('closes a single pin in the window it has moved to while the menu was open', () => {
+    const r = recorder();
+    const items = pinMenu({
+      item: item(),
+      tab: tab(7, { pinned: true, windowId: 1 }),
+      tabs: [tab(7, { pinned: true, windowId: 1 })],
+      windowId: 1,
+      parentId: null,
+      index: 0,
+      depth: 1,
+      essentialsCount: 0,
+      send: r.send,
+      onNewFolder: vi.fn(),
+      itemOfTab: () => ({ windowId: 2, itemId: 'iaaaaaaaaaa' }),
+    });
+    find(items, 'Close tab').onselect();
+    expect(r.sent).toEqual([
+      { type: 'pinRemove', windowId: 2, itemId: 'iaaaaaaaaaa', mode: 'close' },
     ]);
   });
 

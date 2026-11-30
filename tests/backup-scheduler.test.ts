@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   type BackupTarget,
   backupHealth,
@@ -15,6 +15,7 @@ import {
 import { decode } from '../src/backup/codec';
 import { makeTarget } from '../src/backup/make-target';
 import { backupName, selectToDelete } from '../src/backup/retention';
+import { webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
 
 function store(
@@ -70,8 +71,10 @@ describe('retention', () => {
 describe('runBackup', () => {
   it('writes a decodable backup and records status', async () => {
     const t = target();
-    const { storage, deps } = setup({ interval: 'daily', passphrase: 'pw', keep: 3 }, t);
+    const legacy = { interval: 'daily', passphrase: 'pw', keep: 3 };
+    const { storage, deps } = setup(legacy, t);
     const s = await runBackup(deps);
+    expect(storage.data[CONFIG_KEY]).toEqual(legacy);
     expect(s.error).toBeUndefined();
     const [bytes] = [...t.files.values()];
     expect(await decode(bytes as Uint8Array, 'pw')).toMatchObject({ format: 'vc-full-backup' });
@@ -90,6 +93,86 @@ describe('runBackup', () => {
     expect(t.files.size).toBe(2);
   });
 
+  it('keeps a verified WebDAV backup when retention cannot read the listing', async () => {
+    const webdav = { url: 'https://cloud.example/Backups', user: 'me', password: 'pw' };
+    const requests: string[] = [];
+    const files = new Map<string, ArrayBuffer>();
+    const t = webdavTarget(webdav, async (url, init) => {
+      const request = new Request(url, init);
+      const { method } = request;
+      requests.push(method);
+      if (method === 'PUT') {
+        files.set(request.url, await request.arrayBuffer());
+        return new Response(null, { status: 201 });
+      }
+      if (method === 'PROPFIND') return new Response('<multistatus', { status: 207 });
+      if (method === 'GET') return new Response(files.get(request.url));
+      return new Response(null, { status: 405 });
+    });
+    const { storage, deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
+    const first = await runBackup(deps);
+    const second = await runBackup(deps);
+
+    expect(requests).toEqual(['PUT', 'GET', 'PROPFIND']);
+    expect(first).toMatchObject({
+      name: 'vc-backup-20260101-000000-laptop.vcb',
+      at: Date.UTC(2026, 0, 1),
+      error: 'Retention failed: WebDAV listing could not be read',
+    });
+    expect(second).toEqual({
+      ...first,
+      skipped: true,
+      checkedAt: Date.UTC(2026, 0, 1, 0, 0, 1),
+    });
+    expect(storage.data[STATUS_KEY]).toEqual(second);
+
+    const forced = await runBackup(deps, true);
+    expect(forced.name).toBe('vc-backup-20260101-000002-laptop.vcb');
+    expect(requests).toEqual(['PUT', 'GET', 'PROPFIND', 'PUT', 'GET', 'PROPFIND']);
+  });
+
+  it('keeps a verified backup when deleting an old copy fails', async () => {
+    const t = target();
+    t.get = async (name) => t.files.get(name) ?? new Uint8Array();
+    t.delete = async () => {
+      throw new Error('Delete failed (HTTP 403)');
+    };
+    const { deps, content } = setup({ interval: 'daily', keep: 1 }, t);
+    await runBackup(deps);
+    content.css = 'changed';
+    const latest = await runBackup(deps);
+    expect(latest).toMatchObject({
+      name: 'vc-backup-20260101-000001-laptop.vcb',
+      at: Date.UTC(2026, 0, 1, 0, 0, 1),
+      error: 'Retention failed: Delete failed (HTTP 403)',
+    });
+    expect((await runBackup(deps)).skipped).toBe(true);
+    expect([...t.files.keys()]).toEqual(['vc-backup-20260101-000000-laptop.vcb', latest.name]);
+  });
+
+  it('reports a Firefox OxiCloud port error even if the backup would be unchanged', async () => {
+    const { storage, deps } = setup(
+      {
+        interval: 'daily',
+        target: 'oxicloud',
+        oxicloud: { server: 'http://localhost:8080', user: 'me', password: 'fixture-pw' },
+      },
+      target(),
+    );
+    await runBackup(deps);
+    vi.resetModules();
+    vi.stubEnv('FIREFOX', 'true');
+    try {
+      const { runBackup: runInFirefox } = await import('../src/background/backup/scheduler');
+      const status = await runInFirefox(deps);
+      expect(status.error).toMatch(/Firefox.*OxiCloud.*80.*443/);
+      expect(storage.data[STATUS_KEY]).toEqual(status);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
   it('keeps the last good status and reports the error when the target fails', async () => {
     const t: BackupTarget = {
       put: async () => {
@@ -102,21 +185,34 @@ describe('runBackup', () => {
     expect(s).toMatchObject({ at: 5, name: 'old.vcb', error: 'disk full' });
   });
 
-  it('retries after an error even when content is unchanged', async () => {
-    let fail = true;
-    const files: string[] = [];
-    const t: BackupTarget = {
-      put: async (n) => {
-        if (fail) throw new Error('x');
-        files.push(n);
-      },
-    };
-    const { deps } = setup({}, t);
-    await runBackup(deps);
-    fail = false;
-    expect((await runBackup(deps)).error).toBeUndefined();
-    expect(files).toHaveLength(1);
-  });
+  it.each(['upload', 'readback'])(
+    'retries a failed %s even when the previous backup has matching content',
+    async (phase) => {
+      const t = target();
+      let fail = false;
+      const put = t.put;
+      t.put = async (n, b) => {
+        if (fail && phase === 'upload') throw new Error('Upload failed');
+        await put(n, b);
+      };
+      const { deps } = setup(
+        {},
+        {
+          ...t,
+          get: async (n) => (fail ? new Uint8Array() : (t.files.get(n) ?? new Uint8Array())),
+        },
+      );
+      const good = await runBackup(deps);
+      fail = true;
+      const failed = await runBackup(deps, true);
+      expect(failed).toMatchObject({ name: good.name, at: good.at, hash: good.hash });
+      expect(failed.error).toMatch(phase === 'upload' ? /Upload failed/ : /did not match/);
+      fail = false;
+      const retried = await runBackup(deps);
+      expect(retried.error).toBeUndefined();
+      expect(retried.name).toBe('vc-backup-20260101-000002-laptop.vcb');
+    },
+  );
 });
 
 describe('parseConfig', () => {
@@ -196,24 +292,55 @@ describe('oxicloud config', () => {
     expect(parseConfig({ oxicloud: { server: 'http://oxi.example' } }).oxicloud.server).toBe('');
   });
 
-  it('loads a config saved before OxiCloud existed without losing anything', () => {
-    const old = {
-      interval: 'daily',
-      target: 'webdav',
-      webdav: { url: 'https://nc.example/remote.php/dav/files/me/B', user: 'me', password: 'pw' },
-      s3: {
-        endpoint: 'https://s3.example',
-        region: 'eu',
-        bucket: 'b',
-        prefix: 'p',
-        accessKey: 'a',
-        secretKey: 's',
+  it.each(['downloads', 'webdav', 's3', 'dropbox'])(
+    'migrates a legacy %s config without losing any saved settings',
+    (target) => {
+      const old = {
+        interval: 'daily',
+        target,
+        webdav: { url: 'https://nc.example/remote.php/dav/files/me/B', user: 'me', password: 'pw' },
+        s3: {
+          endpoint: 'https://s3.example',
+          region: 'eu',
+          bucket: 'b',
+          prefix: 'p',
+          accessKey: 'a',
+          secretKey: 's',
+        },
+        dropbox: { appKey: 'k', refreshToken: 't' },
+        passphrase: 'pp',
+        keep: 14,
+      };
+      expect(parseConfig(old)).toEqual({ ...old, version: 1, oxicloud: DEFAULT_CONFIG.oxicloud });
+    },
+  );
+
+  it('round-trips a migrated local OxiCloud preview config in the current flat format', () => {
+    const saved = parseConfig({
+      target: 'oxicloud',
+      interval: 'weekly',
+      oxicloud: {
+        ...oxicloud,
+        server: 'https://oxi.example:8443/files/folder',
+        folder: 'Documents/Backups',
       },
-      dropbox: { appKey: 'k', refreshToken: 't' },
-      passphrase: 'pp',
-      keep: 14,
-    };
-    expect(parseConfig(old)).toEqual({ ...old, oxicloud: DEFAULT_CONFIG.oxicloud });
+      passphrase: ' exact passphrase ',
+      keep: 30,
+    });
+    expect(saved).toMatchObject({
+      version: 1,
+      target: 'oxicloud',
+      interval: 'weekly',
+      oxicloud: {
+        server: 'https://oxi.example:8443',
+        user: 'me',
+        password: 'app-pw',
+        folder: 'Documents/Backups',
+      },
+      passphrase: ' exact passphrase ',
+      keep: 30,
+    });
+    expect(parseConfig(JSON.parse(JSON.stringify(saved)))).toEqual(saved);
   });
 
   it('asks only for that server, and only once the login is complete', () => {
@@ -223,6 +350,17 @@ describe('oxicloud config', () => {
     expect(() => requiredAccess({ ...cfg, oxicloud: { ...cfg.oxicloud, password: '' } })).toThrow(
       /app password/,
     );
+  });
+
+  it('rejects invalid OxiCloud addresses and routes before prompting for access', () => {
+    const cfg = parseConfig({ target: 'oxicloud', oxicloud });
+    for (const server of ['https://me:pw@oxi.example', 'https://*.example', 'http://oxi.example']) {
+      expect(() => requiredAccess({ ...cfg, oxicloud: { ...cfg.oxicloud, server } })).toThrow();
+      expect(parseConfig({ oxicloud: { server } }).oxicloud.server).toBe('');
+    }
+    expect(() =>
+      requiredAccess({ ...cfg, oxicloud: { ...cfg.oxicloud, folder: '@drive/Team' } }),
+    ).toThrow(/personal drive/);
   });
 
   it('treats each user as a separate destination, without secrets', () => {
@@ -287,7 +425,14 @@ describe('audit regressions', () => {
 describe('makeTarget', () => {
   it('maps every configured kind to its own target, never silently to Downloads', () => {
     const local: BackupTarget = { put: async () => {} };
-    const pick = (target: string) => makeTarget(parseConfig({ target }), () => local);
+    const pick = (target: string) =>
+      makeTarget(
+        parseConfig({
+          target,
+          oxicloud: { server: 'https://oxi.example', user: 'me', password: 'pw' },
+        }),
+        () => local,
+      );
     expect(pick('downloads')).toBe(local);
     for (const kind of ['webdav', 'oxicloud', 's3', 'dropbox']) {
       const t = pick(kind);

@@ -2,13 +2,23 @@ import { encode } from '../../backup/codec';
 import type { DropboxConfig } from '../../backup/dropbox';
 import { backupName, selectToDelete } from '../../backup/retention';
 import { buildFullBackup, type FullParts } from '../../backup/snapshot';
-import type { BackupTarget, OxiCloudConfig, S3Config, WebDavConfig } from '../../backup/targets';
+import {
+  type BackupTarget,
+  type OxiCloudConfig,
+  oxicloudOrigin,
+  oxicloudUrl,
+  type S3Config,
+  type WebDavConfig,
+} from '../../backup/targets';
+import { FIREFOX } from '../../shared/browser-urls';
 
 export type { BackupTarget };
 
 export const CONFIG_KEY = 'vc:backup:config';
 export const STATUS_KEY = 'vc:backup:status';
 export const BACKUP_ALARM = 'vc-auto-backup';
+const BACKUP_CONFIG_VERSION = 1;
+const RETENTION_ERROR_PREFIX = 'Retention failed: ';
 
 export type Interval = 'off' | 'daily' | 'weekly';
 export type TargetKind = 'downloads' | 'webdav' | 'oxicloud' | 's3' | 'dropbox';
@@ -18,6 +28,7 @@ export type TargetKind = 'downloads' | 'webdav' | 'oxicloud' | 's3' | 'dropbox';
  * bucket-scoped key.
  */
 export interface BackupConfig {
+  version: typeof BACKUP_CONFIG_VERSION;
   interval: Interval;
   target: TargetKind;
   webdav: WebDavConfig;
@@ -34,7 +45,7 @@ export interface BackupStatus {
   hash?: string;
   error?: string;
   skipped?: boolean;
-  /** Last time a run finished without error, even when it skipped unchanged data. */
+  /** Last successful backup or unchanged-content check. */
   checkedAt?: number;
   /** Where the last good backup went (see targetKey), so a new target gets its first copy. */
   to?: string;
@@ -53,6 +64,7 @@ export interface SchedulerDeps {
 }
 
 export const DEFAULT_CONFIG: BackupConfig = {
+  version: BACKUP_CONFIG_VERSION,
   interval: 'off',
   target: 'downloads',
   webdav: { url: '', user: '', password: '' },
@@ -125,6 +137,7 @@ export function davUrl(raw: string, user: string): string {
 }
 
 export function parseConfig(raw: unknown): BackupConfig {
+  // Unversioned configs use the same flat fields as v1. Only an explicit save writes v1.
   const r = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
   const interval: Interval = r.interval === 'daily' || r.interval === 'weekly' ? r.interval : 'off';
   const keep = typeof r.keep === 'number' && r.keep >= 1 && r.keep <= 100 ? Math.floor(r.keep) : 7;
@@ -134,6 +147,7 @@ export function parseConfig(raw: unknown): BackupConfig {
   const c = obj(r.s3);
   const d = DEFAULT_CONFIG.s3;
   return {
+    version: BACKUP_CONFIG_VERSION,
     interval,
     keep,
     target:
@@ -151,7 +165,7 @@ export function parseConfig(raw: unknown): BackupConfig {
     },
     oxicloud: {
       // A pasted /files/… web link isn't WebDAV; only its server is wanted.
-      server: server && new URL(server).origin,
+      server: oxicloudOrigin(server) ?? '',
       user: text(o.user),
       password: typeof o.password === 'string' ? o.password.trim() : '',
       folder: text(o.folder) || DEFAULT_CONFIG.oxicloud.folder,
@@ -210,8 +224,16 @@ export function requiredAccess(
     throw new Error('Enter a valid https:// address (http:// works only on your own network)');
   if (c.target === 'webdav' && !(c.webdav.user && c.webdav.password))
     throw new Error('Enter the WebDAV user and password');
-  if (c.target === 'oxicloud' && !(c.oxicloud.user && c.oxicloud.password))
-    throw new Error('Enter your OxiCloud username and app password');
+  if (c.target === 'oxicloud') {
+    const destination = oxicloudUrl({
+      ...c.oxicloud,
+      folder: c.oxicloud.folder.trim() || DEFAULT_CONFIG.oxicloud.folder,
+    });
+    if (FIREFOX && new URL(destination).port)
+      throw new Error('Firefox requires a standard port for OxiCloud: HTTP 80 or HTTPS 443');
+    if (!(c.oxicloud.user && c.oxicloud.password))
+      throw new Error('Enter your OxiCloud username and app password');
+  }
   if (c.target === 's3' && !(c.s3.bucket && c.s3.accessKey && c.s3.secretKey))
     throw new Error('Enter the bucket, access key and secret key');
   return { origins: [origin] };
@@ -251,10 +273,13 @@ export async function runBackup(deps: SchedulerDeps, force = false): Promise<Bac
   let status: BackupStatus;
   try {
     const cfg = parseConfig((await deps.storage.get(CONFIG_KEY))[CONFIG_KEY]);
+    if (FIREFOX && cfg.target === 'oxicloud') requiredAccess(cfg);
     const parts = await deps.collect();
     // Hash with a fixed clock so only real content changes count as a change.
     const hash = await sha256(JSON.stringify(buildFullBackup(parts, deps.version, new Date(0))));
-    if (!force && hash === prev.hash && prev.to === targetKey(cfg) && !prev.error) {
+    const to = targetKey(cfg);
+    const needsRetry = prev.error && !prev.error.startsWith(RETENTION_ERROR_PREFIX);
+    if (!force && hash === prev.hash && prev.to === to && !needsRetry) {
       status = { ...prev, skipped: true, checkedAt: now.getTime() };
     } else {
       const bytes = await encode(buildFullBackup(parts, deps.version, now), cfg.passphrase);
@@ -265,10 +290,15 @@ export async function runBackup(deps: SchedulerDeps, force = false): Promise<Bac
       // not on the day the backup is needed.
       if (target.get && (await sha256Bytes(await target.get(name))) !== (await sha256Bytes(bytes)))
         throw new Error('The uploaded backup did not match what was sent; check the server');
-      if (target.list && target.delete) {
-        for (const old of selectToDelete(await target.list(), cfg.keep)) await target.delete(old);
+      status = { at: now.getTime(), checkedAt: now.getTime(), name, hash, to };
+      try {
+        if (target.list && target.delete) {
+          for (const old of selectToDelete(await target.list(), cfg.keep)) await target.delete(old);
+        }
+      } catch (err) {
+        status.error =
+          RETENTION_ERROR_PREFIX + (err instanceof Error ? err.message : 'Unknown error');
       }
-      status = { at: now.getTime(), checkedAt: now.getTime(), name, hash, to: targetKey(cfg) };
     }
   } catch (err) {
     status = {

@@ -36,13 +36,23 @@ export async function readBody(res: Response): Promise<Uint8Array> {
 }
 
 async function pipe(bytes: Uint8Array, t: CompressionStream | DecompressionStream, cap: number) {
-  const out = new Blob([bytes as BlobPart]).stream().pipeThrough(t);
+  const reader = new Blob([bytes as BlobPart]).stream().pipeThrough(t).getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  for await (const c of out as unknown as AsyncIterable<Uint8Array>) {
-    size += c.length;
-    if (size > cap) throw new BackupError('Backup is too large');
-    chunks.push(c);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > cap) {
+        // Preserve the size error if cancelling the stream also fails.
+        await reader.cancel().catch(() => {});
+        throw new BackupError('Backup is too large');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
   return new Uint8Array(await new Blob(chunks as BlobPart[]).arrayBuffer());
 }

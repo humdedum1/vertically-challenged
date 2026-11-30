@@ -50,11 +50,11 @@ $effect(() => {
 });
 
 /** Runs on a click, because permission requests need a user gesture. */
-async function save(next: BackupConfig): Promise<void> {
+async function save(next: BackupConfig, manual = false): Promise<void> {
   error = '';
   saved = false;
   try {
-    if (next.interval !== 'off' || next.target !== 'downloads') {
+    if (manual || next.interval !== 'off' || next.target !== 'downloads') {
       if (!(await browser.permissions.request(requiredAccess(next) as never)))
         throw new Error('Permission was not granted, so nothing was saved');
     }
@@ -101,11 +101,8 @@ async function runNow(): Promise<void> {
   running = true;
   error = '';
   try {
-    // Ask first, whatever the schedule: this click is the user gesture the prompt needs.
-    if (!(await browser.permissions.request(requiredAccess(cfg) as never)))
-      throw new Error('Permission was not granted');
-    // Back up with what is on screen, not an older saved version.
-    await save(cfg);
+    // Ask from this click even when scheduling is off, then run with the saved form.
+    await save(cfg, true);
     if (error) return;
     const r: BackupStatus = await browser.runtime.sendMessage({ type: 'runBackup' });
     if (r?.error) error = r.error;

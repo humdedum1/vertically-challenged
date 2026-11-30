@@ -84,9 +84,9 @@ onMount(() => {
   };
 });
 
-async function restore(sessionId: string, what: string): Promise<void> {
+async function restore(sessionId: string, what: 'tab' | 'window'): Promise<void> {
   try {
-    await api.sessions.restore(sessionId);
+    await api.sessions.restore(sessionId, what === 'window' && tabState.incognito === false);
     status = `Restored ${what}.`;
   } catch (e) {
     status = e instanceof Error ? e.message : 'Could not restore that item.';

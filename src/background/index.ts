@@ -40,7 +40,7 @@ import { createEventRelay } from './event-relay';
 import { createMruCycle } from './mru';
 import { runPinCommand } from './pins/commands';
 import { PinManager } from './pins/pin-manager';
-import { planRelay, runRelay } from './relay';
+import { planRelay, rejectPrivateSessionRestore, runRelay } from './relay';
 import { addSession, addSessions, listSessions, restoreSessionValue } from './sessions';
 import { SNOOZE_ALARM, scheduleSnoozeAlarm, wakeDue } from './snooze';
 import { createSuspender } from './suspend/suspender';
@@ -543,12 +543,27 @@ export function startBackground(): void {
     }
   };
 
+  // WXT's Chromium-based types omit Firefox's sessions window values.
+  const firefoxSessions = browser.sessions as typeof browser.sessions & {
+    getWindowValue(id: number, key: string): Promise<unknown>;
+    setWindowValue(id: number, key: string, value: string): Promise<void>;
+  };
+  const windowIdentityKey = 'vc:layout-window';
   const pins = new PinManager({
     store,
     ready: Promise.all([ready, windowsReady]).then(() => {}),
     tabsApi: browser.tabs,
     storage: { local: browser.storage.local, session: browser.storage.session },
     windows: () => windowList,
+    ...(import.meta.env.FIREFOX
+      ? {
+          windowIdentity: {
+            get: (id: number) => firefoxSessions.getWindowValue(id, windowIdentityKey),
+            set: (id: number, value: string) =>
+              firefoxSessions.setWindowValue(id, windowIdentityKey, value),
+          },
+        }
+      : { recentlyClosed: () => browser.sessions.getRecentlyClosed() }),
     broadcast,
     notice: noticeTo,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
@@ -751,6 +766,25 @@ export function startBackground(): void {
             : await runRelay(plan, sender.tab?.windowId ?? -1),
         );
       })();
+      return true;
+    }
+    if (!import.meta.env.FIREFOX && raw?.type === 'reopenClosedWindow') {
+      const { sessionId } = raw;
+      if (sender.tab?.incognito || typeof sessionId !== 'string' || !sessionId) {
+        respond({ ok: false, error: 'Could not restore that window.' });
+        return;
+      }
+      void pins
+        .restoreRecentlyClosed(sessionId, () => browser.sessions.restore(sessionId))
+        .then(rejectPrivateSessionRestore)
+        .then(
+          () => respond({ ok: true }),
+          (err: unknown) =>
+            respond({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Could not restore that window.',
+            }),
+        );
       return true;
     }
     if (raw?.type === 'importTabs') {

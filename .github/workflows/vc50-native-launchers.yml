@@ -1,0 +1,90 @@
+name: VC50 native Git Bash fresh cache
+run-name: vc50-native-1ce0ea9-win-x64
+
+on:
+  push:
+    branches: [qa/vc50-native-1ce0ea9-win-x64]
+
+permissions:
+  contents: read
+
+jobs:
+  git-bash-x64:
+    if: github.repository_id == '1446252757' && github.ref == 'refs/heads/qa/vc50-native-1ce0ea9-win-x64'
+    name: Windows x64 Git Bash fresh cache
+    runs-on: windows-2025
+    timeout-minutes: 6
+    env:
+      LAUNCHERS: .agents/skills/impeccable/scripts
+      FIXTURE: tests/native-launchers/check-launchers.py
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+
+      - name: Verify launcher bytes and Windows x64 prerequisites
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          $psArch = [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture
+          Write-Host "Windows build=$([Environment]::OSVersion.Version) OS=$osArch PowerShell=$psArch"
+          if ($osArch -ne 'X64' -or $psArch -ne 'X64') { throw 'Prerequisite failed: native Windows x64 and x64 PowerShell required' }
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw 'Prerequisite failed: Python is unavailable' }
+          python -c 'import os, platform, struct; cpu=platform.machine().upper(); print(platform.python_version(), cpu); assert struct.calcsize("P") == 8 and cpu == os.environ.get("PROCESSOR_ARCHITECTURE") == "AMD64", "native AMD64 Python required"'
+          if ($LASTEXITCODE) { throw 'Prerequisite failed: Python must run natively on Windows x64' }
+          $sh = Join-Path $env:ProgramFiles 'Git/usr/bin/sh.exe'
+          if (-not (Test-Path -LiteralPath $sh -PathType Leaf)) { throw 'Prerequisite failed: native Git for Windows sh.exe is unavailable' }
+          & $sh -c 'PATH=/usr/bin:/bin:/run/current-system/sw/bin; command -v sha256sum || command -v shasum'
+          if ($LASTEXITCODE) { throw 'Prerequisite failed: Git Bash has no launcher hash tool on the restricted PATH' }
+          $tempRoot = [IO.Path]::GetTempPath()
+          $fileSystem = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($tempRoot)).DriveFormat
+          Write-Host "Fixture temp filesystem=$fileSystem"
+          if ($fileSystem -ne 'NTFS') { throw 'Prerequisite failed: fixture requires NTFS scratch' }
+          $pins = @{
+            'impeccable' = 'ec7e681e6c08f3c910fd2d08c01bd304bb438f2503237a2a26a951fad5992c77'
+            'impeccable.cmd' = 'cd56a6c239293390e6add0cee1b5b5674939962cf6dba90c193b83ab37d223c1'
+          }
+          foreach ($name in $pins.Keys) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $env:LAUNCHERS $name)).Hash.ToLowerInvariant()
+            if ($hash -ne $pins[$name]) { throw "Launcher input mismatch for $name" }
+            Write-Host "$hash  $name"
+          }
+          python $env:FIXTURE $env:LAUNCHERS --mode static
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Build inert x64 PE
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Prerequisite failed: Visual Studio locator is unavailable' }
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if ($LASTEXITCODE -or -not $vs) { throw 'Prerequisite failed: Visual Studio is unavailable' }
+          $vsDevCmd = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
+          if (-not (Test-Path -LiteralPath $vsDevCmd -PathType Leaf)) { throw 'Prerequisite failed: VS developer shell is unavailable' }
+          $source = (Resolve-Path 'tests/native-launchers/engine-fixture.c').Path
+          $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vc50 PE ' + [Guid]::NewGuid())
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          Push-Location $scratch
+          try {
+            & $env:ComSpec /d /c "call `"$vsDevCmd`" -no_logo -arch=x64 -host_arch=x64 && cl /MT /Bv /Fe:engine-x64.exe `"$source`""
+            if ($LASTEXITCODE -or -not (Test-Path -LiteralPath 'engine-x64.exe' -PathType Leaf)) { throw 'Prerequisite failed: inert x64 PE build failed' }
+          } finally {
+            Pop-Location
+          }
+          "VC50_TEST_SCRATCH=$scratch" >> $env:GITHUB_ENV
+
+      - name: Install and execute the pinned PE through a fresh MSYS-form cache
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $sh = Join-Path $env:ProgramFiles 'Git/usr/bin/sh.exe'
+          $engine = Join-Path $env:VC50_TEST_SCRATCH 'engine-x64.exe'
+          $env:TMPDIR = $env:VC50_TEST_SCRATCH
+          python $env:FIXTURE $env:LAUNCHERS --mode git-bash-fresh --x64-exe $engine --shell $sh
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }

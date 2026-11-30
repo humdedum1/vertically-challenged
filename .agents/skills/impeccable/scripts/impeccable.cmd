@@ -31,22 +31,32 @@ set "manifest=%~dp0engine-checksums.txt"
 call :read_expected
 if not defined expected if not defined expected_x64 goto no_checksum
 set "run=%bin%"
-call :verify_managed
+call :verify_managed "%expected%" "%expected_x64%"
 if not errorlevel 1 goto run
 if defined IMPECCABLE_HOME goto cache_path
 if not defined USERPROFILE goto no_home
 set "IMPECCABLE_HOME=%USERPROFILE%\.impeccable"
 :cache_path
 for %%f in ("%IMPECCABLE_HOME%") do set "IMPECCABLE_HOME=%%~ff"
-set "cached=%IMPECCABLE_HOME%\bin\%version%\impeccable.exe"
+set "cache_version=%IMPECCABLE_HOME%\bin\%version%"
+set "cached=%cache_version%\%asset%"
 set "run=%cached%"
-call :verify_managed
+call :verify_managed "%expected%"
+if not errorlevel 1 goto run
+if not defined expected_x64 goto legacy_cache
+set "run=%cache_version%\impeccable-windows-x64.exe"
+call :verify_managed "%expected_x64%"
+if not errorlevel 1 goto run
+:legacy_cache
+rem Older launchers, manual installs and impeccable update use the flat path.
+set "run=%cache_version%\impeccable.exe"
+call :verify_managed "%expected%" "%expected_x64%"
 if not errorlevel 1 goto run
 
 if not "%IMPECCABLE_ALLOW_DOWNLOAD%"=="1" goto download_disabled
 if not exist "%system_tools%\curl.exe" goto curl_missing
 if not defined IMPECCABLE_DOWNLOAD_BASE set "IMPECCABLE_DOWNLOAD_BASE=https://github.com/pbakaus/impeccable/releases/download"
-set "staging_root=%IMPECCABLE_HOME%\bin\%version%"
+set "staging_root=%cache_version%"
 if exist "%staging_root%\" goto cache_ready
 mkdir "%staging_root%" >nul 2>nul
 if not exist "%staging_root%\" goto cache_directory_failed
@@ -64,6 +74,7 @@ if not errorlevel 1 goto verify
 :fetch_x64
 if not defined expected_x64 goto download_failed
 set "asset=impeccable-windows-x64.exe"
+set "cached=%cache_version%\%asset%"
 set "expected=%expected_x64%"
 set "url=%IMPECCABLE_DOWNLOAD_BASE%/engine-v%version%/%asset%"
 call :fetch_url
@@ -99,7 +110,7 @@ set "effective_url="
 set "download_host="
 set "curl_error="
 pushd "%system_tools%" >nul 2>nul || exit /b 1
-"%system_tools%\curl.exe" -q -fsSL --retry 2 -w "%%{http_code} %%{url_effective} %%{errormsg}" -o "%part%" -- "%url%" >"%staging%\http.txt" 2>nul
+"%system_tools%\curl.exe" -q -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 1 --retry-max-time 30 -w "%%{http_code} %%{url_effective} %%{errormsg}" -o "%part%" -- "%url%" >"%staging%\http.txt" 2>nul
 set "fetch_result=%errorlevel%"
 popd
 for /f "usebackq tokens=1" %%a in ("%staging%\http.txt") do set "http_status=%%a"
@@ -134,8 +145,8 @@ set "hash_target=%run%"
 call :sha256
 call :discard_staging
 if not defined actual goto unverified
-if /I "%actual%"=="%expected%" exit /b 0
-if /I "%actual%"=="%expected_x64%" exit /b 0
+if /I "%actual%"=="%~1" exit /b 0
+if /I "%actual%"=="%~2" exit /b 0
 :unverified
 echo impeccable: cannot verify "%run%" against "%manifest%" 1>&2
 exit /b 1
@@ -181,7 +192,6 @@ echo impeccable: download completed but the file was removed before execution: "
 exit /b 127
 
 :download_empty
-del "%download_file%" >nul 2>nul
 call :discard_staging
 echo impeccable: downloaded file is empty: "%url%"; refusing the unverified download 1>&2
 exit /b 127
@@ -198,11 +208,17 @@ if errorlevel 1 exit /b 127
 if exist "%cached%\" goto place_failed
 move /y "%part%" "%cached%" >nul 2>nul
 if errorlevel 1 goto place_failed
-call :discard_staging
 call :check_download cached
 if errorlevel 1 exit /b 127
 set "run=%cached%"
-goto run
+set "hash_target=%run%"
+call :sha256
+call :check_download cached
+if errorlevel 1 exit /b 127
+call :discard_staging
+if /I "%actual%"=="%expected%" goto run
+echo impeccable: cannot verify the cached download at "%cached%"; refusing to run it 1>&2
+exit /b 127
 
 :place_failed
 call :check_download

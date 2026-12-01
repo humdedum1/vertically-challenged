@@ -83,7 +83,7 @@ After init writes PRODUCT.md, resume without rerunning `impeccable context`; ini
 
 **Pin / Unpin:** `.agents/skills/impeccable/scripts/impeccable pin <pin|unpin> <command>` creates or removes a standalone `$<command>` shortcut. Report the script's result concisely; relay stderr verbatim on error.
 
-**Live on Codex:** this overrides the Codex escalation rule in [reference/live.md](reference/live.md), including for `generate`. Set `sandbox_permissions: "require_escalated"` only where the session's approval policy allows it. Otherwise (for example, policy `never`) run the same commands without it.
+**Live on Codex:** this overrides the Codex escalation rule in [reference/live.md](reference/live.md), including for `generate`. Run commands normally. Request escalation for a particular command only when that command needs it and the session's rules allow it. Never request it under policy `never`.
 
 **Hooks:** `$impeccable hooks <on|off|status|ignore-rule|ignore-file|ignore-value|reset>` manages the design detector hook for this project (auto-runs the detector after UI file edits and surfaces findings). Load [reference/hooks.md](reference/hooks.md) when the user invokes it with any argument.
 

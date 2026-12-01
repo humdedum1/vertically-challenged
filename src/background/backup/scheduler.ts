@@ -1,7 +1,7 @@
-import { encode } from '../../backup/codec';
+import { decode, encode } from '../../backup/codec';
 import type { DropboxConfig } from '../../backup/dropbox';
-import { backupName, selectToDelete } from '../../backup/retention';
-import { buildFullBackup, type FullParts } from '../../backup/snapshot';
+import { backupName, deviceIdOf } from '../../backup/retention';
+import { buildFullBackup, type FullParts, parseFullBackup } from '../../backup/snapshot';
 import {
   type BackupTarget,
   type OxiCloudConfig,
@@ -330,6 +330,8 @@ async function runOne(
   let status: BackupStatus;
   try {
     const cfg = parseConfig((await deps.storage.get(CONFIG_KEY))[CONFIG_KEY]);
+    // An alarm queued before the schedule was switched off must not run (Back up now still does).
+    if (!force && cfg.interval === 'off') return prev;
     if (FIREFOX && cfg.target === 'oxicloud') requiredAccess(cfg);
     const parts = await deps.collect();
     // Hash with a fixed clock so only real content changes count as a change.
@@ -365,8 +367,30 @@ async function runOne(
       await deps.storage.set({ [STATUS_KEY]: status });
       try {
         await withinLimit(async (signal) => {
-          if (!target.list || !target.delete) return;
-          for (const old of selectToDelete(await target.list(signal), cfg.keep)) {
+          const { get, list } = target;
+          // Only files this device certainly made: names without its stable id are left alone.
+          const own = /-([a-z0-9]{10})$/.exec(device)?.[1];
+          if (!get || !list || !target.delete || !own) return;
+          const usable = async (n: string) => {
+            try {
+              return parseFullBackup(await decode(await get(n, signal), cfg.passphrase), () => true)
+                .ok;
+            } catch {
+              signal.throwIfAborted();
+              return false;
+            }
+          };
+          const keep = Math.max(1, cfg.keep);
+          const doomed: string[] = [];
+          let verified = 0;
+          // Newest first. Only copies older than `keep` read-back copies may go; a copy that fails
+          // to read or decode (partial, other passphrase) is kept and does not count.
+          const mine = (await list(signal)).filter((n) => deviceIdOf(n) === own);
+          for (const n of mine.sort().reverse()) {
+            if (verified >= keep) doomed.push(n);
+            else if (n === name || (await usable(n))) verified++;
+          }
+          for (const old of doomed) {
             signal.throwIfAborted();
             // The clock may have moved back: the copy just verified is never an old one.
             if (old !== name) await target.delete(old, signal);

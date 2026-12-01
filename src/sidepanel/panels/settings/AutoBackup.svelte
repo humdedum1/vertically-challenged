@@ -245,14 +245,15 @@ const remote = $derived(cfg.target !== 'downloads');
         {#if cfg.target === 'oxicloud'}
           Old copies stay on the server until you delete them.
         {:else if cfg.target === 'webdav'}
-          After a successful backup, copies beyond the number to keep may be deleted from that
-          folder (only files named vc-backup-….vcb). Each deletion needs proof that the item is
+          After a successful backup, this device’s copies beyond the number to keep may be deleted
+          from that folder. Cleanup first downloads and checks the kept copies, and only touches
+          files this device made; other devices’ backups and older unlabelled ones stay. Each deletion needs proof that the item is
           exactly that file, and a strong <span class="nowrap">ETag</span>; without them cleanup
           stops with a warning and the copies stay. The server must also enforce
           <span class="nowrap">If-Match</span>, as noted above.
         {:else}
-          Copies beyond the number to keep are deleted from that folder (only files named
-          vc-backup-….vcb).
+          After the kept copies are downloaded and checked, this device’s older copies are
+          deleted from that folder. Other devices’ backups and older unlabelled ones stay.
         {/if}
         Without a passphrase the server can read every saved URL.
       {:else}

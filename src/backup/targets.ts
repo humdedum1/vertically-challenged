@@ -181,9 +181,17 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
   const file = (name: string) => `${base}/${encodeURIComponent(name)}`;
   /** `untyped` also admits direct backup files whose type the server withheld (restore only). */
   async function fileNames(untyped: boolean, signal?: AbortSignal) {
+    let at = base;
+    // Restore reads a saved alias the way v1.3.0 did: its same-origin redirect names the folder.
+    const follow: Fetch = async (u, init) => {
+      const res = await f(u, init);
+      if (untyped && res.redirected && davPath(res.url, new URL(`${base}/`)))
+        at = res.url.replace(/\/+$/, '');
+      return res;
+    };
     const resources =
-      (await propfind(f, base, auth, '1', 'WebDAV listing', undefined, signal)) ?? [];
-    const folder = new URL(`${base}/`);
+      (await propfind(follow, base, auth, '1', 'WebDAV listing', undefined, signal)) ?? [];
+    const folder = new URL(`${at}/`);
     const parent = davPath(folder.href, folder)?.slice(0, -1);
     const candidates = new Map<string, boolean>();
     let folderSeen = false;

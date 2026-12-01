@@ -13,7 +13,7 @@ const browserApi = vi.hoisted(() => ({
 vi.mock('wxt/browser', () => ({ browser: browserApi }));
 
 const LIMIT = 10 * 60_000;
-const name = 'vc-backup-20250101-000000-laptop.vcb';
+const name = 'vc-backup-20250101-000000-laptop-aa00000000.vcb';
 const dav = { url: 'https://dav.invalid/B', user: 'u', password: 'fixture' };
 const multi = (rows: string) =>
   new Response(`<multistatus xmlns="DAV:">${rows}</multistatus>`, {
@@ -34,7 +34,7 @@ function setup(t: BackupTarget, keep = 1) {
     },
     target: () => t,
     version: '1.0.0',
-    device: async () => 'laptop',
+    device: async () => 'laptop-aa00000000',
     now: () => new Date('2026-01-01T00:00:00Z'),
     collect: async () => ({
       settings: DEFAULT_SETTINGS,

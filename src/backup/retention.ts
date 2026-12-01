@@ -8,10 +8,13 @@ const ATTEMPT = /^--[0-9a-f]{8}(?=[-.])/;
 export function backupName(now: Date, device: string, attempt = ''): string {
   const p = (n: number) => String(n).padStart(2, '0');
   const stamp = `${now.getUTCFullYear()}${p(now.getUTCMonth() + 1)}${p(now.getUTCDate())}-${p(now.getUTCHours())}${p(now.getUTCMinutes())}${p(now.getUTCSeconds())}`;
-  const dev = device
+  let dev = device
     .replace(/[^\p{L}\p{N}_-]+/gu, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 30);
+  // Keep the stable id at the end when a long name is cut: cleanup finds this device's files by it.
+  const id = /-[a-z0-9]{10}$/.exec(device)?.[0];
+  if (id && !dev.endsWith(id)) dev = dev.slice(0, 19).replace(/-+$/, '') + id;
   return `vc-backup-${stamp}${attempt && `--${attempt}`}${dev ? `-${dev}` : ''}.vcb`;
 }
 
@@ -19,6 +22,13 @@ export function backupName(now: Date, device: string, attempt = ''): string {
  * Names to delete so each device keeps its newest `keep` backups; other files are never
  * touched. Counting per device stops a busy computer pushing out a quiet one's copies.
  */
+/** The stable device id a name ends in, if any. Older names without one belong to no device. */
+export function deviceIdOf(name: string): string | undefined {
+  if (!BACKUP_FILE.test(name)) return;
+  const suffix = name.slice('vc-backup-00000000-000000'.length).replace(ATTEMPT, '');
+  return /-([a-z0-9]{10})\.vcb$/.exec(suffix)?.[1];
+}
+
 export function selectToDelete(names: readonly string[], keep: number): string[] {
   const byDevice = new Map<string, string[]>();
   for (const n of names) {

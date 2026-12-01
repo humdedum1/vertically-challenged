@@ -41,6 +41,7 @@ function target(): BackupTarget & { files: Map<string, Uint8Array> } {
     put: async (n, b) => void files.set(n, b),
     list: async () => [...files.keys()],
     delete: async (n) => void files.delete(n),
+    get: async (n) => files.get(n) ?? new Uint8Array(),
   };
 }
 const setup = (cfg: unknown, t: BackupTarget, content = { css: 'a' }, clock = { n: 0 }) => {
@@ -49,7 +50,7 @@ const setup = (cfg: unknown, t: BackupTarget, content = { css: 'a' }, clock = { 
     storage,
     target: () => t,
     version: '1.0.0',
-    device: async () => 'laptop',
+    device: async () => 'laptop-aa00000000',
     now: () => new Date(Date.UTC(2026, 0, 1, 0, 0, clock.n++)),
     collect: async () => ({
       settings: DEFAULT_SETTINGS,
@@ -84,7 +85,7 @@ describe('runBackup', () => {
     expect(s.error).toBeUndefined();
     const [bytes] = [...t.files.values()];
     expect(await decode(bytes as Uint8Array, 'pw')).toMatchObject({ format: 'vc-full-backup' });
-    expect((storage.data[STATUS_KEY] as { name: string }).name).toMatch(/laptop\.vcb$/);
+    expect((storage.data[STATUS_KEY] as { name: string }).name).toMatch(/laptop-aa00000000\.vcb$/);
   });
 
   it('skips unchanged content unless forced, and prunes old copies', async () => {
@@ -121,7 +122,7 @@ describe('runBackup', () => {
 
     expect(requests).toEqual(['PUT', 'GET', 'PROPFIND']);
     expect(first).toMatchObject({
-      name: 'vc-backup-20260101-000000--00000000-laptop.vcb',
+      name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
       at: Date.UTC(2026, 0, 1),
       error: 'Retention failed: WebDAV listing could not be read',
     });
@@ -133,13 +134,16 @@ describe('runBackup', () => {
     expect(storage.data[STATUS_KEY]).toEqual(second);
 
     const forced = await runBackup(deps, true);
-    expect(forced.name).toBe('vc-backup-20260101-000002--00000000-laptop.vcb');
+    expect(forced.name).toBe('vc-backup-20260101-000002--00000000-laptop-aa00000000.vcb');
     expect(requests).toEqual(['PUT', 'GET', 'PROPFIND', 'PUT', 'GET', 'PROPFIND']);
   });
 
   it('keeps the verified upload and warns when a deletion recheck is unreadable', async () => {
     const webdav = { url: 'https://cloud.example/Backups', user: 'me', password: 'pw' };
-    const old = ['vc-backup-20251230-000000-laptop.vcb', 'vc-backup-20251231-000000-laptop.vcb'];
+    const old = [
+      'vc-backup-20251230-000000-laptop-aa00000000.vcb',
+      'vc-backup-20251231-000000-laptop-aa00000000.vcb',
+    ];
     const files = new Map<string, ArrayBuffer>();
     const methods: string[] = [];
     const entry = (path: string, type: string) =>
@@ -165,7 +169,7 @@ describe('runBackup', () => {
     const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
     const status = await runBackup(deps);
     expect(status).toMatchObject({
-      name: 'vc-backup-20260101-000000--00000000-laptop.vcb',
+      name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
       hash: expect.any(String),
       error: 'Retention failed: WebDAV listing could not be read',
     });
@@ -182,7 +186,7 @@ describe('runBackup', () => {
     'keeps the verified upload and warns when a deletion recheck has %s',
     async (_label, status, type) => {
       const webdav = { url: 'https://cloud.example/Backups', user: 'me', password: 'pw' };
-      const old = 'vc-backup-20251231-000000-laptop.vcb';
+      const old = 'vc-backup-20251231-000000-laptop-aa00000000.vcb';
       const files = new Map<string, ArrayBuffer>();
       const methods: string[] = [];
       const row = (path: string, type: string) =>
@@ -213,7 +217,7 @@ describe('runBackup', () => {
       });
       const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
       expect(await runBackup(deps)).toMatchObject({
-        name: 'vc-backup-20260101-000000--00000000-laptop.vcb',
+        name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
         hash: expect.any(String),
         error: 'Retention failed: WebDAV listing could not be read',
       });
@@ -223,7 +227,7 @@ describe('runBackup', () => {
 
   it('keeps the verified upload and warns when the cleanup DELETE is redirected', async () => {
     const webdav = { url: 'https://cloud.example/Backups', user: 'me', password: 'pw' };
-    const old = 'vc-backup-20251231-000000-laptop.vcb';
+    const old = 'vc-backup-20251231-000000-laptop-aa00000000.vcb';
     const files = new Map<string, ArrayBuffer>();
     const sent: string[] = [];
     const row = (path: string, type: string) =>
@@ -258,7 +262,7 @@ describe('runBackup', () => {
     const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
     const status = await runBackup(deps);
     expect(status).toMatchObject({
-      name: 'vc-backup-20260101-000000--00000000-laptop.vcb',
+      name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
       hash: expect.any(String),
       error: expect.stringMatching(/^Retention failed: .*redirect/),
     });
@@ -295,13 +299,15 @@ describe('runBackup', () => {
       const { deps } = setup({ interval: 'daily', target: 'oxicloud', oxicloud, keep: 1 }, t);
       await runBackup(deps, true);
       const second = await runBackup(deps, true);
-      expect(second).toMatchObject({ name: 'vc-backup-20260101-000001--00000000-laptop.vcb' });
+      expect(second).toMatchObject({
+        name: 'vc-backup-20260101-000001--00000000-laptop-aa00000000.vcb',
+      });
       expect(second.error).toBeUndefined();
       expect(requests.filter((r) => !r.startsWith('PROPFIND /webdav/'))).toEqual([
-        'PUT /webdav/B/vc-backup-20260101-000000--00000000-laptop.vcb',
-        'GET /webdav/B/vc-backup-20260101-000000--00000000-laptop.vcb',
-        'PUT /webdav/B/vc-backup-20260101-000001--00000000-laptop.vcb',
-        'GET /webdav/B/vc-backup-20260101-000001--00000000-laptop.vcb',
+        'PUT /webdav/B/vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
+        'GET /webdav/B/vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
+        'PUT /webdav/B/vc-backup-20260101-000001--00000000-laptop-aa00000000.vcb',
+        'GET /webdav/B/vc-backup-20260101-000001--00000000-laptop-aa00000000.vcb',
       ]);
       expect(requests.filter((r) => r.startsWith('PROPFIND /webdav/B'))).toEqual([]);
     } finally {
@@ -320,13 +326,13 @@ describe('runBackup', () => {
     content.css = 'changed';
     const latest = await runBackup(deps);
     expect(latest).toMatchObject({
-      name: 'vc-backup-20260101-000001--00000000-laptop.vcb',
+      name: 'vc-backup-20260101-000001--00000000-laptop-aa00000000.vcb',
       at: Date.UTC(2026, 0, 1, 0, 0, 1),
       error: 'Retention failed: Delete failed (HTTP 403)',
     });
     expect((await runBackup(deps)).skipped).toBe(true);
     expect([...t.files.keys()]).toEqual([
-      'vc-backup-20260101-000000--00000000-laptop.vcb',
+      'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
       latest.name,
     ]);
   });
@@ -362,7 +368,7 @@ describe('runBackup', () => {
         throw new Error('disk full');
       },
     };
-    const { storage, deps } = setup({}, t);
+    const { storage, deps } = setup({ interval: 'daily' }, t);
     storage.data[STATUS_KEY] = { at: 5, name: 'old.vcb', hash: 'x' };
     const s = await runBackup(deps);
     expect(s).toMatchObject({ at: 5, name: 'old.vcb', error: 'disk full' });
@@ -379,7 +385,7 @@ describe('runBackup', () => {
         await put(n, b);
       };
       const { deps } = setup(
-        {},
+        { interval: 'daily' },
         {
           ...t,
           get: async (n) => (fail ? new Uint8Array() : (t.files.get(n) ?? new Uint8Array())),
@@ -393,7 +399,7 @@ describe('runBackup', () => {
       fail = false;
       const retried = await runBackup(deps);
       expect(retried.error).toBeUndefined();
-      expect(retried.name).toBe('vc-backup-20260101-000002--00000000-laptop.vcb');
+      expect(retried.name).toBe('vc-backup-20260101-000002--00000000-laptop-aa00000000.vcb');
     },
   );
 
@@ -405,7 +411,7 @@ describe('runBackup', () => {
       if (fail) throw new Error('Retention failed: quota exceeded');
       await put(n, b);
     };
-    const { deps } = setup({}, t);
+    const { deps } = setup({ interval: 'daily' }, t);
     const good = await runBackup(deps);
     fail = true;
     const failed = await runBackup(deps, true);
@@ -416,12 +422,12 @@ describe('runBackup', () => {
     const retried = await runBackup(deps);
     expect(retried.skipped).toBeUndefined();
     expect(retried.error).toBeUndefined();
-    expect(retried.name).toBe('vc-backup-20260101-000002--00000000-laptop.vcb');
+    expect(retried.name).toBe('vc-backup-20260101-000002--00000000-laptop-aa00000000.vcb');
   });
 });
 
 describe('run attribution', () => {
-  const second = (n: number) => `vc-backup-20260101-00000${n}--00000000-laptop.vcb`;
+  const second = (n: number) => `vc-backup-20260101-00000${n}--00000000-laptop-aa00000000.vcb`;
   /** A target whose listing waits, inside one fixed second. */
   function held() {
     const reached = Promise.withResolvers<void>();
@@ -486,7 +492,7 @@ describe('run attribution', () => {
     try {
       const { deps, storage, content, t, reached, resume } = held();
       storage.data[CONFIG_KEY] = { interval: 'daily', keep: 1 };
-      t.files.set('vc-backup-20250101-000000-laptop.vcb', new Uint8Array());
+      t.files.set('vc-backup-20250101-000000-laptop-aa00000000.vcb', new Uint8Array());
       const del = vi.fn();
       t.delete = del;
       const first = runBackup(deps);
@@ -515,7 +521,7 @@ describe('run attribution', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       const t = target();
-      const { deps, content, storage } = setup({}, t);
+      const { deps, content, storage } = setup({ interval: 'daily' }, t);
       deps.now = () => new Date(Date.UTC(2026, 0, 1));
       const good = await runBackup(deps);
       const reached = Promise.withResolvers<void>();
@@ -553,7 +559,7 @@ describe('run attribution', () => {
   it('a restarted worker in the same second leaves the last good file and status alone', async () => {
     const t = target();
     const full = { ...t, get: async (n: string) => t.files.get(n) ?? new Uint8Array() };
-    const { deps, storage, content } = setup({}, full);
+    const { deps, storage, content } = setup({ interval: 'daily' }, full);
     deps.now = () => new Date(Date.UTC(2026, 0, 1));
     const good = await runBackup(deps);
     const kept = t.files.get(good.name ?? '');
@@ -581,7 +587,7 @@ describe('run attribution', () => {
   it('never prunes the copy it just verified when the clock moved back', async () => {
     const t = target();
     const { deps } = setup({ interval: 'daily', keep: 1 }, t);
-    const future = 'vc-backup-20300101-000000-laptop.vcb';
+    const future = 'vc-backup-20300101-000000-laptop-aa00000000.vcb';
     t.files.set(future, new Uint8Array());
     const s = await runBackup(deps);
     expect([...t.files.keys()]).toEqual([future, s.name]);
@@ -637,7 +643,7 @@ describe('remote config', () => {
   it('runs against the target chosen in the config', async () => {
     const used: string[] = [];
     const t: BackupTarget = { put: async (n) => void used.push(n) };
-    const { deps } = setup({ target: 's3' }, t);
+    const { deps } = setup({ interval: 'daily', target: 's3' }, t);
     const seen: string[] = [];
     await runBackup({
       ...deps,
@@ -822,9 +828,10 @@ describe('audit regressions', () => {
   it('makes the first backup to a new target even when the data is unchanged', async () => {
     const a = target();
     const b = target();
-    const { storage, deps } = setup({ target: 'downloads' }, a);
+    const { storage, deps } = setup({ interval: 'daily', target: 'downloads' }, a);
     await runBackup(deps);
     storage.data[CONFIG_KEY] = {
+      interval: 'daily',
       target: 's3',
       s3: { endpoint: 'https://s3.example', bucket: 'b' },
     };
@@ -920,7 +927,7 @@ describe('upload verification', () => {
       put: async (n, b) => void files.set(n, b),
       get: async (n) => files.get(n) as Uint8Array,
     };
-    const { deps } = setup({}, ok);
+    const { deps } = setup({ interval: 'daily' }, ok);
     expect((await runBackup(deps)).error).toBeUndefined();
   });
 
@@ -929,7 +936,7 @@ describe('upload verification', () => {
       put: async () => {},
       get: async () => new Uint8Array([1, 2, 3]),
     };
-    const { deps } = setup({}, bad);
+    const { deps } = setup({ interval: 'daily' }, bad);
     const s = await runBackup(deps);
     expect(s.error).toMatch(/did not match/);
     expect(s.hash).toBeUndefined();
@@ -957,9 +964,9 @@ describe('davUrl', () => {
 describe('audit fixes', () => {
   it('backs up again when encryption is switched on, even with unchanged data', async () => {
     const t = target();
-    const { storage, deps } = setup({ target: 'downloads' }, t);
+    const { storage, deps } = setup({ interval: 'daily', target: 'downloads' }, t);
     await runBackup(deps);
-    storage.data[CONFIG_KEY] = { target: 'downloads', passphrase: 'secret' };
+    storage.data[CONFIG_KEY] = { interval: 'daily', target: 'downloads', passphrase: 'secret' };
     const s = await runBackup(deps);
     expect(s.skipped).toBeUndefined();
     expect(t.files.size).toBe(2);

@@ -179,6 +179,8 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
   const base = c.url.replace(/\/+$/, '');
   const auth = basicAuth(c);
   const file = (name: string) => `${base}/${encodeURIComponent(name)}`;
+  // Restore reads from the same-origin folder its listing resolved to; cleanup proofs never do.
+  let readBase = base;
   /** `untyped` also admits direct backup files whose type the server withheld (restore only). */
   async function fileNames(untyped: boolean, signal?: AbortSignal) {
     let at = base;
@@ -186,7 +188,7 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     const follow: Fetch = async (u, init) => {
       const res = await f(u, init);
       if (untyped && res.redirected && davPath(res.url, new URL(`${base}/`)))
-        at = res.url.replace(/\/+$/, '');
+        readBase = at = res.url.replace(/\/+$/, '');
       return res;
     };
     const resources =
@@ -295,7 +297,11 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     },
     async get(name, signal) {
       const res = await ok(
-        await f(file(name), { method: 'GET', headers: auth, signal }),
+        await f(`${readBase}/${encodeURIComponent(name)}`, {
+          method: 'GET',
+          headers: auth,
+          signal,
+        }),
         'WebDAV download',
       );
       return readBody(res);

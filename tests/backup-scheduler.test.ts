@@ -156,7 +156,10 @@ describe('runBackup', () => {
         files.set(new URL(request.url).pathname, await request.arrayBuffer());
         return new Response(null, { status: 201 });
       }
-      if (request.method === 'GET') return new Response(files.get(new URL(request.url).pathname));
+      if (request.method === 'GET')
+        return new Response(
+          files.get(new URL(request.url).pathname) ?? [...files.values()][0],
+        ) /* old copies are real backups */;
       if (request.headers.get('Depth') === '0')
         return new Response('<multistatus', { status: 207 });
       const names = [...old, ...[...files.keys()].map((p) => p.split('/').at(-1))];
@@ -174,7 +177,7 @@ describe('runBackup', () => {
       error: 'Retention failed: WebDAV listing could not be read',
     });
     // Pruning stops at the first unreadable recheck: no DELETE, and no second recheck.
-    expect(methods).toEqual(['PUT', 'GET', 'PROPFIND 1', 'PROPFIND 0']);
+    expect(methods).toEqual(['PUT', 'GET', 'PROPFIND 1', 'GET', 'GET', 'GET', 'PROPFIND 0']);
   });
 
   it.each([
@@ -200,7 +203,8 @@ describe('runBackup', () => {
           files.set(path, await request.arrayBuffer());
           return new Response(null, { status: 201 });
         }
-        if (request.method === 'GET') return new Response(files.get(path));
+        if (request.method === 'GET')
+          return new Response(files.get(path) ?? [...files.values()][0]);
         if (request.method === 'DELETE') return new Response(null, { status: 204 });
         if (request.headers.get('Depth') === '0')
           return new Response(`<multistatus xmlns="DAV:">${row(path, '')}</multistatus>`, {
@@ -221,7 +225,7 @@ describe('runBackup', () => {
         hash: expect.any(String),
         error: 'Retention failed: WebDAV listing could not be read',
       });
-      expect(methods).toEqual(['PUT', 'GET', 'PROPFIND 1', 'PROPFIND 0']);
+      expect(methods).toEqual(['PUT', 'GET', 'PROPFIND 1', 'GET', 'GET', 'PROPFIND 0']);
     },
   );
 
@@ -243,7 +247,7 @@ describe('runBackup', () => {
         files.set(path, await request.arrayBuffer());
         return new Response(null, { status: 201 });
       }
-      if (request.method === 'GET') return new Response(files.get(path));
+      if (request.method === 'GET') return new Response(files.get(path) ?? [...files.values()][0]);
       if (request.method === 'DELETE')
         return new Response(null, { status: 307, headers: { Location: '/Elsewhere/x' } });
       if (request.headers.get('Depth') === '0')
@@ -266,7 +270,15 @@ describe('runBackup', () => {
       hash: expect.any(String),
       error: expect.stringMatching(/^Retention failed: .*redirect/),
     });
-    expect(sent).toEqual(['PUT', 'GET', 'PROPFIND 1', 'PROPFIND 0 manual', 'DELETE  manual']);
+    expect(sent).toEqual([
+      'PUT',
+      'GET',
+      'PROPFIND 1',
+      'GET',
+      'GET',
+      'PROPFIND 0 manual',
+      'DELETE  manual',
+    ]);
   });
 
   it('uploads and verifies OxiCloud backups without automatic retention', async () => {

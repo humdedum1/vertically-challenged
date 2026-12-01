@@ -245,15 +245,20 @@ const remote = $derived(cfg.target !== 'downloads');
         {#if cfg.target === 'oxicloud'}
           Old copies stay on the server until you delete them.
         {:else if cfg.target === 'webdav'}
-          After a successful backup, this device’s copies beyond the number to keep may be deleted
-          from that folder. Cleanup first downloads and checks the kept copies, and only touches
-          files this device made; other devices’ backups and older unlabelled ones stay. Each deletion needs proof that the item is
-          exactly that file, and a strong <span class="nowrap">ETag</span>; without them cleanup
-          stops with a warning and the copies stay. The server must also enforce
+          After a successful backup, cleanup downloads every copy whose name carries this
+          device’s id and deletes only the oldest of those it could fully read with the current
+          passphrase, beyond the number to keep. Copies it can’t read, including ones made with an
+          earlier passphrase, stay until you remove them by hand; if too few can be read, none are
+          deleted and a warning shows. Each deletion needs proof that the item is exactly that
+          file, and a strong <span class="nowrap">ETag</span>; without them cleanup stops with a
+          warning, though deletions already made stay made. The server must also enforce
           <span class="nowrap">If-Match</span>, as noted above.
         {:else}
-          After the kept copies are downloaded and checked, this device’s older copies are
-          deleted from that folder. Other devices’ backups and older unlabelled ones stay.
+          After a successful backup, cleanup downloads every copy whose name carries this
+          device’s id and deletes only the oldest of those it could fully read with the current
+          passphrase, beyond the number to keep. Copies it can’t read, including ones made with an
+          earlier passphrase, stay until you remove them by hand; if too few can be read, none are
+          deleted and a warning shows.
         {/if}
         Without a passphrase the server can read every saved URL.
       {:else}

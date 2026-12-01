@@ -67,7 +67,8 @@ describe('expired runs', () => {
       const n = new URL(String(url)).pathname.split('/').at(-1) ?? '';
       methods.push(init?.method ?? '');
       if (init?.method === 'PUT') files.set(n, init.body as BodyInit);
-      if (init?.method === 'GET') return new Response(files.get(n));
+      if (init?.method === 'GET')
+        return new Response(files.get(n === name ? ([...files.keys()][1] ?? n) : n)); // the old copy reads as a real backup
       if (init?.method !== 'PROPFIND') return new Response(null, { status: 204 });
       if (new Headers(init.headers).get('Depth') === '1')
         return multi([...files.keys()].map((f) => row(`/B/${f}`, '<resourcetype/>')).join(''));

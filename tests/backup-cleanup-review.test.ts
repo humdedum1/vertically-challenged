@@ -243,8 +243,8 @@ it('cleanup never reads or deletes another device, and keeps copies under anothe
   expect(deleted).toEqual([]);
   input.second = 1;
   await runBackup(deps, true);
-  // Now two copies under the current passphrase are verified; only this device's older ones go.
-  expect(deleted.sort()).toEqual([oldKey, oldest].sort());
+  // Now two copies under the current passphrase are verified; only the oldest decoded one goes.
+  expect(deleted).toEqual([oldest]); // the old-passphrase copy stays until removed by hand
   expect(files.has(other) && files.has(legacy)).toBe(true);
 });
 

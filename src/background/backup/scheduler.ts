@@ -371,29 +371,42 @@ async function runOne(
           // Only files this device certainly made: names without its stable id are left alone.
           const own = /-([a-z0-9]{10})$/.exec(device)?.[1];
           if (!get || !list || !target.delete || !own) return;
-          const usable = async (n: string) => {
+          // When the decoded copy was made, or undefined if it does not fully decode with the current
+          // passphrase (partial, damaged, old passphrase): such copies never count and never go.
+          const created = async (n: string) => {
             try {
-              return parseFullBackup(await decode(await get(n, signal), cfg.passphrase), () => true)
-                .ok;
+              const raw = await decode(await get(n, signal), cfg.passphrase);
+              const at = Date.parse((raw as { createdAt?: string }).createdAt ?? '');
+              return parseFullBackup(raw, () => true).ok && !Number.isNaN(at) ? at : undefined;
             } catch {
               signal.throwIfAborted();
-              return false;
+              return undefined;
             }
           };
           const keep = Math.max(1, cfg.keep);
-          const doomed: string[] = [];
-          let verified = 0;
-          // Newest first. Only copies older than `keep` read-back copies may go; a copy that fails
-          // to read or decode (partial, other passphrase) is kept and does not count.
-          const mine = (await list(signal)).filter((n) => deviceIdOf(n) === own);
-          for (const n of mine.sort().reverse()) {
-            if (verified >= keep) doomed.push(n);
-            else if (n === name || (await usable(n))) verified++;
+          // Every distinct name of this device is read; only copies just decoded are ever deleted.
+          const verified: { n: string; at: number }[] = [];
+          let unread = 0;
+          for (const n of new Set(await list(signal))) {
+            if (deviceIdOf(n) !== own) continue;
+            const at = await created(n);
+            if (at === undefined) unread++;
+            else verified.push({ n, at });
           }
-          for (const old of doomed) {
+          // Newest first by when each copy was made, not by its name.
+          verified.sort((x, y) => y.at - x.at || (x.n < y.n ? 1 : -1));
+          // Too few readable copies is only news when some could not be read.
+          if (verified.length < keep && unread)
+            throw new Error(
+              `only ${verified.length} of ${keep} copies could be read back, so none were removed`,
+            );
+          if (verified.some((v) => v.at > now.getTime()))
+            throw new Error(
+              'a copy is dated after this run (clock moved back?), so none were removed',
+            );
+          for (const { n } of verified.slice(keep)) {
             signal.throwIfAborted();
-            // The clock may have moved back: the copy just verified is never an old one.
-            if (old !== name) await target.delete(old, signal);
+            if (n !== name) await target.delete(n, signal);
           }
         });
         return status;

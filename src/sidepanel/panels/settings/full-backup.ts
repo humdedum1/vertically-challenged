@@ -93,13 +93,15 @@ async function remoteTarget(
 let listed: { cfg: BackupConfig; t: BackupTarget } | undefined;
 
 /** Backup file names on the configured server, newest first. `unchanged`: is `cfg` still saved? */
+/** `warn` hears why the names may be incomplete. */
 export async function listRemoteBackups(
   cfg: BackupConfig,
   unchanged = () => true,
+  warn?: (message: string) => void,
 ): Promise<string[]> {
   const t = await remoteTarget(cfg, unchanged);
   listed = { cfg, t };
-  return (await t.list())
+  return (await t.list(warn))
     .filter((n) => BACKUP_FILE.test(n))
     .sort()
     .reverse();

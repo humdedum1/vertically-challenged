@@ -143,7 +143,8 @@ it('follows S3 continuation tokens past the first 1,000 keys', async () => {
   expect(fetcher).toHaveBeenCalledTimes(3);
 });
 
-it('stops at the S3 page limit with a clear message', async () => {
+// Round 11: a repeated token or a cut-short listing keeps the backups already listed, with a warning.
+it('stops at a repeated S3 continuation token and keeps the listed names', async () => {
   const fetcher = vi.fn<typeof fetch>(
     async () =>
       new Response(
@@ -152,11 +153,13 @@ it('stops at the S3 page limit with a clear message', async () => {
           '<Contents><Key>profile/a.vcb</Key></Contents></ListBucketResult>',
       ),
   );
-  await expect(s3Target(s3, fetcher).list?.()).rejects.toThrow(/too many/);
-  expect(fetcher).toHaveBeenCalledTimes(100);
+  const warn = vi.fn();
+  expect(await s3Target(s3, fetcher).list?.(warn)).toEqual(['a.vcb', 'a.vcb']);
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete.*repeated/));
+  expect(fetcher).toHaveBeenCalledTimes(2);
 });
 
-it('refuses a truncated S3 listing without a continuation token', async () => {
+it('warns about a truncated S3 listing without a continuation token', async () => {
   const fetcher = vi.fn<typeof fetch>(
     async () =>
       new Response(
@@ -164,5 +167,7 @@ it('refuses a truncated S3 listing without a continuation token', async () => {
           '<Contents><Key>profile/a.vcb</Key></Contents></ListBucketResult>',
       ),
   );
-  await expect(s3Target(s3, fetcher).list?.()).rejects.toThrow(/cut short/);
+  const warn = vi.fn();
+  expect(await s3Target(s3, fetcher).list?.(warn)).toEqual(['a.vcb']);
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete.*cut short/));
 });

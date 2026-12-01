@@ -7,7 +7,8 @@ import { davResources } from './webdav-properties';
 export interface BackupTarget {
   put(name: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
   /** Names worth trying to restore. Nothing deletes from a target: every copy stays. */
-  list?(): Promise<string[]>;
+  /** `warn` hears why a listing that still returned names may be incomplete. */
+  list?(warn?: (message: string) => void): Promise<string[]>;
   /** Reads one backup back: the check after an upload, and restoring from the server. */
   get?(name: string, signal?: AbortSignal): Promise<Uint8Array>;
 }
@@ -51,13 +52,13 @@ async function ok(res: Response, what: string): Promise<Response> {
   if (!res.ok) throw new Error(`${what} failed (HTTP ${res.status})`);
   return res;
 }
+const NAMED: Record<string, string> = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' };
 const unxml = (s: string): string =>
-  s
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&');
+  s.replace(/&(?:#x([\da-fA-F]+)|#(\d+)|(lt|gt|quot|apos|amp));/g, (m, hex, dec, name) => {
+    if (name) return NAMED[name] ?? m;
+    const code = hex ? Number.parseInt(hex, 16) : Number(dec);
+    return code <= 0x10ffff ? String.fromCodePoint(code) : m;
+  });
 
 const basicAuth = ({ user, password }: Pick<WebDavConfig, 'user' | 'password'>) => {
   const cred = new TextEncoder().encode(`${user}:${password}`);
@@ -128,7 +129,32 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     };
     const resources = (await propfind(follow, base, auth, '1', 'WebDAV listing')) ?? [];
     const folder = new URL(`${at}/`);
-    const parent = davPath(folder.href, folder)?.slice(0, -1);
+    let parent = davPath(folder.href, folder)?.slice(0, -1);
+    const pathOf = (href: string) => {
+      const p = davPath(href, folder);
+      return p?.at(-1) === '' ? p.slice(0, -1) : p;
+    };
+    // An alias may answer with its canonical folder's hrefs and no redirect (dev listed them).
+    // Accept one same-origin collection that holds every other href and a backup; reads still use
+    // the alias, so they stay under the configured folder.
+    if (
+      parent &&
+      !resources.some((r) => samePath(pathOf(r.href) ?? [], parent ?? [])) &&
+      resources.some((r) => BACKUP_FILE.test(pathOf(r.href)?.at(-1) ?? ''))
+    ) {
+      const selves = resources.flatMap((r) => {
+        const self = davPath(r.href, folder)?.at(-1) === '' ? pathOf(r.href) : undefined;
+        const holdsAll =
+          self &&
+          (r.collection || r.untyped) &&
+          resources.every((o) => {
+            const p = pathOf(o.href);
+            return p && (o === r || samePath(p.slice(0, -1), self));
+          });
+        return holdsAll ? [self] : [];
+      });
+      if (selves.length === 1) parent = selves[0];
+    }
     const candidates = new Map<string, boolean>();
     let folderSeen = false;
     let incomplete = false;
@@ -298,6 +324,9 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
   });
 }
 
+/** Time limit for each S3 listing page after the first. */
+export const S3_PAGE_MS = 20_000;
+
 export function s3Target(
   c: S3Config,
   fetcher: Fetch = fetch,
@@ -340,31 +369,50 @@ export function s3Target(
       if (/[?#]/.test(root)) throw new Error('Enter an S3 endpoint address without ? or #');
       await ok(await send('PUT', objectUrl(name), signal, bytes), 'S3 upload');
     },
-    async list() {
+    async list(warn) {
       const names: string[] = [];
-      let token: string | undefined;
-      // 100 pages of up to 1,000 keys each; backups are never deleted, so prefixes keep growing.
-      for (let page = 0; page < 100; page++) {
-        const url = new URL(`${root}/`);
-        url.searchParams.set('list-type', '2');
-        url.searchParams.set('prefix', prefix);
-        if (token) url.searchParams.set('continuation-token', token);
-        const text = await (await ok(await send('GET', url), 'S3 listing')).text();
-        names.push(
-          ...[...text.matchAll(/<Key>([^<]+)<\/Key>/g)]
-            .map((m) => unxml(m[1] ?? ''))
-            .filter((k) => k.startsWith(prefix))
-            .map((k) => k.slice(prefix.length)),
+      const tokens = new Set<string>();
+      let pages = 0;
+      try {
+        // 100 pages of up to 1,000 keys each; backups are never deleted, so prefixes keep growing.
+        while (pages < 100) {
+          const url = new URL(`${root}/`);
+          url.searchParams.set('list-type', '2');
+          url.searchParams.set('prefix', prefix);
+          const token = [...tokens].at(-1);
+          if (token) url.searchParams.set('continuation-token', token);
+          // Earlier pages already offer backups, so a slow later page must not hold them back.
+          const signal = token ? AbortSignal.timeout(S3_PAGE_MS) : undefined;
+          const text = await (await ok(await send('GET', url, signal), 'S3 listing')).text();
+          pages++;
+          names.push(
+            ...[...text.matchAll(/<Key>([^<]+)<\/Key>/g)]
+              .map((m) => unxml(m[1] ?? ''))
+              .filter((k) => k.startsWith(prefix))
+              .map((k) => k.slice(prefix.length)),
+          );
+          if (!/<IsTruncated>\s*true\s*<\/IsTruncated>/.test(text)) return names;
+          const next = unxml(
+            /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(text)?.[1] ?? '',
+          );
+          if (!next) throw new Error('S3 listing was cut short without a continuation token');
+          if (tokens.has(next)) throw new Error('S3 listing repeated a continuation token');
+          tokens.add(next);
+        }
+        throw new Error(
+          'The S3 folder has too many files to list. Move older backups to another prefix',
         );
-        if (!/<IsTruncated>true<\/IsTruncated>/.test(text)) return names;
-        token = unxml(
-          /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(text)?.[1] ?? '',
-        );
-        if (!token) throw new Error('S3 listing was cut short without a continuation token');
+      } catch (err) {
+        if (!pages) throw err;
+        const why =
+          err instanceof DOMException && err.name === 'TimeoutError'
+            ? 'the S3 server took too long to list more files'
+            : err instanceof Error
+              ? err.message
+              : 'S3 listing failed';
+        warn?.(`This list may be incomplete: ${why}.`);
+        return names;
       }
-      throw new Error(
-        'The S3 folder has too many files to list. Move older backups to another prefix.',
-      );
     },
     async get(name, signal) {
       const res = await ok(await send('GET', objectUrl(name), signal), 'S3 download');

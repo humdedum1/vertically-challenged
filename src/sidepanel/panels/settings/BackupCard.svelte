@@ -97,9 +97,15 @@ async function showRemote(): Promise<void> {
   clear();
   remoteBusy = true;
   try {
-    const names = await listRemoteBackups(cfg, () => cfg === saved);
+    const notes: string[] = [];
+    const names = await listRemoteBackups(
+      cfg,
+      () => cfg === saved,
+      (w) => notes.push(w),
+    );
     if (cfg !== saved) throw new Error('The backup settings changed; list the backups again');
     remoteNames = names;
+    warnings = notes;
     if (!remoteNames.length) status = 'No backups found on the server yet.';
   } catch (err) {
     remoteNames = null;

@@ -173,14 +173,14 @@ export function dropboxTarget(c: DropboxConfig, fetcher: Fetch = fetch): BackupT
       // parent_rev makes Dropbox refuse the delete if the file changed since cleanup read it.
       await rpc('/2/files/delete_v2', { path: `/${name}`, parent_rev: version }, signal);
     },
-    async read(name, signal) {
+    async read(name, signal, count) {
       const res = await download(name, signal);
       let rev: unknown;
       try {
         rev = JSON.parse(res.headers.get('Dropbox-API-Result') ?? '').rev;
       } catch {}
       const version = typeof rev === 'string' && rev && !res.redirected ? rev : undefined;
-      return { version, bytes: await readBody(res) };
+      return { version, bytes: await readBody(res, count) };
     },
     get: async (name, signal) => readBody(await download(name, signal)),
   };

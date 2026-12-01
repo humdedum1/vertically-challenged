@@ -1,5 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { CONFIG_KEY, parseConfig, runBackup } from '../src/background/backup/scheduler';
+import {
+  CONFIG_KEY,
+  parseConfig,
+  runBackup,
+  STATUS_KEY,
+  targetKey,
+} from '../src/background/backup/scheduler';
 import { decode, encode } from '../src/backup/codec';
 import { dropboxTarget } from '../src/backup/dropbox';
 import { backupName } from '../src/backup/retention';
@@ -35,8 +41,15 @@ const multi = (...rows: string[]) =>
     headers: { 'Content-Type': 'application/xml' },
   });
 
-function run(target: BackupTarget, config: unknown, day = 4) {
-  const state: Record<string, unknown> = { [CONFIG_KEY]: config };
+// Round 5: only names this profile recorded uploading (`own`) can be deleted.
+const recorded = (config: unknown, names: string[]) => ({
+  [STATUS_KEY]: {
+    own: { to: targetKey(parseConfig(config)).replace(/^enc:/, ''), names },
+  },
+});
+
+function run(target: BackupTarget, config: unknown, day = 4, own: string[] = []) {
+  const state: Record<string, unknown> = { [CONFIG_KEY]: config, ...recorded(config, own) };
   return runBackup(
     {
       target: () => target,
@@ -119,7 +132,13 @@ it('a conditional WebDAV delete must protect the version whose bytes passed clea
       }
       case 'PROPFIND':
         return headers.get('Depth') === '1'
-          ? multi(...[...files.keys()].map((n) => row(`/alias/${n}`)))
+          ? multi(
+              row('/alias/').replace(
+                '<resourcetype/>',
+                '<resourcetype><collection/></resourcetype>',
+              ),
+              ...[...files.keys()].map((n) => row(`/alias/${n}`)),
+            )
           : file
             ? multi(row(path, file.etag))
             : new Response(null, { status: 404 });
@@ -132,12 +151,12 @@ it('a conditional WebDAV delete must protect the version whose bytes passed clea
         throw new Error('unexpected request');
     }
   });
-  const result = await run(target, {
-    target: 'webdav',
-    webdav: dav,
-    keep: 2,
-    passphrase: 'current',
-  });
+  const result = await run(
+    target,
+    { target: 'webdav', webdav: dav, keep: 2, passphrase: 'current' },
+    4,
+    [...files.keys()],
+  );
   expect(files.has(result.name ?? '')).toBe(true);
   expect(readOld).toBe(true);
   expect({ deletes, replacementPresent: files.get(old) === replacement }).toEqual({
@@ -191,7 +210,7 @@ it('truncated S3 cleanup cannot prune before ruling out future-dated copies', as
     }
     return body(files.get(name));
   });
-  const result = await run(target, { target: 's3', s3: config, keep: 1 }, 3);
+  const result = await run(target, { target: 's3', s3: config, keep: 1 }, 3, [past, future]);
   expect(files.has(result.name ?? '')).toBe(true);
   expect({
     deletes,
@@ -218,10 +237,9 @@ function remote() {
   return { target, files, deleted };
 }
 
-function profile(target: BackupTarget, name: string, keep = 1) {
-  const state: Record<string, unknown> = {
-    [CONFIG_KEY]: { interval: 'daily', keep, target: 'webdav' },
-  };
+function profile(target: BackupTarget, name: string, keep = 1, own: string[] = []) {
+  const config = { interval: 'daily', keep, target: 'webdav' };
+  const state: Record<string, unknown> = { [CONFIG_KEY]: config, ...recorded(config, own) };
   const clock = { day: 4, css: 'new', label: name };
   const deps = {
     target: () => target,
@@ -296,16 +314,30 @@ it('a rename with the same stable id still prunes the copy this profile recorded
 it('ordinary same-device cleanup prunes past keep', async () => {
   const { target, files, deleted } = remote();
   for (const d of [1, 2]) files.set(filename(d), await payload(d, `day ${d}`));
-  const result = await runBackup(profile(target, label).deps, true);
+  const result = await runBackup(profile(target, label, 1, [filename(1), filename(2)]).deps, true);
   expect(result.error).toBeUndefined();
   expect(deleted.sort()).toEqual([filename(1), filename(2)]);
   expect(files.size).toBe(1);
 });
 
+it('ordinary runs from an empty status record their copies and prune past keep', async () => {
+  const { target, files, deleted } = remote();
+  const p = profile(target, label, 2);
+  const names: string[] = [];
+  for (const d of [1, 2, 3, 4]) {
+    p.clock.day = d;
+    const r = await runBackup(p.deps, true);
+    expect(r.error).toBeUndefined();
+    names.push(r.name ?? '');
+  }
+  expect(deleted).toEqual([names[0], names[1]]);
+  expect([...files.keys()].sort()).toEqual(names.slice(2).sort());
+});
+
 it('over the automatic cleanup read budget, deletes nothing and warns', async () => {
   const { target, files, deleted } = remote();
   for (let d = 1; d <= 8; d++) files.set(filename(d), await payload(d, `day ${d}`));
-  const result = await runBackup(profile(target, label).deps, true);
+  const result = await runBackup(profile(target, label, 1, [...files.keys()]).deps, true);
   expect(deleted).toEqual([]);
   expect(result.error).toMatch(/^Retention failed: too many or too large copies/);
 });
@@ -314,7 +346,9 @@ it('keeps a copy and warns when the server gives no revision for it', async () =
   const { target, files, deleted } = remote();
   files.set(filename(1), await payload(1, 'day 1'));
   const result = await runBackup(
-    profile({ ...target, read: async (n) => ({ bytes: await target.get(n) }) }, label).deps,
+    profile({ ...target, read: async (n) => ({ bytes: await target.get(n) }) }, label, 1, [
+      filename(1),
+    ]).deps,
     true,
   );
   expect(deleted).toEqual([]);
@@ -323,13 +357,25 @@ it('keeps a copy and warns when the server gives no revision for it', async () =
 
 it('S3 and Dropbox delete only the revision cleanup read', async () => {
   const sent: { url: string; init?: RequestInit }[] = [];
-  const s3 = s3Target(
-    { endpoint: origin, bucket: 'b', region: 'x', prefix: '', accessKey: 'a', secretKey: 's' },
-    async (url, init) => {
-      sent.push({ url: String(url), init });
-      return new Response(new Uint8Array([1]), { headers: { ETag: '"r1"' } });
-    },
+  const s3Config = {
+    endpoint: 'https://s3.us-east-1.amazonaws.com',
+    bucket: 'b',
+    region: 'x',
+    prefix: '',
+    accessKey: 'a',
+    secretKey: 's',
+  };
+  // Another S3-compatible provider is not known to honour If-Match on DELETE: nothing is sent.
+  const other = s3Target({ ...s3Config, endpoint: origin }, async () => {
+    throw new Error('unexpected request');
+  });
+  await expect(other.delete?.('x.vcb', undefined, '"r1"')).rejects.toThrow(
+    'not known to enforce If-Match',
   );
+  const s3 = s3Target(s3Config, async (url, init) => {
+    sent.push({ url: String(url), init });
+    return new Response(new Uint8Array([1]), { headers: { ETag: '"r1"' } });
+  });
   expect((await s3.read?.('x.vcb'))?.version).toBe('"r1"');
   await s3.delete?.('x.vcb', undefined, '"r1"');
   const del = new Headers(sent.at(-1)?.init?.headers);

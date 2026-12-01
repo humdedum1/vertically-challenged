@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { downloadsTarget } from '../src/background/backup/downloads';
-import { type BackupStatus, CONFIG_KEY, runBackup } from '../src/background/backup/scheduler';
+import {
+  type BackupStatus,
+  CONFIG_KEY,
+  runBackup,
+  STATUS_KEY,
+} from '../src/background/backup/scheduler';
 import { decode } from '../src/backup/codec';
 import { dropboxTarget } from '../src/backup/dropbox';
 import { type BackupTarget, oxicloudTarget, s3Target, webdavTarget } from '../src/backup/targets';
@@ -24,8 +29,12 @@ const row = (href: string, props: string) =>
   `<response><href>${href}</href><propstat><prop>${props}</prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
 const proof = (n: string) => multi(row(`/B/${n}`, '<resourcetype/><getetag>"1"</getetag>'));
 
-function setup(t: BackupTarget, keep = 1) {
-  const data: Record<string, unknown> = { [CONFIG_KEY]: { interval: 'daily', keep } };
+/** `own`: names this profile recorded uploading (only those can be deleted). */
+function setup(t: BackupTarget, keep = 1, own?: string[]) {
+  const data: Record<string, unknown> = {
+    [CONFIG_KEY]: { interval: 'daily', keep },
+    ...(own && { [STATUS_KEY]: { own: { to: 'downloads', names: own } } }),
+  };
   const content = { css: 'first' };
   const deps = {
     storage: {
@@ -74,12 +83,15 @@ describe('expired runs', () => {
         });
       if (init?.method !== 'PROPFIND') return new Response(null, { status: 204 });
       if (new Headers(init.headers).get('Depth') === '1')
-        return multi([...files.keys()].map((f) => row(`/B/${f}`, '<resourcetype/>')).join(''));
+        return multi(
+          row('/B/', '<resourcetype><collection/></resourcetype>') +
+            [...files.keys()].map((f) => row(`/B/${f}`, '<resourcetype/>')).join(''),
+        );
       reached.resolve();
       await resume.promise;
       return proof(n);
     });
-    const { deps } = setup(t);
+    const { deps } = setup(t, 1, [name]);
     const run = runBackup(deps);
     await reached.promise;
     await vi.advanceTimersByTimeAsync(LIMIT);
@@ -184,7 +196,7 @@ describe('targets send nothing after the deadline aborts them', () => {
     const f = vi.fn();
     const t = s3Target(
       {
-        endpoint: 'https://s3.invalid',
+        endpoint: 'https://s3.us-east-1.amazonaws.com',
         region: 'x',
         bucket: 'b',
         prefix: '',
@@ -201,8 +213,11 @@ describe('targets send nothing after the deadline aborts them', () => {
       t.get?.(name, stop.signal),
       t.list?.(stop.signal),
     ];
+    // Every rejection is handled before the abort, so none can surface as unhandled.
+    const settled = Promise.allSettled(calls);
     stop.abort(abort);
-    for (const c of calls) await expect(c).rejects.toThrow('late');
+    for (const r of await settled)
+      expect(r).toMatchObject({ status: 'rejected', reason: { message: 'late' } });
     expect(f).not.toHaveBeenCalled();
   });
 

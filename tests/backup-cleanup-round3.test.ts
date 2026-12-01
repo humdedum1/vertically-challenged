@@ -51,9 +51,13 @@ function remote() {
   return { target, files, getNames, deleted };
 }
 
-function device(target: BackupTarget, name = label, keep = 2) {
+/** `own`: names this profile recorded uploading (round 5: only those can be deleted). */
+function device(target: BackupTarget, name = label, keep = 2, own?: string[]) {
   const config = { interval: 'daily', keep, target: 'webdav', passphrase: '' };
-  const state: Record<string, unknown> = { [CONFIG_KEY]: config };
+  const state: Record<string, unknown> = {
+    [CONFIG_KEY]: config,
+    ...(own && { [STATUS_KEY]: { own: { to: 'webdav:', names: own } } }),
+  };
   const clock = { day: 4, css: 'new', label: name };
   const deps = {
     target: () => target,
@@ -80,7 +84,7 @@ it('preserves an older usable file under the previous passphrase and a partial f
   expect(await decode(files.get(oldKey)!, 'previous')).toMatchObject({
     customCss: 'only with previous passphrase',
   });
-  const profile = device(target);
+  const profile = device(target, label, 2, [oldKey, partial, recent]);
   profile.config.passphrase = 'current';
   const run = await runBackup(profile.deps, true);
   expect(await decode(files.get(run.name!)!, 'current')).toMatchObject({ customCss: 'new' });
@@ -168,7 +172,7 @@ it('cleanup verification that outlives its deadline does not delete and keeps ve
     }
     return read(name);
   };
-  const profile = device(target);
+  const profile = device(target, label, 2, [older, delayed]);
   const pending = runBackup(profile.deps, true);
   await reached.promise;
   await vi.advanceTimersByTimeAsync(10 * 60_000);

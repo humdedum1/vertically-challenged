@@ -113,8 +113,9 @@ export async function openRemoteBackup(
 ): Promise<Opened> {
   if (!BACKUP_FILE.test(name)) return { ok: false, error: 'Not a backup file name' };
   const fresh = await remoteTarget(cfg, unchanged);
-  // Same saved config object as the listing (a changed config is a new object): reuse its target.
-  const t = listed?.cfg === cfg ? (listed.t as typeof fresh) : fresh;
+  // Same saved config object as the listing (a changed config is a new object): reuse its target
+  // for the folder a WebDAV listing resolved. Dropbox gets a fresh one: its token may have expired.
+  const t = listed?.cfg === cfg && cfg.target !== 'dropbox' ? (listed.t as typeof fresh) : fresh;
   return openFullBackupBytes(await t.get(name), passphrase);
 }
 

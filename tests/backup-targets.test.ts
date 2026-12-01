@@ -273,7 +273,7 @@ describe('webdav', () => {
     const { f, calls } = fake((c) =>
       c.headers.Depth === '0' || c.method === 'DELETE'
         ? response(c)
-        : multistatus(davEntry(href, fileType)),
+        : multistatus(davEntry('/dav/Backups/', folderType), davEntry(href, fileType)),
     );
     return { t: webdavTarget(cfg, f), calls };
   };
@@ -435,7 +435,11 @@ describe('webdav', () => {
     const { f, calls } = fake((c) =>
       c.method === 'DELETE'
         ? new Response(null, { status })
-        : multistatus(`<d:response><d:href>${at}</d:href>${fileProps}</d:response>`),
+        : multistatus(
+            // Cleanup lists only a Depth 1 answer that includes the folder's own row.
+            ...(c.headers.Depth === '1' ? [davEntry(new URL(folderUrl).pathname, folderType)] : []),
+            `<d:response><d:href>${at}</d:href>${fileProps}</d:response>`,
+          ),
     );
     return { t: webdavTarget({ ...cfg, url: folderUrl }, f), calls };
   };
@@ -813,7 +817,7 @@ describe('webdav', () => {
 
   it.each(lexical)('keeps depth-one restore listings for %s', async (_label, text) => {
     const t = webdavTarget(cfg, fake(() => new Response(text, { status: 207 })).f);
-    await expect(t.list?.()).resolves.toEqual([name]);
+    await expect(t.listRestorable?.()).resolves.toEqual([name]);
   });
 
   // Encoding proof (XML 1.0 §4.3.3, RFC 7303 §3.2): bytes, media-type charset and declaration
@@ -889,7 +893,7 @@ describe('webdav', () => {
     'keeps depth-one restore listings with %s',
     async (_label, bytes, headers) => {
       const t = webdavTarget(cfg, fake(() => davXml(bytes, headers)).f);
-      await expect(t.list?.()).resolves.toEqual([name]);
+      await expect(t.listRestorable?.()).resolves.toEqual([name]);
     },
   );
 
@@ -914,7 +918,7 @@ describe('webdav', () => {
   });
 
   const listing = (prolog: string) =>
-    `<?xml version="1.0"?>${prolog}<d:multistatus xmlns:d="DAV:">${davEntry(sample, fileType)}</d:multistatus>`;
+    `<?xml version="1.0"?>${prolog}<d:multistatus xmlns:d="DAV:">${davEntry('/dav/Backups/', folderType)}${davEntry(sample, fileType)}</d:multistatus>`;
   it('ignores well-formed processing instructions', async () => {
     const xml = listing('<?xml-stylesheet type="text/xsl" href="dav.xsl"?>\n<?pi?>').replace(
       '</d:response>',
@@ -1159,10 +1163,26 @@ describe('s3', () => {
 
   it('lists keys under the prefix and strips it', async () => {
     const xml =
-      '<ListBucketResult><Key>vc/vc-backup-1.vcb</Key><Key>other/x</Key><Key>vc/a&amp;b.vcb</Key></ListBucketResult>';
+      '<ListBucketResult><IsTruncated>false</IsTruncated><Key>vc/vc-backup-1.vcb</Key><Key>other/x</Key><Key>vc/a&amp;b.vcb</Key></ListBucketResult>';
     const { calls, f } = fake(() => new Response(xml, { status: 200 }));
     expect(await s3Target(cfg, f, now).list?.()).toEqual(['vc-backup-1.vcb', 'a&b.vcb']);
     expect(calls[0]?.url).toContain('list-type=2&prefix=vc%2F');
+  });
+
+  // Cleanup needs positive proof of a complete page; restore still lists what it got.
+  it.each([
+    ['no IsTruncated', ''],
+    ['a prefixed IsTruncated true', '<s3:IsTruncated>true</s3:IsTruncated>'],
+    [
+      'a continuation token',
+      '<IsTruncated>false</IsTruncated><NextContinuationToken>n</NextContinuationToken>',
+    ],
+    ['two IsTruncated', '<IsTruncated>false</IsTruncated><IsTruncated>true</IsTruncated>'],
+  ])('refuses a cleanup listing with %s', async (_label, marker) => {
+    const xml = `<ListBucketResult>${marker}<Key>vc/vc-backup-1.vcb</Key></ListBucketResult>`;
+    const t = s3Target(cfg, fake(() => new Response(xml, { status: 200 })).f, now);
+    await expect(t.list?.()).rejects.toThrow('the S3 listing was incomplete');
+    expect(await t.listRestorable?.()).toEqual(['vc-backup-1.vcb']);
   });
 });
 

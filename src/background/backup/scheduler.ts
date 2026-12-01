@@ -1,6 +1,6 @@
-import { decode, encode } from '../../backup/codec';
+import { decode, encode, MAX_BACKUP_BYTES } from '../../backup/codec';
 import type { DropboxConfig } from '../../backup/dropbox';
-import { backupName, deviceIdOf, labelOf } from '../../backup/retention';
+import { backupName, deviceIdOf } from '../../backup/retention';
 import { buildFullBackup, type FullParts, parseFullBackup } from '../../backup/snapshot';
 import {
   type BackupTarget,
@@ -50,6 +50,12 @@ export interface BackupStatus {
   checkedAt?: number;
   /** Where the last good backup went (see targetKey), so a new target gets its first copy. */
   to?: string;
+  /**
+   * Names this profile uploaded (or started uploading) to the destination `to` names (see
+   * rawTargetKey), not yet seen gone. Only these copies are ever deleted. Optional: a status
+   * without it loads as is, and then only `name` counts, when `to` is this destination.
+   */
+  own?: { to: string; names: string[] };
 }
 export interface StorageLike {
   get(key: string): Promise<Record<string, unknown>>;
@@ -204,6 +210,16 @@ function rawTargetKey(c: BackupConfig): string {
           : 'downloads';
 }
 
+/** Copies this profile recorded uploading to the destination `c` names, before this run. */
+function ownedBefore(prev: BackupStatus, c: BackupConfig): string[] {
+  const here = rawTargetKey(c);
+  if (prev.own)
+    return prev.own.to === here && Array.isArray(prev.own.names)
+      ? prev.own.names.filter((n) => typeof n === 'string')
+      : [];
+  return prev.name && prev.to?.replace(/^enc:/, '') === here ? [prev.name] : [];
+}
+
 /** What the browser must grant before this config can back up; throws on incomplete input. */
 export function requiredAccess(
   c: BackupConfig,
@@ -330,7 +346,7 @@ async function runOne(
 ): Promise<BackupStatus> {
   const now = (deps.now ?? (() => new Date()))();
   const stored = await deps.storage.get(STATUS_KEY);
-  const prev = (stored[STATUS_KEY] ?? {}) as BackupStatus;
+  let prev = (stored[STATUS_KEY] ?? {}) as BackupStatus;
   let status: BackupStatus;
   try {
     const cfg = parseConfig((await deps.storage.get(CONFIG_KEY))[CONFIG_KEY]);
@@ -355,6 +371,14 @@ async function runOne(
       used.add(second());
       // The second alone is not unique: a dead worker's upload may still land in it.
       const name = backupName(new Date(at), device, crypto.randomUUID().slice(0, 8));
+      // Recorded before the upload: a copy that lands although this run then fails is still ours.
+      // shortcut: capped at 500 names; each complete cleanup listing drops the names that are gone.
+      let own = {
+        to: rawTargetKey(cfg),
+        names: [...ownedBefore(prev, cfg).filter((n) => n !== name), name].slice(-500),
+      };
+      prev = { ...prev, own };
+      await deps.storage.set({ [STATUS_KEY]: prev });
       await withinLimit(async (signal) => {
         await target.put(name, bytes, signal);
         signal.throwIfAborted();
@@ -366,26 +390,27 @@ async function runOne(
         )
           throw new Error('The uploaded backup did not match what was sent; check the server');
       });
-      status = { at: now.getTime(), checkedAt: now.getTime(), name, hash, to };
+      status = { at: now.getTime(), checkedAt: now.getTime(), name, hash, to, own };
       // Recorded before cleanup, which can stall or be interrupted.
       await deps.storage.set({ [STATUS_KEY]: status });
       try {
         await withinLimit(async (signal) => {
           const { read, list } = target;
-          // Only files this device certainly made: names without its stable id are left alone.
-          const own = /-([a-z0-9]{10})$/.exec(device)?.[1];
-          if (!read || !list || !target.delete || !own) return;
-          // The id alone is not proof (a copied profile shares it; an old cut label can end in
-          // it): only this exact label, or the copy this profile last recorded, may be deleted.
-          const mine = labelOf(name);
-          const owned = (n: string) => labelOf(n) === mine || n === prev.name;
+          if (!read || !list || !target.delete) return;
+          // A label or id proves nothing (a copied profile, a clone with the same label, or an old
+          // name cut to 30 characters can match another device's): only copies this profile
+          // recorded uploading here may go. Other copies with this device's id stay, with a warning.
+          const mine = new Set(own.names);
+          const id = /-([a-z0-9]{10})$/.exec(device)?.[1];
           let spent = 0;
+          const count = (bytes: number) => {
+            spent += bytes;
+          };
           // When the decoded copy was made, or undefined if it does not fully decode with the current
           // passphrase (partial, damaged, old passphrase): such copies never count and never go.
           const created = async (n: string) => {
             try {
-              const { bytes, version } = await read(n, signal);
-              spent += bytes.length;
+              const { bytes, version } = await read(n, signal, count);
               const raw = await decode(bytes, cfg.passphrase);
               const at = Date.parse((raw as { createdAt?: string }).createdAt ?? '');
               return parseFullBackup(raw, () => true).ok && !Number.isNaN(at)
@@ -397,19 +422,26 @@ async function runOne(
             }
           };
           const keep = Math.max(1, cfg.keep);
-          // Every distinct name of this device is read; only copies just decoded are ever deleted.
+          // Every recorded name is read; only copies just decoded are ever deleted.
           const verified: { n: string; at: number; version?: string }[] = [];
           let unread = 0;
           let unsure = 0;
           let reads = 0;
-          for (const n of new Set(await list(signal))) {
-            if (deviceIdOf(n) !== own) continue;
-            if (!owned(n)) {
-              unsure++;
+          const listed = new Set(await list(signal));
+          // The listing is complete (list throws otherwise), so a recorded name missing from it is gone.
+          const gone = (n: string) => n !== name && !listed.has(n);
+          own = { ...own, names: own.names.filter((n) => !gone(n)) };
+          for (const n of listed) {
+            if (!mine.has(n)) {
+              if (id && deviceIdOf(n) === id) unsure++;
               continue;
             }
-            // Automatic cleanup has its own budget; past it nothing is removed this run.
-            if (++reads > keep + CLEANUP_EXTRA_READS || spent > CLEANUP_MAX_BYTES)
+            // Automatic cleanup has its own budget, and a read starts only if a whole backup still
+            // fits it; past it nothing is removed this run.
+            if (
+              ++reads > keep + CLEANUP_EXTRA_READS ||
+              spent + MAX_BACKUP_BYTES > CLEANUP_MAX_BYTES
+            )
               throw new Error('too many or too large copies to check, so none were removed');
             const got = await created(n);
             if (got === undefined) unread++;
@@ -419,7 +451,6 @@ async function runOne(
             throw new Error('too many or too large copies to check, so none were removed');
           // Newest first by when each copy was made, not by its name.
           verified.sort((x, y) => y.at - x.at || (x.n < y.n ? 1 : -1));
-          // Too few readable copies is only news when some could not be read.
           if (verified.length < keep && unread)
             throw new Error(
               `only ${verified.length} of ${keep} copies could be read back, so none were removed`,
@@ -432,20 +463,31 @@ async function runOne(
           for (const { n, version } of verified.slice(keep)) {
             signal.throwIfAborted();
             if (n === name) continue;
-            if (version) await target.delete(n, signal, version);
-            else kept++;
+            if (!version) {
+              kept++;
+              continue;
+            }
+            await target.delete(n, signal, version);
+            own = { ...own, names: own.names.filter((o) => o !== n) };
           }
+          const notes: string[] = [];
           if (kept)
-            throw new Error(`${kept} old copies were kept: the server gave no revision to check`);
-          if (unsure)
-            throw new Error(
-              `${unsure} copies with this device's id but another name were kept; remove them by hand if they are yours`,
+            notes.push(`${kept} old copies were kept: the server gave no revision to check`);
+          if (unread)
+            notes.push(
+              `${unread} copies could not be read with the current passphrase and were kept`,
             );
+          if (unsure)
+            notes.push(
+              `${unsure} copies with this device's id that this profile did not record making were kept; remove them by hand if they are yours`,
+            );
+          if (notes.length) throw new Error(notes.join('; '));
         });
-        return status;
+        status = { ...status, own };
       } catch (err) {
         status = {
           ...status,
+          own,
           error: RETENTION_ERROR_PREFIX + (err instanceof Error ? err.message : 'Unknown error'),
         };
       }

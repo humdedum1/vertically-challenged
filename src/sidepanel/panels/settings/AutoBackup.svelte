@@ -227,6 +227,12 @@ const remote = $derived(cfg.target !== 'downloads');
         it can delete a changed or replaced item without warning. For OxiCloud, choose the OxiCloud
         target and remove old copies yourself.
       </p>
+    {:else if cfg.target === 's3'}
+      <p class="hint">
+        Old copies are deleted automatically only on Amazon S3 (an amazonaws.com endpoint), which
+        enforces <span class="nowrap">If-Match</span> on DELETE. Other S3-compatible services keep
+        every copy and show a warning; remove old copies there yourself.
+      </p>
     {/if}
   {/if}
 
@@ -245,23 +251,23 @@ const remote = $derived(cfg.target !== 'downloads');
         {#if cfg.target === 'oxicloud'}
           Old copies stay on the server until you delete them.
         {:else if cfg.target === 'webdav'}
-          After a successful backup, cleanup downloads this device’s copies (same name and id, or
-          the copy it last made) and deletes only the oldest of those it could fully read with the
-          current passphrase, beyond the number to keep. Copies it can’t read or can’t prove are
-          this device’s (an earlier passphrase, another name with the same id, such as a copied
-          profile) stay until you remove them by hand, with a warning. Nothing is deleted when the
-          listing is incomplete, a copy is dated after the run, or there are too many or too large
-          copies to check. Each deletion needs the strong <span class="nowrap">ETag</span> the
+          After a successful backup, cleanup downloads the copies this browser profile recorded
+          uploading to this folder and deletes only the oldest of those it could fully read with
+          the current passphrase, beyond the number to keep. Copies it can’t read (an earlier
+          passphrase, a partial upload) or did not record making (older copies, another device or
+          a copied profile with the same name) stay until you remove them by hand, with a warning.
+          Nothing is deleted when the listing is incomplete, a copy is dated after the run, or
+          there are too many or too large copies to check. Each deletion needs the strong <span class="nowrap">ETag</span> the
           download returned, unchanged and with no redirect; otherwise the copy stays and a
           warning shows, though deletions already made stay made. The server must also enforce
           <span class="nowrap">If-Match</span>, as noted above.
         {:else}
-          After a successful backup, cleanup downloads this device’s copies (same name and id, or
-          the copy it last made) and deletes only the oldest of those it could fully read with the
-          current passphrase, beyond the number to keep, and only if each is still the revision it
-          read. Copies it can’t read or can’t prove are this device’s (an earlier passphrase,
-          another name with the same id, such as a copied profile) stay until you remove them by
-          hand, with a warning. Nothing is deleted when the listing is incomplete (S3 checks one
+          After a successful backup, cleanup downloads the copies this browser profile recorded
+          uploading there and deletes only the oldest of those it could fully read with the current
+          passphrase, beyond the number to keep, and only if each is still the revision it read.
+          Copies it can’t read (an earlier passphrase, a partial upload) or did not record making
+          (older copies, another device or a copied profile with the same name) stay until you
+          remove them by hand, with a warning. Nothing is deleted when the listing is incomplete (S3 checks one
           page of up to 1,000 files), a copy is dated after the run, or there are too many or too
           large copies to check.
         {/if}

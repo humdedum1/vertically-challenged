@@ -170,7 +170,9 @@ describe('runBackup', () => {
         { status: 207 },
       );
     });
-    const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
+    const { deps, storage } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
+    // This profile recorded uploading the old copies, so cleanup may delete them.
+    storage.data[STATUS_KEY] = { own: { to: `webdav:${webdav.url}`, names: [old].flat() } };
     const status = await runBackup(deps);
     expect(status).toMatchObject({
       name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
@@ -222,7 +224,9 @@ describe('runBackup', () => {
           { status: 207 },
         );
       });
-      const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
+      const { deps, storage } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
+      // This profile recorded uploading the old copies, so cleanup may delete them.
+      storage.data[STATUS_KEY] = { own: { to: `webdav:${webdav.url}`, names: [old].flat() } };
       expect(await runBackup(deps)).toMatchObject({
         name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
         hash: expect.any(String),
@@ -269,7 +273,9 @@ describe('runBackup', () => {
         { status: 207 },
       );
     });
-    const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
+    const { deps, storage } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
+    // This profile recorded uploading the old copies, so cleanup may delete them.
+    storage.data[STATUS_KEY] = { own: { to: `webdav:${webdav.url}`, names: [old].flat() } };
     const status = await runBackup(deps);
     expect(status).toMatchObject({
       name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',

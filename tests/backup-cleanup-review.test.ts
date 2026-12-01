@@ -1,6 +1,11 @@
 /* biome-ignore-all lint/style/noNonNullAssertion: fixture lookups are known to exist */
 import { afterEach, expect, it, vi } from 'vitest';
-import { type BackupConfig, CONFIG_KEY, runBackup } from '../src/background/backup/scheduler';
+import {
+  type BackupConfig,
+  CONFIG_KEY,
+  runBackup,
+  STATUS_KEY,
+} from '../src/background/backup/scheduler';
 import { decode, encode } from '../src/backup/codec';
 import { BACKUP_FILE, backupName, deviceIdOf } from '../src/backup/retention';
 import { buildFullBackup } from '../src/backup/snapshot';
@@ -135,7 +140,10 @@ it('an interrupted partial file does not displace a verified retained copy', asy
   input.second = 2;
   input.css = 'latest';
   const last = await runBackup(deps, true);
-  expect(last.error).toBeUndefined();
+  // The partial copy is this profile's (recorded before its upload) but unreadable: kept, warned.
+  expect(last.error).toMatch(
+    /1 copies could not be read with the current passphrase and were kept/,
+  );
   expect(await decode(files.get(last.name!)!, '')).toMatchObject({ customCss: 'latest' });
   expect(await decode(files.get(partial!)!, '').catch(() => 'invalid')).toBe('invalid');
   expect(files.has(first.name!)).toBe(true);
@@ -239,8 +247,11 @@ it('cleanup never reads or deletes another device, and keeps copies under anothe
   files.set(oldKey, await old('previous'));
   const { data, input, deps } = setup(() => target);
   data[CONFIG_KEY] = { ...cfg, keep: 2, passphrase: 'new', webdav: dav };
+  // This profile recorded uploading both of its copies here.
+  data[STATUS_KEY] = { own: { to: `webdav:${dav.url}`, names: [oldest, oldKey] } };
   const run = await runBackup(deps, true);
-  expect(run.error).toBeUndefined();
+  // The old-passphrase copy is kept, and says so.
+  expect(run.error).toMatch(/1 copies could not be read with the current passphrase/);
   // The old-passphrase copy does not count; the oldest copy is the second verified one, so stays.
   expect(read).not.toContain(other);
   expect(read).not.toContain(legacy);

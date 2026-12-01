@@ -13,8 +13,15 @@ export interface BackupTarget {
   delete?(name: string, signal: AbortSignal | undefined, version: string): Promise<void>;
   /** Reads one backup back, for restoring from the server. */
   get?(name: string, signal?: AbortSignal): Promise<Uint8Array>;
-  /** Cleanup's read: the bytes and the revision they are (none: the copy is never deleted). */
-  read?(name: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; version?: string }>;
+  /**
+   * Cleanup's read: the bytes and the revision they are (none: the copy is never deleted).
+   * `count` sees every received chunk, also of a read that fails.
+   */
+  read?(
+    name: string,
+    signal?: AbortSignal,
+    count?: (bytes: number) => void,
+  ): Promise<{ bytes: Uint8Array; version?: string }>;
 }
 
 /** A redirect would move a check or a DELETE to a resource the validator never described. */
@@ -232,7 +239,9 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       candidates.set(name, file);
     }
     // Cleanup never prunes from a listing known to be incomplete (a hidden copy may be newer).
-    if (incomplete && !untyped) throw new Error('WebDAV listing could not be read');
+    // A Depth 1 answer without the folder's own row is not known to be the whole folder.
+    if ((incomplete || !folderSeen) && !untyped)
+      throw new Error('WebDAV listing could not be read');
     // An incomplete listing can still provide verified backups for restore.
     if (
       (incomplete || (!folderSeen && candidates.size === 0)) &&
@@ -315,12 +324,12 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       );
       return readBody(res);
     },
-    async read(name, signal) {
+    async read(name, signal, count) {
       const res = await ok(
         await direct(file(name), { method: 'GET', headers: auth, signal }),
         'WebDAV download',
       );
-      return { version: strongEtag(res), bytes: await readBody(res) };
+      return { version: strongEtag(res), bytes: await readBody(res, count) };
     },
   };
 }
@@ -441,6 +450,13 @@ export function s3Target(
     .replace(/^\/$/, '');
   const root = `${c.endpoint.replace(/\/+$/, '')}/${encodeURIComponent(c.bucket)}`;
   const key = (name: string) => `${prefix}${name}`;
+  const awsEndpoint = (() => {
+    try {
+      return /(^|\.)amazonaws\.com$/i.test(new URL(c.endpoint).hostname);
+    } catch {
+      return false;
+    }
+  })();
   const objectUrl = (name: string) =>
     new URL(`${root}/${key(name).split('/').map(encodeURIComponent).join('/')}`);
   async function send(
@@ -477,7 +493,13 @@ export function s3Target(
       .map((m) => unxml(m[1] ?? ''))
       .filter((k) => k.startsWith(prefix))
       .map((k) => k.slice(prefix.length));
-    return { names, truncated: /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(text) };
+    // Complete only with one plain IsTruncated=false and no continuation token, whatever prefix.
+    const flags = [...text.matchAll(/<(?:[\w.-]+:)?IsTruncated\b[^>]*>([^<]*)</g)];
+    const complete =
+      flags.length === 1 &&
+      flags[0]?.[1]?.trim() === 'false' &&
+      !/<(?:[\w.-]+:)?NextContinuationToken\b/.test(text);
+    return { names, truncated: !complete };
   }
   return {
     async put(name, bytes, signal) {
@@ -491,15 +513,24 @@ export function s3Target(
     },
     listRestorable: async () => (await page()).names,
     async delete(name, signal, version) {
+      // Only AWS documents that DELETE honours If-Match; another provider may ignore it and remove
+      // a copy replaced since it was checked.
+      if (!awsEndpoint)
+        throw new Error(
+          'old copies were kept: this S3 provider is not known to enforce If-Match on delete; remove them by hand',
+        );
       if (!STRONG_ETAG.test(version)) throw new Error('a copy had no revision, so it was kept');
       await ok(
         await send('DELETE', objectUrl(name), signal, undefined, { 'if-match': version }),
         'S3 delete',
       );
     },
-    async read(name, signal) {
+    async read(name, signal, count) {
       const res = await ok(await send('GET', objectUrl(name), signal), 'S3 download');
-      return { version: res.redirected ? undefined : strongEtag(res), bytes: await readBody(res) };
+      return {
+        version: res.redirected ? undefined : strongEtag(res),
+        bytes: await readBody(res, count),
+      };
     },
     async get(name, signal) {
       const res = await ok(await send('GET', objectUrl(name), signal), 'S3 download');

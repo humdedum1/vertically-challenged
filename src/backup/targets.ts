@@ -340,16 +340,31 @@ export function s3Target(
       if (/[?#]/.test(root)) throw new Error('Enter an S3 endpoint address without ? or #');
       await ok(await send('PUT', objectUrl(name), signal, bytes), 'S3 upload');
     },
-    // shortcut: one page only (up to 1,000 keys); paginate when someone has more backups.
     async list() {
-      const url = new URL(`${root}/`);
-      url.searchParams.set('list-type', '2');
-      url.searchParams.set('prefix', prefix);
-      const text = await (await ok(await send('GET', url), 'S3 listing')).text();
-      return [...text.matchAll(/<Key>([^<]+)<\/Key>/g)]
-        .map((m) => unxml(m[1] ?? ''))
-        .filter((k) => k.startsWith(prefix))
-        .map((k) => k.slice(prefix.length));
+      const names: string[] = [];
+      let token: string | undefined;
+      // 100 pages of up to 1,000 keys each; backups are never deleted, so prefixes keep growing.
+      for (let page = 0; page < 100; page++) {
+        const url = new URL(`${root}/`);
+        url.searchParams.set('list-type', '2');
+        url.searchParams.set('prefix', prefix);
+        if (token) url.searchParams.set('continuation-token', token);
+        const text = await (await ok(await send('GET', url), 'S3 listing')).text();
+        names.push(
+          ...[...text.matchAll(/<Key>([^<]+)<\/Key>/g)]
+            .map((m) => unxml(m[1] ?? ''))
+            .filter((k) => k.startsWith(prefix))
+            .map((k) => k.slice(prefix.length)),
+        );
+        if (!/<IsTruncated>true<\/IsTruncated>/.test(text)) return names;
+        token = unxml(
+          /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(text)?.[1] ?? '',
+        );
+        if (!token) throw new Error('S3 listing was cut short without a continuation token');
+      }
+      throw new Error(
+        'The S3 folder has too many files to list. Move older backups to another prefix.',
+      );
     },
     async get(name, signal) {
       const res = await ok(await send('GET', objectUrl(name), signal), 'S3 download');

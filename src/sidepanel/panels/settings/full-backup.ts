@@ -114,8 +114,9 @@ export async function openRemoteBackup(
   if (!BACKUP_FILE.test(name)) return { ok: false, error: 'Not a backup file name' };
   const fresh = await remoteTarget(cfg, unchanged);
   // Same saved config object as the listing (a changed config is a new object): reuse its target
-  // for the folder a WebDAV listing resolved. Dropbox gets a fresh one: its token may have expired.
-  const t = listed?.cfg === cfg && cfg.target !== 'dropbox' ? (listed.t as typeof fresh) : fresh;
+  // for the folder a WebDAV listing resolved. Others get a fresh one: a Dropbox token may have
+  // expired, and OxiCloud must check its drive layout again before reading.
+  const t = listed?.cfg === cfg && cfg.target === 'webdav' ? (listed.t as typeof fresh) : fresh;
   return openFullBackupBytes(await t.get(name), passphrase);
 }
 

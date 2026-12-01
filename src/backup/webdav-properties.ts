@@ -35,20 +35,24 @@ function document(xml: string): Element | undefined {
   const root: Element = { name: '', children: [], text: '' };
   const frames = [{ tag: '', node: root, namespaces: new Map<string, string>() }];
   const token = new RegExp(
-    `<!--[^]*?-->|<\\?(?![Xx][Mm][Ll][\\t\\n\\r ?])${xmlName}(?:[\\t\\n\\r ][^]*?)?\\?>|<!\\[CDATA\\[([^]*?)\\]\\]>|</(${qname})\\s*>|<(${qname})((?:${attribute})*)\\s*(/?)>|([^<]+)`,
+    `<!--[^]*?-->|<!DOCTYPE[\\t\\n\\r ]+${qname}[\\t\\n\\r ]*>|<\\?(?![Xx][Mm][Ll][\\t\\n\\r ?])${xmlName}(?:[\\t\\n\\r ][^]*?)?\\?>|<!\\[CDATA\\[([^]*?)\\]\\]>|</(${qname})\\s*>|<(${qname})((?:${attribute})*)\\s*(/?)>|([^<]+)`,
     'yu',
   );
-  // A bare DOCTYPE (no external ID or internal subset) declares nothing; dev's listing accepted it.
-  const prolog = new RegExp(
-    `^[\\t\\n\\r ]*(?:<\\?xml\\s+[^<>]*\\?>)?(?:[\\t\\n\\r ]*<!DOCTYPE[\\t\\n\\r ]+${qname}[\\t\\n\\r ]*>)?`,
-    'u',
-  ).exec(xml)?.[0];
+  const prolog = /^[\t\n\r ]*(?:<\?xml\s+[^<>]*\?>)?/.exec(xml)?.[0];
   token.lastIndex = prolog?.length ?? 0;
+  let doctype = false;
   while (token.lastIndex < xml.length) {
     const match = token.exec(xml);
     const parent = frames.at(-1);
     if (!match || !parent) return;
     const [raw, cdata, close, open, attrs, , , , empty, content] = match;
+    // A bare DOCTYPE (no external ID or internal subset) declares nothing; dev's listing accepted
+    // one anywhere in the prolog (XML 1.0 §2.8), so once, before the root element.
+    if (raw.startsWith('<!D')) {
+      if (doctype || root.children.length) return;
+      doctype = true;
+      continue;
+    }
     if (raw.startsWith('<!--') || raw.startsWith('<?')) continue;
     if (cdata !== undefined) {
       if (frames.length === 1) return;

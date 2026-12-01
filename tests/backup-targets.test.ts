@@ -280,14 +280,19 @@ describe('webdav', () => {
   const methods = (calls: Call[]) => calls.map((c) => [c.method, c.headers.Depth]);
 
   it.each([
-    ['a collection', () => multistatus(davEntry(`<![CDATA[${href}]]>`, folderType))],
-    ['a missing resource', () => new Response(null, { status: 404 })],
+    [
+      'a collection',
+      () => multistatus(davEntry(`<![CDATA[${href}]]>`, folderType)),
+      'a copy turned into a folder, so it was kept',
+    ],
+    ['a missing resource', () => new Response(null, { status: 404 }), undefined],
   ] as const)(
-    'skips a listed backup when the deletion check finds %s',
-    async (_label, response) => {
+    'sends no DELETE when the deletion check finds %s',
+    async (_label, response, error) => {
       const { t, calls } = recheck(response);
       expect(await t.list?.()).toEqual([name]);
-      await t.delete?.(name, undefined, '"e1"');
+      const result = t.delete?.(name, undefined, '"e1"');
+      await (error ? expect(result).rejects.toThrow(error) : result);
       expect(methods(calls)).toEqual([
         ['PROPFIND', '1'],
         ['PROPFIND', '0'],
@@ -505,9 +510,9 @@ describe('webdav', () => {
     expect(deleted(calls)).toEqual([]);
   });
 
-  it('skips a verified collection named by the exact path with a trailing slash', async () => {
+  it('refuses a verified collection named by the exact path with a trailing slash', async () => {
     const { t, calls } = recheck(xml(row(`${href}/`, ok(folderType + etag))));
-    await t.delete?.(name, undefined, '"e1"');
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow('turned into a folder');
     expect(deleted(calls)).toEqual([]);
   });
 
@@ -1163,7 +1168,7 @@ describe('s3', () => {
 
   it('lists keys under the prefix and strips it', async () => {
     const xml =
-      '<ListBucketResult><IsTruncated>false</IsTruncated><Key>vc/vc-backup-1.vcb</Key><Key>other/x</Key><Key>vc/a&amp;b.vcb</Key></ListBucketResult>';
+      '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>vc/vc-backup-1.vcb</Key></Contents><Contents><Key>other/x</Key></Contents><Contents><Key>vc/a&amp;b.vcb</Key></Contents></ListBucketResult>';
     const { calls, f } = fake(() => new Response(xml, { status: 200 }));
     expect(await s3Target(cfg, f, now).list?.()).toEqual(['vc-backup-1.vcb', 'a&b.vcb']);
     expect(calls[0]?.url).toContain('list-type=2&prefix=vc%2F');
@@ -1179,7 +1184,7 @@ describe('s3', () => {
     ],
     ['two IsTruncated', '<IsTruncated>false</IsTruncated><IsTruncated>true</IsTruncated>'],
   ])('refuses a cleanup listing with %s', async (_label, marker) => {
-    const xml = `<ListBucketResult>${marker}<Key>vc/vc-backup-1.vcb</Key></ListBucketResult>`;
+    const xml = `<ListBucketResult>${marker}<Contents><Key>vc/vc-backup-1.vcb</Key></Contents></ListBucketResult>`;
     const t = s3Target(cfg, fake(() => new Response(xml, { status: 200 })).f, now);
     await expect(t.list?.()).rejects.toThrow('the S3 listing was incomplete');
     expect(await t.listRestorable?.()).toEqual(['vc-backup-1.vcb']);

@@ -25,10 +25,10 @@ import {
   CONFIG_KEY as BACKUP_CONFIG_KEY,
   STATUS_KEY as BACKUP_STATUS_KEY,
   type BackupConfig,
-  type BackupStatus,
   backupHealth,
   intervalMinutes,
   parseConfig,
+  parseStatus,
   runBackup,
 } from './backup/scheduler';
 import { createBatcher } from './batcher';
@@ -581,6 +581,7 @@ export function startBackground(): void {
   // --- Scheduled full backup (see backup/scheduler.ts) -------------------------------------
   const backupDeps = {
     storage: browser.storage.local,
+    session: browser.storage.session,
     target: (cfg: BackupConfig) => makeTarget(cfg, downloadsTarget),
     version: browser.runtime.getManifest().version,
     device: async () => {
@@ -611,7 +612,7 @@ export function startBackground(): void {
     const s = await browser.storage.local.get([BACKUP_CONFIG_KEY, BACKUP_STATUS_KEY]);
     const health = backupHealth(
       parseConfig(s[BACKUP_CONFIG_KEY]),
-      (s[BACKUP_STATUS_KEY] ?? {}) as BackupStatus,
+      parseStatus(s[BACKUP_STATUS_KEY]),
       Date.now(),
     );
     const warn = health === 'failed' || health === 'stale';

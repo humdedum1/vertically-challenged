@@ -12,6 +12,7 @@ import { BACKUP_FILE, backupName, deviceIdOf } from '../src/backup/retention';
 import { buildFullBackup } from '../src/backup/snapshot';
 import { type BackupTarget, webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
+import { uploadSession } from './backup-uploads';
 
 const label = 'desktop-aa12345678';
 const day = (n: number) => new Date(Date.UTC(2026, 0, n));
@@ -51,16 +52,22 @@ function remote() {
   return { target, files, getNames, deleted };
 }
 
-/** `own`: names this profile recorded uploading (round 5: only those can be deleted). */
-function device(target: BackupTarget, name = label, keep = 2, own?: string[]) {
-  const config = { interval: 'daily', keep, target: 'webdav', passphrase: '' };
+/** `own`: what this browser session uploaded (round 6: only that can be deleted). */
+function device(
+  target: BackupTarget,
+  name = label,
+  keep = 2,
+  own: Iterable<[string, Uint8Array]> = [],
+  key = '',
+) {
+  const config = { interval: 'daily', keep, target: 'webdav', passphrase: key };
   const state: Record<string, unknown> = {
     [CONFIG_KEY]: config,
-    ...(own && { [STATUS_KEY]: { own: { to: 'webdav:', names: own } } }),
   };
   const clock = { day: 4, css: 'new', label: name };
   const deps = {
     target: () => target,
+    session: uploadSession(config, own),
     storage: {
       get: async (key: string) => ({ [key]: state[key] }),
       set: async (patch: Record<string, unknown>) => void Object.assign(state, patch),
@@ -84,8 +91,7 @@ it('preserves an older usable file under the previous passphrase and a partial f
   expect(await decode(files.get(oldKey)!, 'previous')).toMatchObject({
     customCss: 'only with previous passphrase',
   });
-  const profile = device(target, label, 2, [oldKey, partial, recent]);
-  profile.config.passphrase = 'current';
+  const profile = device(target, label, 2, files, 'current');
   const run = await runBackup(profile.deps, true);
   expect(await decode(files.get(run.name!)!, 'current')).toMatchObject({ customCss: 'new' });
   expect({
@@ -172,7 +178,7 @@ it('cleanup verification that outlives its deadline does not delete and keeps ve
     }
     return read(name);
   };
-  const profile = device(target, label, 2, [older, delayed]);
+  const profile = device(target, label, 2, files);
   const pending = runBackup(profile.deps, true);
   await reached.promise;
   await vi.advanceTimersByTimeAsync(10 * 60_000);
@@ -187,7 +193,7 @@ it('cleanup verification that outlives its deadline does not delete and keeps ve
 
 it('keeps a long name with an astral letter at the truncation boundary valid and URL-encodable', () => {
   const device = `${'x'.repeat(18)}\u{10400}long label here-aa12345678`;
-  const name = filename(1, device);
+  const name = backupName(day(1), device, '11111111');
   expect(() => encodeURIComponent(name)).not.toThrow();
   expect(name).toMatch(BACKUP_FILE);
   expect(deviceIdOf(name)).toBe('aa12345678');

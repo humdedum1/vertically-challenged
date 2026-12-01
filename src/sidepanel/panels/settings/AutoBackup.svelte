@@ -7,6 +7,7 @@ import {
   DEFAULT_CONFIG,
   type Interval,
   parseConfig,
+  parseStatus,
   prepareSave,
   RETENTION_ERROR_PREFIX,
   STATUS_KEY,
@@ -41,7 +42,7 @@ $effect(() => {
     const s = await browser.storage.local.get([CONFIG_KEY, STATUS_KEY]);
     // Status changes while a run is going must not wipe fields the user is typing.
     if (config) cfg = parseConfig(s[CONFIG_KEY]);
-    status = (s[STATUS_KEY] ?? {}) as BackupStatus;
+    status = parseStatus(s[STATUS_KEY]);
   };
   void read(true);
   const on = (c: Record<string, unknown>, area: string) =>
@@ -229,7 +230,8 @@ const remote = $derived(cfg.target !== 'downloads');
       </p>
     {:else if cfg.target === 's3'}
       <p class="hint">
-        Old copies are deleted automatically only on Amazon S3 (an amazonaws.com endpoint), which
+        Old copies are deleted automatically only on Amazon S3 (an
+        <span class="nowrap">s3.&lt;region&gt;.amazonaws.com</span> endpoint), which
         enforces <span class="nowrap">If-Match</span> on DELETE. Other S3-compatible services keep
         every copy and show a warning; remove old copies there yourself.
       </p>
@@ -251,23 +253,23 @@ const remote = $derived(cfg.target !== 'downloads');
         {#if cfg.target === 'oxicloud'}
           Old copies stay on the server until you delete them.
         {:else if cfg.target === 'webdav'}
-          After a successful backup, cleanup downloads the copies this browser profile recorded
-          uploading to this folder and deletes only the oldest of those it could fully read with
-          the current passphrase, beyond the number to keep. Copies it can’t read (an earlier
-          passphrase, a partial upload) or did not record making (older copies, another device or
-          a copied profile with the same name) stay until you remove them by hand, with a warning.
+          After a successful backup, cleanup deletes only copies uploaded since this browser was
+          started, with the same settings and login, that still hold exactly what was sent and open
+          with the current passphrase: the oldest, beyond the number to keep. Copies from before a
+          browser restart or extension update, with an earlier passphrase, changed on the server or
+          without a clear owner stay until you remove them by hand, with a warning.
           Nothing is deleted when the listing is incomplete, a copy is dated after the run, or
           there are too many or too large copies to check. Each deletion needs the strong <span class="nowrap">ETag</span> the
           download returned, unchanged and with no redirect; otherwise the copy stays and a
           warning shows, though deletions already made stay made. The server must also enforce
           <span class="nowrap">If-Match</span>, as noted above.
         {:else}
-          After a successful backup, cleanup downloads the copies this browser profile recorded
-          uploading there and deletes only the oldest of those it could fully read with the current
-          passphrase, beyond the number to keep, and only if each is still the revision it read.
-          Copies it can’t read (an earlier passphrase, a partial upload) or did not record making
-          (older copies, another device or a copied profile with the same name) stay until you
-          remove them by hand, with a warning. Nothing is deleted when the listing is incomplete (S3 checks one
+          After a successful backup, cleanup deletes only copies uploaded since this browser was
+          started, with the same settings and login, that still hold exactly what was sent and open
+          with the current passphrase: the oldest, beyond the number to keep, and only if each is
+          still the revision it read. Copies from before a browser restart or extension update, with
+          an earlier passphrase, changed on the server or without a clear owner stay until you remove
+          them by hand, with a warning. Nothing is deleted when the listing is incomplete (S3 checks one
           page of up to 1,000 files), a copy is dated after the run, or there are too many or too
           large copies to check.
         {/if}
@@ -287,6 +289,9 @@ const remote = $derived(cfg.target !== 'downloads');
     </div>
   {/if}
   <p class="hint" role="status">{saved ? 'Saved. ' : ''}Last backup: {last}{status.name ? ` (${status.name})` : ''}</p>
+  {#if status.cleanup && !problem}
+    <p class="hint">Cleanup of old copies has not finished. If it was interrupted, the next backup repeats it.</p>
+  {/if}
   <p class="error" role="alert">{problem}</p>
 </div>
 

@@ -1,6 +1,6 @@
 import { decode, encode, MAX_BACKUP_BYTES } from '../../backup/codec';
 import type { DropboxConfig } from '../../backup/dropbox';
-import { backupName, deviceIdOf } from '../../backup/retention';
+import { BACKUP_FILE, backupName, deviceIdOf } from '../../backup/retention';
 import { buildFullBackup, type FullParts, parseFullBackup } from '../../backup/snapshot';
 import {
   type BackupTarget,
@@ -19,6 +19,9 @@ export const CONFIG_KEY = 'vc:backup:config';
 export const STATUS_KEY = 'vc:backup:status';
 export const BACKUP_ALARM = 'vc-auto-backup';
 const BACKUP_CONFIG_VERSION = 1;
+const STATUS_VERSION = 1;
+/** In storage.session: memory only, so it ends with the browser session and no copied profile has it. */
+export const UPLOADS_KEY = 'vc:backup:uploads';
 export const RETENTION_ERROR_PREFIX = 'Retention failed: ';
 
 export type Interval = 'off' | 'daily' | 'weekly';
@@ -41,6 +44,7 @@ export interface BackupConfig {
   keep: number;
 }
 export interface BackupStatus {
+  version?: typeof STATUS_VERSION;
   at?: number;
   name?: string;
   hash?: string;
@@ -50,12 +54,16 @@ export interface BackupStatus {
   checkedAt?: number;
   /** Where the last good backup went (see targetKey), so a new target gets its first copy. */
   to?: string;
-  /**
-   * Names this profile uploaded (or started uploading) to the destination `to` names (see
-   * rawTargetKey), not yet seen gone. Only these copies are ever deleted. Optional: a status
-   * without it loads as is, and then only `name` counts, when `to` is this destination.
-   */
-  own?: { to: string; names: string[] };
+  /** The backup at `name` is confirmed, but cleanup after it has not finished. */
+  cleanup?: 'pending';
+}
+/** One upload this browser session sent: the only evidence that lets cleanup delete a copy. */
+export interface Upload {
+  name: string;
+  /** The exact destination and login (see destinationId). */
+  to: string;
+  /** SHA-256 of the bytes sent. */
+  sha256: string;
 }
 export interface StorageLike {
   get(key: string): Promise<Record<string, unknown>>;
@@ -63,6 +71,8 @@ export interface StorageLike {
 }
 export interface SchedulerDeps {
   storage: StorageLike;
+  /** storage.session. Without it nothing is ever deleted. */
+  session?: StorageLike;
   collect(): Promise<FullParts>;
   target(cfg: BackupConfig): BackupTarget;
   version: string;
@@ -195,29 +205,71 @@ export function parseConfig(raw: unknown): BackupConfig {
 
 /** Identifies a destination (and whether it gets encrypted copies) without secrets. */
 export function targetKey(c: BackupConfig): string {
-  return `${c.passphrase ? 'enc:' : ''}${rawTargetKey(c)}`;
+  const where =
+    c.target === 'webdav'
+      ? `webdav:${c.webdav.url}`
+      : c.target === 'oxicloud'
+        ? `oxicloud:${c.oxicloud.user}@${c.oxicloud.server}/${c.oxicloud.folder}`
+        : c.target === 's3'
+          ? `s3:${c.s3.endpoint}/${c.s3.bucket}/${c.s3.prefix}`
+          : c.target === 'dropbox'
+            ? `dropbox:${c.dropbox.appKey}`
+            : 'downloads';
+  return `${c.passphrase ? 'enc:' : ''}${where}`;
 }
 
-function rawTargetKey(c: BackupConfig): string {
-  return c.target === 'webdav'
-    ? `webdav:${c.webdav.url}`
-    : c.target === 'oxicloud'
-      ? `oxicloud:${c.oxicloud.user}@${c.oxicloud.server}/${c.oxicloud.folder}`
-      : c.target === 's3'
-        ? `s3:${c.s3.endpoint}/${c.s3.bucket}/${c.s3.prefix}`
-        : c.target === 'dropbox'
-          ? `dropbox:${c.dropbox.appKey}`
-          : 'downloads';
+/** Identifies the destination and its login. Any changed setting or credential is another one. */
+export const destinationId = (c: BackupConfig): Promise<string> =>
+  sha256(JSON.stringify([c.target, c.target === 'downloads' ? null : c[c.target]]));
+
+/**
+ * The stored status as v1. A record from before versions keeps its last-success fields; nothing in
+ * it lets cleanup delete a copy (an `own` list is dropped, and those copies stay with a warning).
+ * A record of another version never suppresses a backup or a cleanup.
+ */
+export function parseStatus(raw: unknown): BackupStatus {
+  const r = obj(raw);
+  const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  const known = r.version === undefined || r.version === STATUS_VERSION;
+  const out: BackupStatus = {
+    version: STATUS_VERSION,
+    at: num(r.at),
+    name: str(r.name),
+    hash: str(r.hash),
+    error: str(r.error),
+    skipped: typeof r.skipped === 'boolean' ? r.skipped : undefined,
+    checkedAt: num(r.checkedAt),
+    to: str(r.to),
+    cleanup: !known || r.cleanup !== undefined ? 'pending' : undefined,
+  };
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v !== undefined)) as BackupStatus;
 }
 
-/** Copies this profile recorded uploading to the destination `c` names, before this run. */
-function ownedBefore(prev: BackupStatus, c: BackupConfig): string[] {
-  const here = rawTargetKey(c);
-  if (prev.own)
-    return prev.own.to === here && Array.isArray(prev.own.names)
-      ? prev.own.names.filter((n) => typeof n === 'string')
-      : [];
-  return prev.name && prev.to?.replace(/^enc:/, '') === here ? [prev.name] : [];
+async function readUploads(session: StorageLike): Promise<Upload[]> {
+  const raw = (await session.get(UPLOADS_KEY))[UPLOADS_KEY];
+  return (Array.isArray(raw) ? raw.map(obj) : []).flatMap(({ name, to, sha256 }) =>
+    typeof name === 'string' && typeof to === 'string' && typeof sha256 === 'string'
+      ? [{ name, to, sha256 }]
+      : [],
+  );
+}
+
+/**
+ * Records an upload about to start; returns what this session sent there, as name to SHA-256.
+ * Evidence for any other destination is dropped, so copies there stay, with a warning.
+ */
+async function recordUpload(session: StorageLike | undefined, up: Upload) {
+  try {
+    if (!session) return new Map<string, string>();
+    const known = (await readUploads(session)).filter((u) => u.to === up.to && u.name !== up.name);
+    // shortcut: capped at the newest 500; an older upload's copy then stays, with a warning.
+    const all = [...known, up].slice(-500);
+    await session.set({ [UPLOADS_KEY]: all });
+    return new Map(all.map((u) => [u.name, u.sha256]));
+  } catch {
+    return new Map<string, string>(); // No evidence, so nothing is deleted; the backup still runs.
+  }
 }
 
 /** What the browser must grant before this config can back up; throws on incomplete input. */
@@ -275,6 +327,8 @@ export function backupHealth(cfg: BackupConfig, status: BackupStatus, nowMs: num
   const minutes = intervalMinutes(cfg.interval);
   if (minutes === 0) return 'off';
   if (status.error) return 'failed';
+  // An upload and a cleanup can each take the phase limit; pending past both was interrupted.
+  if (status.cleanup && nowMs - (status.at ?? 0) > 2 * PHASE_LIMIT_MS) return 'failed';
   const last = status.checkedAt ?? status.at;
   // Never ran yet (just switched on): give the first alarm a full period before warning.
   if (last === undefined) return 'ok';
@@ -346,7 +400,7 @@ async function runOne(
 ): Promise<BackupStatus> {
   const now = (deps.now ?? (() => new Date()))();
   const stored = await deps.storage.get(STATUS_KEY);
-  let prev = (stored[STATUS_KEY] ?? {}) as BackupStatus;
+  const prev = parseStatus(stored[STATUS_KEY]);
   let status: BackupStatus;
   try {
     const cfg = parseConfig((await deps.storage.get(CONFIG_KEY))[CONFIG_KEY]);
@@ -357,7 +411,8 @@ async function runOne(
     // Hash with a fixed clock so only real content changes count as a change.
     const hash = await sha256(JSON.stringify(buildFullBackup(parts, deps.version, new Date(0))));
     const to = targetKey(cfg);
-    const needsRetry = prev.error && !prev.error.startsWith(RETENTION_ERROR_PREFIX);
+    const needsRetry =
+      prev.cleanup || (prev.error && !prev.error.startsWith(RETENTION_ERROR_PREFIX));
     if (!force && hash === prev.hash && prev.to === to && !needsRetry) {
       status = { ...prev, skipped: true, checkedAt: now.getTime() };
     } else {
@@ -372,13 +427,11 @@ async function runOne(
       // The second alone is not unique: a dead worker's upload may still land in it.
       const name = backupName(new Date(at), device, crypto.randomUUID().slice(0, 8));
       // Recorded before the upload: a copy that lands although this run then fails is still ours.
-      // shortcut: capped at 500 names; each complete cleanup listing drops the names that are gone.
-      let own = {
-        to: rawTargetKey(cfg),
-        names: [...ownedBefore(prev, cfg).filter((n) => n !== name), name].slice(-500),
-      };
-      prev = { ...prev, own };
-      await deps.storage.set({ [STATUS_KEY]: prev });
+      const mine = await recordUpload(deps.session, {
+        name,
+        to: await destinationId(cfg),
+        sha256: await sha256Bytes(bytes),
+      });
       await withinLimit(async (signal) => {
         await target.put(name, bytes, signal);
         signal.throwIfAborted();
@@ -390,27 +443,36 @@ async function runOne(
         )
           throw new Error('The uploaded backup did not match what was sent; check the server');
       });
-      status = { at: now.getTime(), checkedAt: now.getTime(), name, hash, to, own };
-      // Recorded before cleanup, which can stall or be interrupted.
-      await deps.storage.set({ [STATUS_KEY]: status });
+      const { read, list } = target;
+      status = {
+        version: STATUS_VERSION,
+        at: now.getTime(),
+        checkedAt: now.getTime(),
+        name,
+        hash,
+        to,
+      };
+      // Recorded before cleanup, which can stall or be interrupted: then the next run repeats it.
+      await deps.storage.set({
+        [STATUS_KEY]:
+          read && list && target.delete ? { ...status, cleanup: 'pending' as const } : status,
+      });
       try {
         await withinLimit(async (signal) => {
-          const { read, list } = target;
           if (!read || !list || !target.delete) return;
-          // A label or id proves nothing (a copied profile, a clone with the same label, or an old
-          // name cut to 30 characters can match another device's): only copies this profile
-          // recorded uploading here may go. Other copies with this device's id stay, with a warning.
-          const mine = new Set(own.names);
+          // Names, ids and stored records prove nothing (a copied profile has them all): only
+          // copies this browser session uploaded here may go, while they hold the bytes it sent.
           const id = /-([a-z0-9]{10})$/.exec(device)?.[1];
           let spent = 0;
           const count = (bytes: number) => {
             spent += bytes;
           };
           // When the decoded copy was made, or undefined if it does not fully decode with the current
-          // passphrase (partial, damaged, old passphrase): such copies never count and never go.
+          // passphrase or is not what was sent (partial, replaced): such copies never count or go.
           const created = async (n: string) => {
             try {
               const { bytes, version } = await read(n, signal, count);
+              if ((await sha256Bytes(bytes)) !== mine.get(n)) return undefined;
               const raw = await decode(bytes, cfg.passphrase);
               const at = Date.parse((raw as { createdAt?: string }).createdAt ?? '');
               return parseFullBackup(raw, () => true).ok && !Number.isNaN(at)
@@ -424,16 +486,15 @@ async function runOne(
           const keep = Math.max(1, cfg.keep);
           // Every recorded name is read; only copies just decoded are ever deleted.
           const verified: { n: string; at: number; version?: string }[] = [];
+          const notes: string[] = [];
+          let refusal = '';
           let unread = 0;
           let unsure = 0;
           let reads = 0;
-          const listed = new Set(await list(signal));
-          // The listing is complete (list throws otherwise), so a recorded name missing from it is gone.
-          const gone = (n: string) => n !== name && !listed.has(n);
-          own = { ...own, names: own.names.filter((n) => !gone(n)) };
-          for (const n of listed) {
+          for (const n of new Set(await list(signal))) {
             if (!mine.has(n)) {
-              if (id && deviceIdOf(n) === id) unsure++;
+              const owner = deviceIdOf(n);
+              if (n !== name && BACKUP_FILE.test(n) && (!owner || owner === id)) unsure++;
               continue;
             }
             // Automatic cleanup has its own budget, and a read starts only if a whole backup still
@@ -441,53 +502,54 @@ async function runOne(
             if (
               ++reads > keep + CLEANUP_EXTRA_READS ||
               spent + MAX_BACKUP_BYTES > CLEANUP_MAX_BYTES
-            )
-              throw new Error('too many or too large copies to check, so none were removed');
+            ) {
+              refusal = 'too many or too large copies to check, so none were removed';
+              continue;
+            }
             const got = await created(n);
             if (got === undefined) unread++;
             else verified.push({ n, ...got });
           }
           if (spent > CLEANUP_MAX_BYTES)
-            throw new Error('too many or too large copies to check, so none were removed');
+            refusal = 'too many or too large copies to check, so none were removed';
           // Newest first by when each copy was made, not by its name.
           verified.sort((x, y) => y.at - x.at || (x.n < y.n ? 1 : -1));
-          if (verified.length < keep && unread)
-            throw new Error(
-              `only ${verified.length} of ${keep} copies could be read back, so none were removed`,
-            );
-          if (verified.some((v) => v.at > now.getTime()))
-            throw new Error(
-              'a copy is dated after this run (clock moved back?), so none were removed',
-            );
+          if (!refusal && verified.length < keep && unread)
+            refusal = `only ${verified.length} of ${keep} copies could be read back, so none were removed`;
+          if (!refusal && verified.some((v) => v.at > now.getTime()))
+            refusal = 'a copy is dated after this run (clock moved back?), so none were removed';
           let kept = 0;
-          for (const { n, version } of verified.slice(keep)) {
+          for (const { n, version } of refusal ? [] : verified.slice(keep)) {
             signal.throwIfAborted();
             if (n === name) continue;
             if (!version) {
               kept++;
               continue;
             }
-            await target.delete(n, signal, version);
-            own = { ...own, names: own.names.filter((o) => o !== n) };
+            try {
+              await target.delete(n, signal, version);
+            } catch (err) {
+              signal.throwIfAborted();
+              refusal = err instanceof Error ? err.message : 'Unknown error';
+              break;
+            }
           }
-          const notes: string[] = [];
+          if (refusal) notes.push(refusal);
           if (kept)
             notes.push(`${kept} old copies were kept: the server gave no revision to check`);
-          if (unread)
+          if (unread && !refusal.startsWith('only '))
             notes.push(
-              `${unread} copies could not be read with the current passphrase and were kept`,
+              `${unread} copies could not be read back as uploaded with the current passphrase and were kept`,
             );
           if (unsure)
             notes.push(
-              `${unsure} copies with this device's id that this profile did not record making were kept; remove them by hand if they are yours`,
+              `${unsure} copies that may be this device's but were not uploaded by this profile since the browser started were kept; remove them by hand when you no longer need them`,
             );
           if (notes.length) throw new Error(notes.join('; '));
         });
-        status = { ...status, own };
       } catch (err) {
         status = {
           ...status,
-          own,
           error: RETENTION_ERROR_PREFIX + (err instanceof Error ? err.message : 'Unknown error'),
         };
       }

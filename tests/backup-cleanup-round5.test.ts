@@ -1,19 +1,14 @@
 /* biome-ignore-all lint/style/noNonNullAssertion: fixture lookups are known to exist */
 // Codex review round 5 of PR #47 (item 73): ownership, S3 deletes, listings, warnings, budget.
 import { expect, it } from 'vitest';
-import {
-  CONFIG_KEY,
-  parseConfig,
-  runBackup,
-  STATUS_KEY,
-  targetKey,
-} from '../src/background/backup/scheduler';
+import { CONFIG_KEY, runBackup } from '../src/background/backup/scheduler';
 import { decode, encode } from '../src/backup/codec';
 import { dropboxTarget } from '../src/backup/dropbox';
 import { backupName, labelOf } from '../src/backup/retention';
 import { buildFullBackup } from '../src/backup/snapshot';
 import { type BackupTarget, s3Target, webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
+import { uploadSession } from './backup-uploads';
 
 const label = 'desktop-aa12345678';
 const origin = 'https://archive.invalid';
@@ -68,24 +63,22 @@ function memory() {
   return { target, files, deleted };
 }
 
-// Round 5: only copies this profile recorded uploading are its own, so fixtures that expect a
-// deletion record those names (`own`); the clone and legacy-name probes record none.
+// Round 6: only what this browser session uploaded is its own, so fixtures that expect a deletion
+// seed it (`own`); the clone and legacy-name probes seed none.
 async function run(
   target: BackupTarget,
   device = label,
   config: Record<string, unknown> = {},
-  own?: string[],
+  own: Iterable<[string, Uint8Array]> = [],
 ) {
   const cfg = { target: 'webdav', webdav: dav, keep: 1, ...config };
   const state: Record<string, unknown> = {
     [CONFIG_KEY]: cfg,
-    ...(own && {
-      [STATUS_KEY]: { own: { to: targetKey(parseConfig(cfg)).replace(/^enc:/, ''), names: own } },
-    }),
   };
   return runBackup(
     {
       target: () => target,
+      session: uploadSession(cfg, own),
       collect: async () => parts('new'),
       device: async () => device,
       version: '1.3.0',
@@ -123,7 +116,7 @@ it('warns when a copy under the previous key was preserved even if the keep quot
   const old = modern(1);
   files.set(old, await payload(1, 'old-key backup', 'old'));
   files.set(modern(2), await payload(2, 'previous good backup', 'new'));
-  const result = await run(target, label, { passphrase: 'new' }, [old, modern(2)]);
+  const result = await run(target, label, { passphrase: 'new' }, files);
   expect({ deleted, oldPreserved: files.has(old), warning: Boolean(result.error) }).toEqual({
     deleted: [modern(2)],
     oldPreserved: true,
@@ -161,7 +154,7 @@ it('requires positively complete S3 listing before pruning even with names and r
     }
     return response(await store.get(name));
   });
-  const result = await run(target, label, { target: 's3', s3 }, [past, future]);
+  const result = await run(target, label, { target: 's3', s3 }, files);
   expect({ deleted, previous: files.has(past), warning: Boolean(result.error) }).toEqual({
     deleted: [],
     previous: true,
@@ -197,7 +190,7 @@ it('requires a depth-1 WebDAV folder row before treating the returned children a
     }
     return response(await store.get(name));
   });
-  const result = await run(target, label, {}, [past, future]);
+  const result = await run(target, label, {}, files);
   expect({ deleted, previous: files.has(past), warning: Boolean(result.error) }).toEqual({
     deleted: [],
     previous: true,
@@ -235,7 +228,12 @@ it('bounds actual received bytes even for incomplete oversized response bodies',
     }
     return response(await store.get(name));
   });
-  const result = await run(target, label, {}, rejected);
+  const result = await run(
+    target,
+    label,
+    {},
+    rejected.map((n) => [n, new Uint8Array()]),
+  );
   expect({ transferred, warning: Boolean(result.error) }).toEqual({
     transferred: expect.any(Number),
     warning: true,
@@ -279,7 +277,7 @@ it.each([false, true])(
     expect(await decode(replacement, 'previous')).toMatchObject({
       customCss: 'only copy under previous key',
     });
-    const result = await run(target, label, { target: 's3', s3, passphrase: 'current' }, [old]);
+    const result = await run(target, label, { target: 's3', s3, passphrase: 'current' }, files);
     expect({
       deleted,
       present: files.get(old) === replacement,
@@ -339,62 +337,16 @@ it('keeps a Dropbox replacement when the provider enforces the read-time parent_
       },
     });
   });
-  const result = await run(target, label, { target: 'dropbox', dropbox, passphrase: 'current' }, [
-    old,
-  ]);
+  const result = await run(
+    target,
+    label,
+    { target: 'dropbox', dropbox, passphrase: 'current' },
+    files,
+  );
   expect({
     deleted,
     guard,
     present: files.get(old) === replacement,
     warning: Boolean(result.error),
   }).toEqual({ deleted: [], guard: 'original-rev', present: true, warning: true });
-});
-
-// Persisted status: a status saved before `own` existed (name and to only) still loads.
-async function runWithStatus(target: BackupTarget, status: Record<string, unknown>) {
-  const state: Record<string, unknown> = {
-    [CONFIG_KEY]: { target: 'webdav', webdav: dav, keep: 1 },
-    [STATUS_KEY]: status,
-  };
-  const result = await runBackup(
-    {
-      target: () => target,
-      collect: async () => parts('new'),
-      device: async () => label,
-      version: '1.3.0',
-      now: () => stamp(4),
-      storage: {
-        get: async (key) => ({ [key]: state[key] }),
-        set: async (patch) => void Object.assign(state, patch),
-      },
-    },
-    true,
-  );
-  return { result, stored: state[STATUS_KEY] as { own?: { names: string[] } } };
-}
-
-it('an old status (no own list) lets cleanup delete only its last recorded copy here', async () => {
-  const { target, files, deleted } = memory();
-  const last = modern(2);
-  files.set(modern(1), await payload(1, 'older copy, never recorded'));
-  files.set(last, await payload(2, 'last recorded copy'));
-  const to = targetKey(parseConfig({ target: 'webdav', webdav: dav }));
-  const { result, stored } = await runWithStatus(target, { name: last, to, hash: 'x', at: 1 });
-  expect(deleted).toEqual([last]);
-  expect(files.has(modern(1))).toBe(true);
-  expect(result.error).toMatch(/1 copies with this device's id that this profile did not record/);
-  expect(stored.own?.names).toEqual([result.name]);
-});
-
-it('the last recorded copy counts only for the destination it was recorded for', async () => {
-  const { target, files, deleted } = memory();
-  const last = modern(2);
-  files.set(last, await payload(2, 'same name, another destination'));
-  const { result } = await runWithStatus(target, {
-    name: last,
-    to: 'webdav:https://other.invalid/x',
-  });
-  expect(deleted).toEqual([]);
-  expect(files.has(last)).toBe(true);
-  expect(result.error).toMatch(/did not record/);
 });

@@ -1,7 +1,7 @@
 import { readBody } from './codec';
 import { BACKUP_FILE } from './retention';
 import { sha256Hex, signRequest } from './sigv4';
-import { davResources, type ProvenEncoding } from './webdav-properties';
+import { davResources, type ProvenEncoding, s3ListedKeys } from './webdav-properties';
 
 /** `signal` is the caller's deadline: once aborted, no further request is sent. */
 export interface BackupTarget {
@@ -249,7 +249,10 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     ) {
       throw new Error('WebDAV listing could not be read');
     }
-    return [...candidates].flatMap(([name, file]) => (file ? [name] : []));
+    // Cleanup also sees a backup name that is now a folder, so it can warn about it.
+    return [...candidates].flatMap(([name, file]) =>
+      file || (!untyped && BACKUP_FILE.test(name)) ? [name] : [],
+    );
   }
   const put = (name: string, bytes: Uint8Array, signal?: AbortSignal) =>
     f(file(name), {
@@ -295,7 +298,7 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       const match = r && exactHref(r.strictHref, url);
       if (resources.length !== 1 || !r?.unambiguous || !match)
         throw new Error('WebDAV listing could not be read');
-      if (r.collection) return; // A verified collection is never ours to delete.
+      if (r.collection) throw new Error('a copy turned into a folder, so it was kept');
       if (!r.file || match === 'slash') throw new Error('WebDAV listing could not be read');
       // If-Match binds the DELETE to the bytes cleanup read: a resource replaced since then
       // (for example by a collection, which DELETE would remove recursively) fails with 412.
@@ -450,13 +453,14 @@ export function s3Target(
     .replace(/^\/$/, '');
   const root = `${c.endpoint.replace(/\/+$/, '')}/${encodeURIComponent(c.bucket)}`;
   const key = (name: string) => `${prefix}${name}`;
-  const awsEndpoint = (() => {
-    try {
-      return /(^|\.)amazonaws\.com$/i.test(new URL(c.endpoint).hostname);
-    } catch {
-      return false;
-    }
-  })();
+  // Documented Amazon S3 path-style endpoints in commercial regions, and no bucket name that is an
+  // alias of another service (access point, Object Lambda, directory bucket, multi-region).
+  const amazonS3 =
+    /^https:\/\/s3(?:(?:\.dualstack)?\.(?:af|ap|ca|eu|il|me|mx|sa|us)-[a-z]+-\d{1,2})?\.amazonaws\.com\/*$/i.test(
+      c.endpoint,
+    ) &&
+    /^[a-z\d][a-z\d.-]{1,61}[a-z\d]$/.test(c.bucket) &&
+    !/(?:-s3alias|--[a-z]+-s3|\.mrap)$/.test(c.bucket);
   const objectUrl = (name: string) =>
     new URL(`${root}/${key(name).split('/').map(encodeURIComponent).join('/')}`);
   async function send(
@@ -465,6 +469,7 @@ export function s3Target(
     signal?: AbortSignal,
     body?: Uint8Array,
     extra?: Record<string, string>,
+    redirect?: RequestRedirect,
   ): Promise<Response> {
     const headers = await signRequest({
       headers: extra,
@@ -481,6 +486,7 @@ export function s3Target(
       headers: { ...extra, ...headers },
       body: body as BodyInit | undefined,
       signal,
+      redirect,
     });
   }
   // shortcut: one page only (up to 1,000 keys); paginate when someone has more backups.
@@ -488,42 +494,47 @@ export function s3Target(
     const url = new URL(`${root}/`);
     url.searchParams.set('list-type', '2');
     url.searchParams.set('prefix', prefix);
-    const text = await (await ok(await send('GET', url, signal), 'S3 listing')).text();
-    const names = [...text.matchAll(/<Key>([^<]+)<\/Key>/g)]
-      .map((m) => unxml(m[1] ?? ''))
-      .filter((k) => k.startsWith(prefix))
-      .map((k) => k.slice(prefix.length));
-    // Complete only with one plain IsTruncated=false and no continuation token, whatever prefix.
-    const flags = [...text.matchAll(/<(?:[\w.-]+:)?IsTruncated\b[^>]*>([^<]*)</g)];
-    const complete =
-      flags.length === 1 &&
-      flags[0]?.[1]?.trim() === 'false' &&
-      !/<(?:[\w.-]+:)?NextContinuationToken\b/.test(text);
-    return { names, truncated: !complete };
+    return ok(await send('GET', url, signal), 'S3 listing');
   }
+  const names = (keys: string[]) =>
+    keys.filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length));
   return {
     async put(name, bytes, signal) {
       await ok(await send('PUT', objectUrl(name), signal, bytes), 'S3 upload');
     },
     async list(signal) {
-      const { names, truncated } = await page(signal);
+      const bytes = await readBody(await page(signal));
+      let keys: string[] | undefined;
+      try {
+        keys = s3ListedKeys(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      } catch {}
       // Cleanup never prunes from a partial listing (a hidden copy may be newer).
-      if (truncated) throw new Error('the S3 listing was incomplete');
-      return names;
+      if (!keys) throw new Error('the S3 listing was incomplete');
+      return names(keys);
     },
-    listRestorable: async () => (await page()).names,
+    async listRestorable() {
+      const text = await (await page()).text();
+      return names([...text.matchAll(/<Key>([^<]+)<\/Key>/g)].map((m) => unxml(m[1] ?? '')));
+    },
     async delete(name, signal, version) {
-      // Only AWS documents that DELETE honours If-Match; another provider may ignore it and remove
-      // a copy replaced since it was checked.
-      if (!awsEndpoint)
+      // Only Amazon S3 documents that DELETE honours If-Match; another provider may ignore it and
+      // remove a copy replaced since it was checked.
+      if (!amazonS3)
         throw new Error(
           'old copies were kept: this S3 provider is not known to enforce If-Match on delete; remove them by hand',
         );
       if (!STRONG_ETAG.test(version)) throw new Error('a copy had no revision, so it was kept');
-      await ok(
-        await send('DELETE', objectUrl(name), signal, undefined, { 'if-match': version }),
-        'S3 delete',
+      const res = await send(
+        'DELETE',
+        objectUrl(name),
+        signal,
+        undefined,
+        { 'if-match': version },
+        'manual',
       );
+      if (isRedirect(res))
+        throw new Error('S3 cleanup refused a redirect. Use the bucket’s own region endpoint.');
+      await ok(res, 'S3 delete');
     },
     async read(name, signal, count) {
       const res = await ok(await send('GET', objectUrl(name), signal), 'S3 download');

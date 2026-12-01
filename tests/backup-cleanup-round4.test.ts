@@ -1,11 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import {
-  CONFIG_KEY,
-  parseConfig,
-  runBackup,
-  STATUS_KEY,
-  targetKey,
-} from '../src/background/backup/scheduler';
+import { CONFIG_KEY, parseConfig, runBackup } from '../src/background/backup/scheduler';
 import { decode, encode } from '../src/backup/codec';
 import { dropboxTarget } from '../src/backup/dropbox';
 import { backupName } from '../src/backup/retention';
@@ -13,6 +7,7 @@ import { buildFullBackup } from '../src/backup/snapshot';
 import { type BackupTarget, s3Target, webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
 import { listRemoteBackups, openRemoteBackup } from '../src/sidepanel/panels/settings/full-backup';
+import { uploadSession } from './backup-uploads';
 
 vi.mock('wxt/browser', () => ({ browser: { permissions: { request: async () => true } } }));
 vi.mock('../src/sidepanel/theme-registry.svelte', () => ({ isCustomId: () => false }));
@@ -41,18 +36,15 @@ const multi = (...rows: string[]) =>
     headers: { 'Content-Type': 'application/xml' },
   });
 
-// Round 5: only names this profile recorded uploading (`own`) can be deleted.
-const recorded = (config: unknown, names: string[]) => ({
-  [STATUS_KEY]: {
-    own: { to: targetKey(parseConfig(config)).replace(/^enc:/, ''), names },
-  },
-});
+type Files = Iterable<[string, Uint8Array]>;
 
-function run(target: BackupTarget, config: unknown, day = 4, own: string[] = []) {
-  const state: Record<string, unknown> = { [CONFIG_KEY]: config, ...recorded(config, own) };
+// Round 6: only what this browser session uploaded (`own`) can be deleted.
+function run(target: BackupTarget, config: unknown, day = 4, own: Files = []) {
+  const state: Record<string, unknown> = { [CONFIG_KEY]: config };
   return runBackup(
     {
       target: () => target,
+      session: uploadSession(config, own),
       storage: {
         get: async (key) => ({ [key]: state[key] }),
         set: async (patch) => void Object.assign(state, patch),
@@ -155,7 +147,7 @@ it('a conditional WebDAV delete must protect the version whose bytes passed clea
     target,
     { target: 'webdav', webdav: dav, keep: 2, passphrase: 'current' },
     4,
-    [...files.keys()],
+    [...files].map(([n, f]) => [n, f.bytes] as [string, Uint8Array]),
   );
   expect(files.has(result.name ?? '')).toBe(true);
   expect(readOld).toBe(true);
@@ -210,7 +202,7 @@ it('truncated S3 cleanup cannot prune before ruling out future-dated copies', as
     }
     return body(files.get(name));
   });
-  const result = await run(target, { target: 's3', s3: config, keep: 1 }, 3, [past, future]);
+  const result = await run(target, { target: 's3', s3: config, keep: 1 }, 3, files);
   expect(files.has(result.name ?? '')).toBe(true);
   expect({
     deletes,
@@ -237,12 +229,13 @@ function remote() {
   return { target, files, deleted };
 }
 
-function profile(target: BackupTarget, name: string, keep = 1, own: string[] = []) {
+function profile(target: BackupTarget, name: string, keep = 1, own: Files = []) {
   const config = { interval: 'daily', keep, target: 'webdav' };
-  const state: Record<string, unknown> = { [CONFIG_KEY]: config, ...recorded(config, own) };
+  const state: Record<string, unknown> = { [CONFIG_KEY]: config };
   const clock = { day: 4, css: 'new', label: name };
   const deps = {
     target: () => target,
+    session: uploadSession(config, own),
     storage: {
       get: async (key: string) => ({ [key]: state[key] }),
       set: async (patch: Record<string, unknown>) => void Object.assign(state, patch),
@@ -263,7 +256,7 @@ it('keeps an older long name whose cut label only appears to end in the current 
   const result = await runBackup(profile(target, label).deps, true);
   expect(deleted).toEqual([]);
   expect(files.has(otherProfileFile)).toBe(true);
-  expect(result.error).toMatch(/^Retention failed: 1 copies with this device's id/);
+  expect(result.error).toMatch(/^Retention failed: 1 copies that may be this device's/);
 });
 
 it('a concurrently running copied profile cannot remove the other profile’s last usable backup', async () => {
@@ -314,13 +307,13 @@ it('a rename with the same stable id still prunes the copy this profile recorded
 it('ordinary same-device cleanup prunes past keep', async () => {
   const { target, files, deleted } = remote();
   for (const d of [1, 2]) files.set(filename(d), await payload(d, `day ${d}`));
-  const result = await runBackup(profile(target, label, 1, [filename(1), filename(2)]).deps, true);
+  const result = await runBackup(profile(target, label, 1, files).deps, true);
   expect(result.error).toBeUndefined();
   expect(deleted.sort()).toEqual([filename(1), filename(2)]);
   expect(files.size).toBe(1);
 });
 
-it('ordinary runs from an empty status record their copies and prune past keep', async () => {
+it('ordinary runs in one browser session record their copies and prune past keep', async () => {
   const { target, files, deleted } = remote();
   const p = profile(target, label, 2);
   const names: string[] = [];
@@ -337,7 +330,7 @@ it('ordinary runs from an empty status record their copies and prune past keep',
 it('over the automatic cleanup read budget, deletes nothing and warns', async () => {
   const { target, files, deleted } = remote();
   for (let d = 1; d <= 8; d++) files.set(filename(d), await payload(d, `day ${d}`));
-  const result = await runBackup(profile(target, label, 1, [...files.keys()]).deps, true);
+  const result = await runBackup(profile(target, label, 1, files).deps, true);
   expect(deleted).toEqual([]);
   expect(result.error).toMatch(/^Retention failed: too many or too large copies/);
 });
@@ -346,9 +339,8 @@ it('keeps a copy and warns when the server gives no revision for it', async () =
   const { target, files, deleted } = remote();
   files.set(filename(1), await payload(1, 'day 1'));
   const result = await runBackup(
-    profile({ ...target, read: async (n) => ({ bytes: await target.get(n) }) }, label, 1, [
-      filename(1),
-    ]).deps,
+    profile({ ...target, read: async (n) => ({ bytes: await target.get(n) }) }, label, 1, files)
+      .deps,
     true,
   );
   expect(deleted).toEqual([]);
@@ -359,7 +351,7 @@ it('S3 and Dropbox delete only the revision cleanup read', async () => {
   const sent: { url: string; init?: RequestInit }[] = [];
   const s3Config = {
     endpoint: 'https://s3.us-east-1.amazonaws.com',
-    bucket: 'b',
+    bucket: 'backups',
     region: 'x',
     prefix: '',
     accessKey: 'a',

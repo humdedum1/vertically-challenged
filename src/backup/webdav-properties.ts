@@ -45,7 +45,12 @@ function decode(value: string): string {
 // `strict` is false when the lenient read accepted syntax that XML 1.0 and Namespaces in XML forbid
 // in the lexical subset seen here (tags, attributes, declaration, comments, text outside the root),
 // or when the declared encoding is unproven or disagrees with the one the bytes were decoded as.
-function document(xml: string, encoding: ProvenEncoding): { root?: Element; strict: boolean } {
+// `vocabulary` lists the namespaces whose element names are kept; any other element has name ''.
+function document(
+  xml: string,
+  encoding: ProvenEncoding,
+  vocabulary = ['DAV:'],
+): { root?: Element; strict: boolean } {
   const root: Element = { name: '', children: [], text: '' };
   const frames = [{ tag: '', node: root, namespaces: new Map<string, string>() }];
   const token = new RegExp(
@@ -109,7 +114,7 @@ function document(xml: string, encoding: ProvenEncoding): { root?: Element; stri
       const parts = open.split(':');
       const prefix = parts.length === 2 ? (parts[0] ?? '') : '';
       if (prefix && !namespaces.has(prefix)) return { strict: false };
-      const name = namespaces.get(prefix) === 'DAV:' ? (parts.at(-1) ?? '') : '';
+      const name = vocabulary.includes(namespaces.get(prefix) ?? '') ? (parts.at(-1) ?? '') : '';
       const node: Element = { name, children: [], text: '' };
       parent.node.children.push(node);
       if (!empty) frames.push({ tag: open, node, namespaces });
@@ -217,4 +222,27 @@ export function davResources(xml: string, encoding: ProvenEncoding) {
         ),
     };
   });
+}
+
+/**
+ * The keys of a complete S3 ListObjectsV2 answer, or undefined unless the whole document is
+ * well-formed and says, in one element of its root, that nothing was left out.
+ */
+export function s3ListedKeys(xml: string): string[] | undefined {
+  if (!xmlChars.test(xml)) return;
+  try {
+    const { root, strict } = document(xml, 'utf-8', [
+      '',
+      'http://s3.amazonaws.com/doc/2006-03-01/',
+    ]);
+    if (!root || !strict || root.name !== 'ListBucketResult') return;
+    const truncated = children(root, 'IsTruncated');
+    if (truncated.length !== 1 || xmlTrim(simpleText(truncated[0])) !== 'false') return;
+    if (children(root, 'NextContinuationToken').length) return;
+    const keys = children(root, 'Contents').map((row) => {
+      const key = children(row, 'Key');
+      return key.length === 1 ? simpleText(key[0]) : '';
+    });
+    return keys.includes('') ? undefined : keys;
+  } catch {}
 }

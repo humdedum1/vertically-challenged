@@ -1,15 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { downloadsTarget } from '../src/background/backup/downloads';
-import {
-  type BackupStatus,
-  CONFIG_KEY,
-  runBackup,
-  STATUS_KEY,
-} from '../src/background/backup/scheduler';
-import { decode } from '../src/backup/codec';
+import { type BackupStatus, CONFIG_KEY, runBackup } from '../src/background/backup/scheduler';
+import { decode, encode } from '../src/backup/codec';
 import { dropboxTarget } from '../src/backup/dropbox';
+import { buildFullBackup } from '../src/backup/snapshot';
 import { type BackupTarget, oxicloudTarget, s3Target, webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
+import { uploadSession } from './backup-uploads';
 
 const browserApi = vi.hoisted(() => ({
   permissions: { contains: vi.fn() },
@@ -29,14 +26,14 @@ const row = (href: string, props: string) =>
   `<response><href>${href}</href><propstat><prop>${props}</prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
 const proof = (n: string) => multi(row(`/B/${n}`, '<resourcetype/><getetag>"1"</getetag>'));
 
-/** `own`: names this profile recorded uploading (only those can be deleted). */
-function setup(t: BackupTarget, keep = 1, own?: string[]) {
+/** `own`: what this browser session uploaded (only that can be deleted). */
+function setup(t: BackupTarget, keep = 1, own: Iterable<[string, Uint8Array]> = []) {
   const data: Record<string, unknown> = {
     [CONFIG_KEY]: { interval: 'daily', keep },
-    ...(own && { [STATUS_KEY]: { own: { to: 'downloads', names: own } } }),
   };
   const content = { css: 'first' };
   const deps = {
+    session: uploadSession({}, own),
     storage: {
       get: async (k: string) => ({ [k]: data[k] }),
       set: async (v: Record<string, unknown>) => void Object.assign(data, v),
@@ -68,7 +65,15 @@ afterEach(() => {
 
 describe('expired runs', () => {
   it('sends no DELETE after its proof missed the cleanup deadline', async () => {
-    const files = new Map<string, BodyInit>([[name, 'old']]);
+    const parts = {
+      settings: DEFAULT_SETTINGS,
+      themes: [],
+      layouts: [],
+      sessions: [],
+      customCss: 'old',
+    };
+    const old = await encode(buildFullBackup(parts, '1.0.0', new Date(0)));
+    const files = new Map<string, BodyInit>([[name, old as BodyInit]]);
     const reached = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     const methods: string[] = [];
@@ -76,11 +81,7 @@ describe('expired runs', () => {
       const n = new URL(String(url)).pathname.split('/').at(-1) ?? '';
       methods.push(init?.method ?? '');
       if (init?.method === 'PUT') files.set(n, init.body as BodyInit);
-      if (init?.method === 'GET')
-        // the old copy reads as a real backup
-        return new Response(files.get(n === name ? ([...files.keys()][1] ?? n) : n), {
-          headers: { ETag: '"1"' },
-        });
+      if (init?.method === 'GET') return new Response(files.get(n), { headers: { ETag: '"1"' } });
       if (init?.method !== 'PROPFIND') return new Response(null, { status: 204 });
       if (new Headers(init.headers).get('Depth') === '1')
         return multi(
@@ -91,7 +92,7 @@ describe('expired runs', () => {
       await resume.promise;
       return proof(n);
     });
-    const { deps } = setup(t, 1, [name]);
+    const { deps } = setup(t, 1, [[name, old]]);
     const run = runBackup(deps);
     await reached.promise;
     await vi.advanceTimersByTimeAsync(LIMIT);
@@ -198,7 +199,7 @@ describe('targets send nothing after the deadline aborts them', () => {
       {
         endpoint: 'https://s3.us-east-1.amazonaws.com',
         region: 'x',
-        bucket: 'b',
+        bucket: 'backups',
         prefix: '',
         accessKey: 'a',
         secretKey: 's',

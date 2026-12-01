@@ -557,10 +557,12 @@ export function startBackground(): void {
     ambiguous: boolean;
     scope?: ReplacementScope;
     releaseAdoptions: Map<number, () => void>;
+    /** When the chain timer fires; every hold in the chain persists this same end. */
+    until: number;
     timer: ReturnType<typeof setTimeout>;
   };
   const replacements = new Map<number, ReplacementChain>();
-  let pendingReplacementChecks = new Map<ReplacementChain, TabInfo>();
+  let pendingReplacementChecks = new Map<ReplacementChain, ReplacementScope & { id: number }>();
   const MAX_REPLACEMENT_IDS = 2048;
   let replacementOverflowUntil = 0;
   const forgetReplacement = (chain: ReplacementChain) => {
@@ -639,6 +641,7 @@ export function startBackground(): void {
           ids: [],
           ambiguous: false,
           releaseAdoptions: new Map(),
+          until: now + REPLACEMENT_TIMEOUT_MS,
           timer: setTimeout(() => {
             forgetReplacement(entry);
             for (const release of entry.releaseAdoptions.values()) release();
@@ -665,6 +668,7 @@ export function startBackground(): void {
             () => entry.scope,
             () => !entry.ambiguous,
             () => entry.ids[0],
+            entry.until,
           ),
         );
       }
@@ -679,7 +683,10 @@ export function startBackground(): void {
         markResync(t.windowId);
       },
       () => {
-        if (chain?.scope && currentTail(chain, added)) markResync(chain.scope.windowId);
+        if (!chain?.scope || !currentTail(chain, added)) return;
+        // The window read stands in for the lookup: the tail must be listed there, pinned.
+        pendingReplacementChecks.set(chain, { id: added, ...chain.scope });
+        markResync(chain.scope.windowId);
       },
     );
   });

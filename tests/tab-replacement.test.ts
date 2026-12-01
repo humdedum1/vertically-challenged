@@ -213,7 +213,7 @@ it.each([{ result: 'rejects first' }, { result: 'resolves last' }])(
   },
 );
 
-it('adopts a still-live replacement normally when its lookup never succeeds', async () => {
+it('rebinds a still-live replacement from the window read when its lookup never succeeds', async () => {
   const { replace, attach, savedLayout } = await fixture();
   api.tabs.get.mockRejectedValueOnce(new Error('Tab lookup failed'));
   replace(20, 10);
@@ -221,14 +221,41 @@ it('adopts a still-live replacement normally when its lookup never succeeds', as
   attach(99, { newWindowId: 1 });
   await vi.advanceTimersByTimeAsync(6000);
 
-  expect(flattenItems(savedLayout()).map(({ id, tabId }) => [id, tabId])).toEqual(
-    expect.arrayContaining([
-      ['i10', null],
-      ['i11', 11],
-      [expect.any(String), 20],
-    ]),
+  expect(flattenItems(savedLayout()).map(({ id, tabId }) => [id, tabId])).toEqual([
+    ['i10', 20],
+    ['i11', 11],
+  ]);
+});
+
+it('leaves the row unbound when the read after a rejected lookup omits the replacement', async () => {
+  const { replace, savedLayout } = await fixture();
+  api.tabs.get.mockRejectedValueOnce(new Error('Tab lookup failed'));
+  api.tabs.query.mockResolvedValue([tab(11, 1)]);
+  replace(20, 10);
+  await vi.advanceTimersByTimeAsync(6000);
+
+  expect(flattenItems(savedLayout()).map(({ id, tabId }) => [id, tabId])).toEqual([
+    ['i10', null],
+    ['i11', 11],
+  ]);
+});
+
+it('every hold in a replacement chain ends at the chain deadline', async () => {
+  const { replace } = await fixture();
+  api.tabs.get.mockReturnValue(new Promise(() => {}));
+  const start = Date.now();
+  replace(20, 10);
+  await vi.advanceTimersByTimeAsync(4000);
+  replace(30, 20);
+  await vi.advanceTimersByTimeAsync(10);
+
+  const held = api.storage.session.set.mock.calls
+    .map(([write]) => write['vc:held'] as { replacements: { tabId: number; until: number }[] })
+    .filter((write) => write !== undefined)
+    .at(-1);
+  expect(held?.replacements.find((r) => r.tabId === 30)?.until).toBe(
+    start + REPLACEMENT_TIMEOUT_MS,
   );
-  expect(flattenItems(savedLayout())).toHaveLength(3);
 });
 
 it('ignores the first hop when its lookup is still pending past expiry', async () => {
@@ -499,8 +526,8 @@ it('queries the known window after a rejected replacement lookup without a rescu
   w.replace(20, 10);
   await advance(REPLACEMENT_TIMEOUT_MS + 300);
 
-  expect.soft(w.rows()).toContainEqual(['i10', null]);
-  expect.soft(w.rows().some(([id, tabId]) => id !== 'i10' && tabId === 20)).toBe(true);
+  expect.soft(w.rows()).toContainEqual(['i10', 20]);
+  expect.soft(w.rows().filter(([, tabId]) => tabId === 20)).toHaveLength(1);
   expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 1 });
 });
 

@@ -255,3 +255,14 @@ describe('reconcile', () => {
     }
   });
 });
+
+it('places carried and adopted trailing rows in Chrome order', () => {
+  const l = layout([], [item('a', 1), item('b', 2), item('c', 3)]);
+  const tabs = [1, 2, 4, 3].map((id) => pinnedTab(id, { url: `https://example.com/${id}` }));
+  const r = reconcile(deepFreeze(l), 1, tabs, lookup(tabs), {
+    inFlight: false,
+    carried: new Set(['c']),
+  });
+  expect(liveTabs(r.layout)).toEqual([1, 2, 4, 3]);
+  expect(r.moves).toEqual([]);
+});

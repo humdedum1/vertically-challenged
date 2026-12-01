@@ -185,7 +185,9 @@ function adoptChromeOrder(
   );
   const lastKept = [...kept].at(-1);
   const end = lastKept === undefined ? -1 : (pos.get(lastKept) as number);
-  for (const id of freshIds) if ((pos.get(id) ?? -1) > end) kept.add(id);
+  // Only those already in Chrome's relative order; the rest are placed beside them below.
+  const trailing = layoutOrder.filter((id) => freshIds.has(id) && (pos.get(id) as number) > end);
+  for (const id of longestIncreasing(trailing, (id) => pos.get(id) as number)) kept.add(id);
 
   let out = l;
   for (let k = 0; k < chrome.length; k++) {

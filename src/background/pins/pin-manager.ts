@@ -1442,15 +1442,15 @@ export class PinManager {
       ids = [...ids, ...this.deps.windows().map((w) => w.id)];
       this.publishSetups();
     }
-    const changed = this.transferPinned();
     const unread = this.deps.unread?.();
-    const todo = [...new Set([...ids, ...this.skipped, ...changed])];
+    const { touched: changed, waiting } = this.transferPinned(unread);
+    const todo = [...new Set([...ids, ...this.skipped, ...changed, ...waiting])];
     const passes = new Map<number, number>();
     for (let w = todo.shift(); w !== undefined; w = todo.shift()) {
       const n = (passes.get(w) ?? 0) + 1;
       if (n > MAX_PASSES) continue;
       passes.set(w, n);
-      if (unread?.has(w)) {
+      if (unread?.has(w) || waiting.has(w)) {
         this.skipped.add(w);
         continue;
       }
@@ -1636,16 +1636,27 @@ export class PinManager {
    * and Essentials placement in the panel stay recognisable). Done before any reconcile
    * so the target's rule 2 doesn't mint a second item for the tab.
    */
-  private transferPinned(): Set<number> {
+  private transferPinned(unread: ReadonlySet<number | undefined> | undefined): {
+    touched: Set<number>;
+    waiting: Set<number>;
+  } {
     const touched = new Set<number>();
+    // Both ends of a move seen while either is unread wait, untouched, for a fresh read.
+    const waiting = new Set<number>();
     for (const [windowId, layoutId] of [...this.bindings]) {
       let layout = this.layouts.get(layoutId);
       if (!layout) continue;
       for (const item of flattenItems(layout)) {
-        // A tab our command is moving here is not a drag back to where it came from.
-        if (item.tabId === null || this.pending.has(item.tabId)) continue;
+        if (item.tabId === null) continue;
         const t = this.deps.store.get(item.tabId);
         if (!t?.pinned || t.windowId === windowId || this.closed.has(t.windowId)) continue;
+        if (unread?.has(windowId) || unread?.has(t.windowId)) {
+          waiting.add(windowId);
+          waiting.add(t.windowId);
+          continue;
+        }
+        // A tab our command is moving here is not a drag back to where it came from.
+        if (this.pending.has(item.tabId)) continue;
         // A full target can't take it; it stays here, dormant, rather than being lost.
         layout = this.appendPinned(t.windowId, item)
           ? removeItem(layout, item.id)
@@ -1655,7 +1666,7 @@ export class PinManager {
       }
       this.layouts.set(layoutId, layout);
     }
-    return touched;
+    return { touched, waiting };
   }
 
   /** Appends to the window's pinned root; false when the window is gone or the layout is full. */
@@ -1711,6 +1722,8 @@ export class PinManager {
         pinned.map((t) => t.id),
       );
       this.release(entry);
+      // `stale` still keeps the unchanged order from being adopted; a later native drag counts.
+      if (!this.inFlight.has(w) && this.heldOrder.delete(w)) this.writeHeld();
       return;
     }
     this.retries.set(w, n);
@@ -1776,7 +1789,11 @@ export class PinManager {
     this.lastHeld = json;
     this.writes = this.writes
       .then(() => this.deps.storage.session.set({ [HELD_KEY]: held }))
-      .catch((err: unknown) => console.warn('[vc] saving held pins failed', err));
+      .catch((err: unknown) => {
+        // The next publish retries it, unless a newer snapshot is already queued.
+        if (this.lastHeld === json) this.lastHeld = '';
+        console.warn('[vc] saving held pins failed', err);
+      });
   }
 
   // --- Setups ----------------------------------------------------------------------------

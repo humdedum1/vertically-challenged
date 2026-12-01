@@ -2223,6 +2223,12 @@ it('N4: a held replacement still counts toward the size of a backup matching win
   expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
     expect.objectContaining({ id: 'unmatched', homeUrl: home, tabId: 12 }),
   );
+  expect(disk.bindings).toEqual([{ layoutId: ID(1), windowId: 1 }]);
+  const imported = disk.layouts.find((l) => l.name === 'Imported backup');
+  expect(imported?.id).not.toBe(ID(1));
+  expect(imported && flattenItems(imported)).toEqual([
+    expect.objectContaining({ homeUrl: matched.url, tabId: null }),
+  ]);
 });
 
 it('backup import carries unmatched live rows into the layout it restores', async () => {
@@ -2374,6 +2380,80 @@ describe('unread windows', () => {
     expect(ids(t.pins)).toEqual(['i11', 'i12', 'i10']);
   });
 
+  it('a held panel reorder whose moves all fail does not undo a later native drag', async () => {
+    const t = start(async () => {
+      throw new Error('Tabs cannot be edited right now');
+    });
+    vi.spyOn(console, 'debug').mockImplementation(() => {});
+    await t.pins.loaded;
+    await settle();
+    t.unread.add(1);
+    await t.pins.mutate(1, toEnd);
+    t.unread.clear();
+    await t.pins.afterFlush([]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const attempted = t.moves.length;
+    expect(attempted).toBeGreaterThan(0);
+    expect(ids(t.pins)).toEqual(['i11', 'i12', 'i10']);
+    t.resync(1, [tabs[1], tabs[0], tabs[2]] as TabInfo[]);
+    await t.pins.afterFlush([1]);
+    await settle();
+    expect(ids(t.pins)).toEqual(['i11', 'i10', 'i12']);
+    expect(t.moves).toHaveLength(attempted);
+  });
+
+  it.each([1, 2])(
+    'a cross-window move seen while window %i is unread keeps the row in its folder',
+    async (stale) => {
+      const a = pinned(10, 1, 'https://a.test/');
+      const b = pinned(11, 1, 'https://b.test/');
+      const c = pinned(20, 2, 'https://c.test/');
+      const box: PinNode = {
+        kind: 'folder',
+        id: 'f',
+        name: 'F',
+        icon: 'folder',
+        collapsed: false,
+        children: [item('ia', a.url, 10)],
+      };
+      const src = { ...layout(1, [item('ib', b.url, 11)]), pinned: [box, item('ib', b.url, 11)] };
+      const dst = layout(2, [item('ic', c.url, 20)]);
+      const t = setup({
+        windows: { 1: [a, b], 2: [c] },
+        local: {
+          [LAYOUTS_KEY]: stored(
+            [src, dst],
+            [
+              { layoutId: ID(1), windowId: 1 },
+              { layoutId: ID(2), windowId: 2 },
+            ],
+          ),
+        },
+        session: { [ALIVE_KEY]: true },
+      });
+      const unread = new Set<number>();
+      t.deps.unread = () => unread;
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      // An outdated read shows the tab in window 2; its return to window 1 is still unread.
+      unread.add(stale);
+      t.resync(1, [b]);
+      t.resync(2, [c, { ...a, windowId: 2 }]);
+      await pins.afterFlush([1, 2]);
+      unread.clear();
+      t.resync(1, [a, b]);
+      t.resync(2, [c]);
+      await pins.afterFlush([1, 2]);
+      await settle();
+      expect(pins.layoutOf(1).pinned).toMatchObject([
+        { id: 'f', children: [{ id: 'ia', tabId: 10 }] },
+        { id: 'ib', tabId: 11 },
+      ]);
+      expect(flattenItems(pins.layoutOf(2)).map((i) => i.id)).toEqual(['ic']);
+    },
+  );
+
   it('a rename does not hold the order against a later native drag', async () => {
     const t = start();
     await t.pins.loaded;
@@ -2504,4 +2584,37 @@ it('K1: publishes the moving marker before clearing a saved held order', async (
   await settle();
   expect(commits).toEqual(['moving', 'held-clear']);
   expect(t.store.order(1)).toEqual([12, 11, 20]);
+});
+
+it('retries a held replacement whose session write failed', async () => {
+  const t = setup({
+    windows: { 1: [pinned(10, 1, 'https://a.test/')] },
+    session: { [ALIVE_KEY]: true },
+  });
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  const set = t.session.set;
+  let fail = true;
+  t.session.set = async (items) => {
+    if (fail && HELD_KEY in items) {
+      fail = false;
+      throw new Error('session write failed');
+    }
+    return set(items);
+  };
+  pins.deferReplacementAdoption(
+    20,
+    () => ({ windowId: 1, incognito: false }),
+    () => true,
+    () => 10,
+  );
+  await vi.advanceTimersByTimeAsync(10);
+  expect(fail).toBe(false);
+  await pins.afterFlush([1]);
+  await vi.advanceTimersByTimeAsync(10);
+  expect(t.session.data.get(HELD_KEY)).toMatchObject({
+    replacements: [{ tabId: 20, sourceTabId: 10 }],
+  });
 });

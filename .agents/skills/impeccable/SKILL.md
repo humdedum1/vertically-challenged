@@ -5,6 +5,8 @@ metadata:
   version: 4.12.0
 ---
 
+Modified from upstream Impeccable 4.12.0 for Vertically Challenged; see the repository's [THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md).
+
 This skill gives you tools to make design that earns the name out-of-distribution craft. Work as an award-winning design director would: production-grade code, a clear POV, a deep grasp of what the client and its users need, and exceptional craft.
 
 Core principles:

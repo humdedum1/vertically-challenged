@@ -34,4 +34,9 @@ output/
 .agents/skills/*
 !.agents/skills/dod/
 !.agents/skills/impeccable/
+.agents/skills/impeccable/scripts/bin/
 skills-lock.json
+
+# Local Impeccable state; shared config stays visible
+.impeccable/config.local.json
+.impeccable/live/sessions/

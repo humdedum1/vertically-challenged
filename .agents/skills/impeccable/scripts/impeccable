@@ -214,12 +214,13 @@ fetch_url() {
 # idle and whose owner PID is gone (the age covers a curl outliving its
 # launcher). A cache it cannot write is reported later, never here.
 sweep_stale_parts() {
-  find "$cache_root/bin" -mindepth 2 -maxdepth 2 -type f -name '.impeccable.part.*' -mmin +60 2>/dev/null |
-    while IFS= read -r part; do
+  find "$cache_root/bin" -mindepth 2 -maxdepth 2 -type f -name '.impeccable.part.*' -mmin +60 -exec sh -c '
+    for part do
       owner=${part##*.part.}
-      case "$owner" in ''|*[!0-9]*) continue ;; esac
+      case "$owner" in ""|*[!0-9]*) continue ;; esac
       kill -0 "$owner" 2>/dev/null || rm -- "$part" 2>/dev/null || :
     done
+  ' sh {} + 2>/dev/null || :
 }
 check_download() {
   download_file=${1:-$tmp}

@@ -154,9 +154,9 @@ export function dropboxTarget(c: DropboxConfig, fetcher: Fetch = fetch): BackupT
       });
       if (!res.ok) throw new Error(`Dropbox upload failed (HTTP ${res.status})`);
     },
-    async list(signal) {
+    async list() {
       const names: string[] = [];
-      let r = (await (await rpc('/2/files/list_folder', { path: '' }, signal)).json()) as Record<
+      let r = (await (await rpc('/2/files/list_folder', { path: '' })).json()) as Record<
         string,
         unknown
       >;
@@ -165,22 +165,9 @@ export function dropboxTarget(c: DropboxConfig, fetcher: Fetch = fetch): BackupT
           if (typeof e.name === 'string') names.push(e.name);
         if (r.has_more !== true) return names;
         r = (await (
-          await rpc('/2/files/list_folder/continue', { cursor: r.cursor }, signal)
+          await rpc('/2/files/list_folder/continue', { cursor: r.cursor })
         ).json()) as Record<string, unknown>;
       }
-    },
-    async delete(name, signal, version) {
-      // parent_rev makes Dropbox refuse the delete if the file changed since cleanup read it.
-      await rpc('/2/files/delete_v2', { path: `/${name}`, parent_rev: version }, signal);
-    },
-    async read(name, signal, count) {
-      const res = await download(name, signal);
-      let rev: unknown;
-      try {
-        rev = JSON.parse(res.headers.get('Dropbox-API-Result') ?? '').rev;
-      } catch {}
-      const version = typeof rev === 'string' && rev && !res.redirected ? rev : undefined;
-      return { version, bytes: await readBody(res, count) };
     },
     get: async (name, signal) => readBody(await download(name, signal)),
   };

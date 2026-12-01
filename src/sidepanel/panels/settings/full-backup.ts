@@ -99,7 +99,7 @@ export async function listRemoteBackups(
 ): Promise<string[]> {
   const t = await remoteTarget(cfg, unchanged);
   listed = { cfg, t };
-  return (await (t.listRestorable ?? t.list)())
+  return (await t.list())
     .filter((n) => BACKUP_FILE.test(n))
     .sort()
     .reverse();

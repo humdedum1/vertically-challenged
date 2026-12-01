@@ -581,7 +581,6 @@ export function startBackground(): void {
   // --- Scheduled full backup (see backup/scheduler.ts) -------------------------------------
   const backupDeps = {
     storage: browser.storage.local,
-    session: browser.storage.session,
     target: (cfg: BackupConfig) => makeTarget(cfg, downloadsTarget),
     version: browser.runtime.getManifest().version,
     device: async () => {

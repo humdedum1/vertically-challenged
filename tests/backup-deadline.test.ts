@@ -1,12 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { downloadsTarget } from '../src/background/backup/downloads';
 import { type BackupStatus, CONFIG_KEY, runBackup } from '../src/background/backup/scheduler';
-import { decode, encode } from '../src/backup/codec';
+import { decode } from '../src/backup/codec';
 import { dropboxTarget } from '../src/backup/dropbox';
-import { buildFullBackup } from '../src/backup/snapshot';
 import { type BackupTarget, oxicloudTarget, s3Target, webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
-import { uploadSession } from './backup-uploads';
 
 const browserApi = vi.hoisted(() => ({
   permissions: { contains: vi.fn() },
@@ -24,16 +22,13 @@ const multi = (rows: string) =>
   });
 const row = (href: string, props: string) =>
   `<response><href>${href}</href><propstat><prop>${props}</prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
-const proof = (n: string) => multi(row(`/B/${n}`, '<resourcetype/><getetag>"1"</getetag>'));
 
-/** `own`: what this browser session uploaded (only that can be deleted). */
-function setup(t: BackupTarget, keep = 1, own: Iterable<[string, Uint8Array]> = []) {
+function setup(t: BackupTarget) {
   const data: Record<string, unknown> = {
-    [CONFIG_KEY]: { interval: 'daily', keep },
+    [CONFIG_KEY]: { interval: 'daily', keep: 1 },
   };
   const content = { css: 'first' };
   const deps = {
-    session: uploadSession({}, own),
     storage: {
       get: async (k: string) => ({ [k]: data[k] }),
       set: async (v: Record<string, unknown>) => void Object.assign(data, v),
@@ -64,44 +59,6 @@ afterEach(() => {
 });
 
 describe('expired runs', () => {
-  it('sends no DELETE after its proof missed the cleanup deadline', async () => {
-    const parts = {
-      settings: DEFAULT_SETTINGS,
-      themes: [],
-      layouts: [],
-      sessions: [],
-      customCss: 'old',
-    };
-    const old = await encode(buildFullBackup(parts, '1.0.0', new Date(0)));
-    const files = new Map<string, BodyInit>([[name, old as BodyInit]]);
-    const reached = Promise.withResolvers<void>();
-    const resume = Promise.withResolvers<void>();
-    const methods: string[] = [];
-    const t = webdavTarget(dav, async (url, init) => {
-      const n = new URL(String(url)).pathname.split('/').at(-1) ?? '';
-      methods.push(init?.method ?? '');
-      if (init?.method === 'PUT') files.set(n, init.body as BodyInit);
-      if (init?.method === 'GET') return new Response(files.get(n), { headers: { ETag: '"1"' } });
-      if (init?.method !== 'PROPFIND') return new Response(null, { status: 204 });
-      if (new Headers(init.headers).get('Depth') === '1')
-        return multi(
-          row('/B/', '<resourcetype><collection/></resourcetype>') +
-            [...files.keys()].map((f) => row(`/B/${f}`, '<resourcetype/>')).join(''),
-        );
-      reached.resolve();
-      await resume.promise;
-      return proof(n);
-    });
-    const { deps } = setup(t, 1, [[name, old]]);
-    const run = runBackup(deps);
-    await reached.promise;
-    await vi.advanceTimersByTimeAsync(LIMIT);
-    expect((await run).error).toBe('Retention failed: The server did not finish in time');
-    resume.resolve();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(methods).not.toContain('DELETE');
-  });
-
   it('starts no readback after its PUT missed the upload deadline', async () => {
     const reached = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
@@ -187,12 +144,6 @@ describe('targets send nothing after the deadline aborts them', () => {
     expect(await requests(2, missing, put)).toEqual([`PUT /B/${name}`, 'MKCOL /B']);
   });
 
-  it('WebDAV: DELETE after a valid proof', async () => {
-    const del = async (f: typeof fetch, s: AbortSignal) =>
-      webdavTarget(dav, f).delete?.(name, s, '"1"');
-    expect(await requests(1, () => proof(name), del)).toEqual([`PROPFIND /B/${name}`]);
-  });
-
   it('S3: the request being signed', async () => {
     const f = vi.fn();
     const t = s3Target(
@@ -207,13 +158,7 @@ describe('targets send nothing after the deadline aborts them', () => {
       f,
     );
     const stop = new AbortController();
-    const calls = [
-      t.put(name, bytes, stop.signal),
-      t.delete?.(name, stop.signal, '"1"'),
-      t.read?.(name, stop.signal),
-      t.get?.(name, stop.signal),
-      t.list?.(stop.signal),
-    ];
+    const calls = [t.put(name, bytes, stop.signal), t.get?.(name, stop.signal)];
     // Every rejection is handled before the abort, so none can surface as unhandled.
     const settled = Promise.allSettled(calls);
     stop.abort(abort);
@@ -222,23 +167,16 @@ describe('targets send nothing after the deadline aborts them', () => {
     expect(f).not.toHaveBeenCalled();
   });
 
-  it('Dropbox: the request waiting for a token, and the next listing page', async () => {
-    const token = () =>
-      Response.json({ access_token: 't', entries: [], has_more: true, cursor: 'c' });
+  it('Dropbox: the request waiting for a token', async () => {
+    const token = () => Response.json({ access_token: 't' });
     const c = { appKey: 'k', refreshToken: 'r' };
     for (const call of [
       (t: BackupTarget, s: AbortSignal) => t.put(name, bytes, s),
       (t: BackupTarget, s: AbortSignal) => t.get?.(name, s),
-      (t: BackupTarget, s: AbortSignal) => t.delete?.(name, s, 'rev'),
-      (t: BackupTarget, s: AbortSignal) => t.list?.(s),
     ])
       expect(await requests(1, token, async (f, s) => call(dropboxTarget(c, f), s))).toEqual([
         'POST /oauth2/token',
       ]);
-    expect(await requests(2, token, async (f, s) => dropboxTarget(c, f).list?.(s))).toEqual([
-      'POST /oauth2/token',
-      'POST /2/files/list_folder',
-    ]);
   });
 
   it('OxiCloud: layout checks, and the upload after its permission check', async () => {

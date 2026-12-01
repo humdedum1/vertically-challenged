@@ -9,7 +9,6 @@ import {
   parseConfig,
   parseStatus,
   prepareSave,
-  RETENTION_ERROR_PREFIX,
   STATUS_KEY,
   type TargetKind,
 } from '../../../background/backup/scheduler';
@@ -116,11 +115,7 @@ async function runNow(): Promise<void> {
 }
 
 const last = $derived(status.at ? new Date(status.at).toLocaleString() : 'never');
-const problem = $derived.by(() => {
-  const text = error || status.error || '';
-  if (text.startsWith(RETENTION_ERROR_PREFIX)) return `Backup saved. ${text}`;
-  return error || (text && `Last run failed: ${text}`);
-});
+const problem = $derived(error || (status.error ? `Last run failed: ${status.error}` : ''));
 const redirectUri = browser.identity?.getRedirectURL?.() ?? '';
 const insecure = $derived(
   (cfg.target === 'webdav' && isPlainHttp(cfg.webdav.url)) ||
@@ -211,31 +206,11 @@ const remote = $derived(cfg.target !== 'downloads');
       <option value="weekly">Weekly</option>
     </Select>
   </Field>
-  {#if cfg.target === 'oxicloud'}
+  {#if remote}
     <p class="hint">
-      OxiCloud keeps every copy: old backups are never deleted automatically. Remove them in
-      OxiCloud when you no longer need them.
+      Every copy stays on the server until you remove it by hand, so copies pile up. Delete old
+      ones there when you no longer need them.
     </p>
-  {:else if remote}
-    <Field label="Copies to keep" for="vc-backup-keep">
-      <Select id="vc-backup-keep" value={String(cfg.keep)} onchange={(v) => (cfg.keep = Number(v))}>
-        {#each [3, 7, 14, 30] as n}<option value={String(n)}>{n}</option>{/each}
-      </Select>
-    </Field>
-    {#if cfg.target === 'webdav'}
-      <p class="hint">
-        Deleting old copies needs a server that enforces <span class="nowrap">If-Match</span> on DELETE. A server that ignores
-        it can delete a changed or replaced item without warning. For OxiCloud, choose the OxiCloud
-        target and remove old copies yourself.
-      </p>
-    {:else if cfg.target === 's3'}
-      <p class="hint">
-        Old copies are deleted automatically only on Amazon S3 (an
-        <span class="nowrap">s3.&lt;region&gt;.amazonaws.com</span> endpoint), which
-        enforces <span class="nowrap">If-Match</span> on DELETE. Other S3-compatible services keep
-        every copy and show a warning; remove old copies there yourself.
-      </p>
-    {/if}
   {/if}
 
   {#if insecure}
@@ -250,29 +225,6 @@ const remote = $derived(cfg.target !== 'downloads');
       {#if remote}
         Only the server you choose is contacted; the browser asks permission for that address
         alone.
-        {#if cfg.target === 'oxicloud'}
-          Old copies stay on the server until you delete them.
-        {:else if cfg.target === 'webdav'}
-          After a successful backup, cleanup deletes only copies uploaded since this browser was
-          started, with the same settings and login, that still hold exactly what was sent and open
-          with the current passphrase: the oldest, beyond the number to keep. Copies from before a
-          browser restart or extension update, with an earlier passphrase, changed on the server or
-          without a clear owner stay until you remove them by hand, with a warning.
-          Nothing is deleted when the listing is incomplete, a copy is dated after the run, or
-          there are too many or too large copies to check. Each deletion needs the strong <span class="nowrap">ETag</span> the
-          download returned, unchanged and with no redirect; otherwise the copy stays and a
-          warning shows, though deletions already made stay made. The server must also enforce
-          <span class="nowrap">If-Match</span>, as noted above.
-        {:else}
-          After a successful backup, cleanup deletes only copies uploaded since this browser was
-          started, with the same settings and login, that still hold exactly what was sent and open
-          with the current passphrase: the oldest, beyond the number to keep, and only if each is
-          still the revision it read. Copies from before a browser restart or extension update, with
-          an earlier passphrase, changed on the server or without a clear owner stay until you remove
-          them by hand, with a warning. Nothing is deleted when the listing is incomplete (S3 checks one
-          page of up to 1,000 files), a copy is dated after the run, or there are too many or too
-          large copies to check.
-        {/if}
         Without a passphrase the server can read every saved URL.
       {:else}
         Saved to Downloads/Vertically Challenged Backups. Browsers can’t delete old files for you.
@@ -289,9 +241,6 @@ const remote = $derived(cfg.target !== 'downloads');
     </div>
   {/if}
   <p class="hint" role="status">{saved ? 'Saved. ' : ''}Last backup: {last}{status.name ? ` (${status.name})` : ''}</p>
-  {#if status.cleanup && !problem}
-    <p class="hint">Cleanup of old copies has not finished. If it was interrupted, the next backup repeats it.</p>
-  {/if}
   <p class="error" role="alert">{problem}</p>
 </div>
 
@@ -301,7 +250,6 @@ const remote = $derived(cfg.target !== 'downloads');
   .hint, .error { margin: 0; font-size: calc(var(--font-size) - 1px); color: var(--mOnSurfaceVariant); }
   .error { color: var(--mError); }
   .error:empty { display: none; }
-  .nowrap { white-space: nowrap; }
   .how summary { cursor: pointer; font-size: calc(var(--font-size) - 1px); color: var(--mOnSurfaceVariant); }
   .how p { margin-top: 6px; }
 </style>

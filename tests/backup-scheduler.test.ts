@@ -13,13 +13,11 @@ import {
   type StorageLike,
   targetKey,
 } from '../src/background/backup/scheduler';
-import { decode, encode } from '../src/backup/codec';
+import { decode } from '../src/backup/codec';
 import { makeTarget } from '../src/backup/make-target';
-import { BACKUP_FILE, backupName, selectToDelete } from '../src/backup/retention';
-import { buildFullBackup } from '../src/backup/snapshot';
-import { oxicloudTarget, webdavTarget } from '../src/backup/targets';
+import { BACKUP_FILE, backupName } from '../src/backup/retention';
+import { oxicloudTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
-import { uploadSession } from './backup-uploads';
 
 // A fixed attempt id, so names are exact and same-second runs must still differ without it.
 beforeEach(() => {
@@ -36,30 +34,19 @@ function store(
     set: async (items) => void Object.assign(data, items),
   };
 }
-const oldBackup = () =>
-  encode(
-    buildFullBackup(
-      { settings: DEFAULT_SETTINGS, themes: [], layouts: [], sessions: [], customCss: 'old' },
-      '1.0.0',
-      new Date(0),
-    ),
-  );
 function target(): BackupTarget & { files: Map<string, Uint8Array> } {
   const files = new Map<string, Uint8Array>();
   return {
     files,
     put: async (n, b) => void files.set(n, b),
     list: async () => [...files.keys()],
-    delete: async (n) => void files.delete(n),
     get: async (n) => files.get(n) ?? new Uint8Array(),
-    read: async (n) => ({ bytes: files.get(n) ?? new Uint8Array(), version: '"v"' }),
   };
 }
 const setup = (cfg: unknown, t: BackupTarget, content = { css: 'a' }, clock = { n: 0 }) => {
   const storage = store({ [CONFIG_KEY]: cfg });
   const deps = {
     storage,
-    session: uploadSession(),
     target: () => t,
     version: '1.0.0',
     device: async () => 'laptop-aa00000000',
@@ -75,15 +62,13 @@ const setup = (cfg: unknown, t: BackupTarget, content = { css: 'a' }, clock = { 
   return { storage, deps, content };
 };
 
-describe('retention', () => {
-  it('names files sortably and keeps only the newest N of our own files', () => {
+describe('file names', () => {
+  it('names files sortably', () => {
     const names = [1, 2, 3, 4].map((s) =>
       backupName(new Date(Date.UTC(2026, 0, 1, 0, 0, s)), 'My PC!'),
     );
     expect(names[0]).toMatch(/^vc-backup-20260101-000001-My-PC\.vcb$/);
-    const all = [...names, 'holiday.jpg'];
-    expect(selectToDelete(all, 2)).toEqual([names[1], names[0]]);
-    expect(selectToDelete(all, 0)).toHaveLength(3); // always keeps at least the newest
+    expect([...names].sort()).toEqual(names);
   });
 });
 
@@ -100,7 +85,7 @@ describe('runBackup', () => {
     expect((storage.data[STATUS_KEY] as { name: string }).name).toMatch(/laptop-aa00000000\.vcb$/);
   });
 
-  it('skips unchanged content unless forced, and prunes old copies', async () => {
+  it('skips unchanged content unless forced, and keeps every copy', async () => {
     const t = target();
     const { deps, content } = setup({ interval: 'daily', keep: 2 }, t);
     await runBackup(deps);
@@ -109,203 +94,7 @@ describe('runBackup', () => {
     await runBackup(deps, true);
     content.css = 'b';
     await runBackup(deps);
-    expect(t.files.size).toBe(2);
-  });
-
-  it('keeps a verified WebDAV backup when retention cannot read the listing', async () => {
-    const webdav = { url: 'https://cloud.example/Backups', user: 'me', password: 'pw' };
-    const requests: string[] = [];
-    const files = new Map<string, ArrayBuffer>();
-    const t = webdavTarget(webdav, async (url, init) => {
-      const request = new Request(url, init);
-      const { method } = request;
-      requests.push(method);
-      if (method === 'PUT') {
-        files.set(request.url, await request.arrayBuffer());
-        return new Response(null, { status: 201 });
-      }
-      if (method === 'PROPFIND') return new Response('<multistatus', { status: 207 });
-      if (method === 'GET') return new Response(files.get(request.url));
-      return new Response(null, { status: 405 });
-    });
-    const { storage, deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
-    const first = await runBackup(deps);
-    const second = await runBackup(deps);
-
-    expect(requests).toEqual(['PUT', 'GET', 'PROPFIND']);
-    expect(first).toMatchObject({
-      name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
-      at: Date.UTC(2026, 0, 1),
-      error: 'Retention failed: WebDAV listing could not be read',
-    });
-    expect(second).toEqual({
-      ...first,
-      skipped: true,
-      checkedAt: Date.UTC(2026, 0, 1, 0, 0, 1),
-    });
-    expect(storage.data[STATUS_KEY]).toEqual(second);
-
-    const forced = await runBackup(deps, true);
-    expect(forced.name).toBe('vc-backup-20260101-000002--00000000-laptop-aa00000000.vcb');
-    expect(requests).toEqual(['PUT', 'GET', 'PROPFIND', 'PUT', 'GET', 'PROPFIND']);
-  });
-
-  it('keeps the verified upload and warns when a deletion recheck is unreadable', async () => {
-    const webdav = { url: 'https://cloud.example/Backups', user: 'me', password: 'pw' };
-    const old = [
-      'vc-backup-20251230-000000-laptop-aa00000000.vcb',
-      'vc-backup-20251231-000000-laptop-aa00000000.vcb',
-    ];
-    const bytes = await oldBackup();
-    const files = new Map(old.map((n) => [`/Backups/${n}`, bytes.slice().buffer]));
-    const methods: string[] = [];
-    const entry = (path: string, type: string) =>
-      `<response><href>${path}</href><propstat><prop><resourcetype>${type}</resourcetype>` +
-      '<getetag>"e"</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response>';
-    const t = webdavTarget(webdav, async (url, init) => {
-      const request = new Request(url, init);
-      methods.push(`${request.method} ${request.headers.get('Depth') ?? ''}`.trim());
-      if (request.method === 'PUT') {
-        files.set(new URL(request.url).pathname, await request.arrayBuffer());
-        return new Response(null, { status: 201 });
-      }
-      if (request.method === 'GET')
-        return new Response(files.get(new URL(request.url).pathname), {
-          headers: { ETag: '"e"' },
-        });
-      if (request.headers.get('Depth') === '0')
-        return new Response('<multistatus', { status: 207 });
-      const rows = [...files.keys()].map((p) => entry(p, '')).join('');
-      return new Response(
-        `<multistatus xmlns="DAV:">${entry('/Backups/', '<collection/>')}${rows}</multistatus>`,
-        { status: 207 },
-      );
-    });
-    const { deps, storage } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
-    // This browser session uploaded the old copies, so cleanup may delete them.
-    deps.session = uploadSession(
-      storage.data[CONFIG_KEY],
-      [old].flat().map((n) => [n, bytes] as const),
-    );
-    const status = await runBackup(deps);
-    expect(status).toMatchObject({
-      name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
-      hash: expect.any(String),
-      error: 'Retention failed: WebDAV listing could not be read',
-    });
-    // Pruning stops at the first unreadable recheck: no DELETE, and no second recheck.
-    expect(methods).toEqual(['PUT', 'GET', 'PROPFIND 1', 'GET', 'GET', 'GET', 'PROPFIND 0']);
-  });
-
-  it.each([
-    // An NBSP inside the status start tag: tolerated for listing, never as DELETE evidence.
-    ['malformed XML whitespace', '<status\u00a0>', 'application/xml; charset=utf-8'],
-    // A charset that contradicts the UTF-8 bytes: the answer is no proof of the resource.
-    ['a contradictory charset', '<status>', 'application/xml; charset=iso-8859-1'],
-  ])(
-    'keeps the verified upload and warns when a deletion recheck has %s',
-    async (_label, status, type) => {
-      const webdav = { url: 'https://cloud.example/Backups', user: 'me', password: 'pw' };
-      const old = 'vc-backup-20251231-000000-laptop-aa00000000.vcb';
-      const bytes = await oldBackup();
-      const files = new Map([[`/Backups/${old}`, bytes.slice().buffer]]);
-      const methods: string[] = [];
-      const row = (path: string, type: string) =>
-        `<response><href>${path}</href><propstat><prop><resourcetype>${type}</resourcetype>` +
-        `<getetag>"e"</getetag></prop>${status}HTTP/1.1 200 OK</status></propstat></response>`;
-      const t = webdavTarget(webdav, async (url, init) => {
-        const request = new Request(url, init);
-        const path = new URL(request.url).pathname;
-        methods.push(`${request.method} ${request.headers.get('Depth') ?? ''}`.trim());
-        if (request.method === 'PUT') {
-          files.set(path, await request.arrayBuffer());
-          return new Response(null, { status: 201 });
-        }
-        if (request.method === 'GET')
-          return new Response(files.get(path), {
-            headers: { ETag: '"e"' },
-          });
-        if (request.method === 'DELETE') return new Response(null, { status: 204 });
-        if (request.headers.get('Depth') === '0')
-          return new Response(`<multistatus xmlns="DAV:">${row(path, '')}</multistatus>`, {
-            status: 207,
-            headers: { 'Content-Type': type },
-          });
-        const rows = [...files.keys()].map((p) => row(p, ''));
-        return new Response(
-          `<multistatus xmlns="DAV:">${row('/Backups/', '<collection/>')}${rows.join('')}</multistatus>`,
-          { status: 207 },
-        );
-      });
-      const { deps, storage } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
-      // This browser session uploaded the old copy, so cleanup may delete it.
-      deps.session = uploadSession(storage.data[CONFIG_KEY], [[old, bytes]]);
-      expect(await runBackup(deps)).toMatchObject({
-        name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
-        hash: expect.any(String),
-        error: 'Retention failed: WebDAV listing could not be read',
-      });
-      expect(methods).toEqual(['PUT', 'GET', 'PROPFIND 1', 'GET', 'GET', 'PROPFIND 0']);
-    },
-  );
-
-  it('keeps the verified upload and warns when the cleanup DELETE is redirected', async () => {
-    const webdav = { url: 'https://cloud.example/Backups', user: 'me', password: 'pw' };
-    const old = 'vc-backup-20251231-000000-laptop-aa00000000.vcb';
-    const bytes = await oldBackup();
-    const files = new Map([[`/Backups/${old}`, bytes.slice().buffer]]);
-    const sent: string[] = [];
-    const row = (path: string, type: string) =>
-      `<response><href>${path}</href><propstat><prop><resourcetype>${type}</resourcetype>` +
-      '<getetag>"e"</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response>';
-    const t = webdavTarget(webdav, async (url, init) => {
-      const request = new Request(url, init);
-      const path = new URL(request.url).pathname;
-      sent.push(
-        `${request.method} ${request.headers.get('Depth') ?? ''} ${init?.redirect ?? ''}`.trim(),
-      );
-      if (request.method === 'PUT') {
-        files.set(path, await request.arrayBuffer());
-        return new Response(null, { status: 201 });
-      }
-      if (request.method === 'GET')
-        return new Response(files.get(path), {
-          headers: { ETag: '"e"' },
-        });
-      if (request.method === 'DELETE')
-        return new Response(null, { status: 307, headers: { Location: '/Elsewhere/x' } });
-      if (request.headers.get('Depth') === '0')
-        return new Response(`<multistatus xmlns="DAV:">${row(path, '')}</multistatus>`, {
-          status: 207,
-          headers: { 'Content-Type': 'application/xml; charset=utf-8' },
-        });
-      const rows = [...files.keys()].map((p) => row(p, ''));
-      return new Response(
-        `<multistatus xmlns="DAV:">${row('/Backups/', '<collection/>')}${rows.join('')}</multistatus>`,
-        { status: 207 },
-      );
-    });
-    const { deps, storage } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
-    // This browser session uploaded the old copies, so cleanup may delete them.
-    deps.session = uploadSession(
-      storage.data[CONFIG_KEY],
-      [old].flat().map((n) => [n, bytes] as const),
-    );
-    const status = await runBackup(deps);
-    expect(status).toMatchObject({
-      name: 'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
-      hash: expect.any(String),
-      error: expect.stringMatching(/^Retention failed: .*redirect/),
-    });
-    expect(sent).toEqual([
-      'PUT',
-      'GET',
-      'PROPFIND 1',
-      'GET  manual',
-      'GET  manual',
-      'PROPFIND 0 manual',
-      'DELETE  manual',
-    ]);
+    expect(t.files.size).toBe(3);
   });
 
   it('uploads and verifies OxiCloud backups without automatic retention', async () => {
@@ -352,28 +141,6 @@ describe('runBackup', () => {
     } finally {
       vi.unstubAllGlobals();
     }
-  });
-
-  it('keeps a verified backup when deleting an old copy fails', async () => {
-    const t = target();
-    t.get = async (name) => t.files.get(name) ?? new Uint8Array();
-    t.delete = async () => {
-      throw new Error('Delete failed (HTTP 403)');
-    };
-    const { deps, content } = setup({ interval: 'daily', keep: 1 }, t);
-    await runBackup(deps);
-    content.css = 'changed';
-    const latest = await runBackup(deps);
-    expect(latest).toMatchObject({
-      name: 'vc-backup-20260101-000001--00000000-laptop-aa00000000.vcb',
-      at: Date.UTC(2026, 0, 1, 0, 0, 1),
-      error: 'Retention failed: Delete failed (HTTP 403)',
-    });
-    expect((await runBackup(deps)).skipped).toBe(true);
-    expect([...t.files.keys()]).toEqual([
-      'vc-backup-20260101-000000--00000000-laptop-aa00000000.vcb',
-      latest.name,
-    ]);
   });
 
   it('reports a Firefox OxiCloud port error even if the backup would be unchanged', async () => {
@@ -467,21 +234,20 @@ describe('runBackup', () => {
 
 describe('run attribution', () => {
   const second = (n: number) => `vc-backup-20260101-00000${n}--00000000-laptop-aa00000000.vcb`;
-  /** A target whose listing waits, inside one fixed second. */
+  /** A target whose first read-back waits, inside one fixed second. */
   function held() {
     const reached = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<void>();
     const t = target();
-    let listings = 0;
+    let reads = 0;
     const full: BackupTarget & { files: Map<string, Uint8Array> } = {
       ...t,
-      get: async (n) => t.files.get(n) ?? new Uint8Array(),
-      list: async () => {
-        if (++listings === 1) {
+      get: async (n) => {
+        if (++reads === 1) {
           reached.resolve();
           await resume.promise;
         }
-        return [...t.files.keys()];
+        return t.files.get(n) ?? new Uint8Array();
       },
     };
     const s = setup({ interval: 'daily', keep: 7 }, full, { css: 'a{color:red}' });
@@ -489,18 +255,16 @@ describe('run attribution', () => {
     return { ...s, t: full, reached: reached.promise, resume: resume.resolve };
   }
 
-  it('records the verified backup before cleanup, and runs a forced backup after it', async () => {
+  it('runs a forced backup after the one in progress', async () => {
     const { deps, storage, content, t, reached, resume } = held();
     const alarm = runBackup(deps);
     await reached;
-    const committed = storage.data[STATUS_KEY];
     content.css = 'a{color:blue}';
     const manual = runBackup(deps, true);
     await new Promise((r) => setTimeout(r, 20));
     const whileHeld = [...t.files.keys()];
     resume();
     const [a, b] = await Promise.all([alarm, manual]);
-    expect(committed).toEqual({ ...a, cleanup: 'pending' });
     expect(whileHeld).toEqual([second(0)]);
     expect([a.name, b.name]).toEqual([second(0), second(1)]);
     expect(storage.data[STATUS_KEY]).toEqual(b);
@@ -512,7 +276,7 @@ describe('run attribution', () => {
     const again = await runBackup(deps);
     expect(again.skipped).toBeUndefined();
     expect(await css(again.name)).toMatchObject({ customCss: 'a{color:red}' });
-    expect(selectToDelete([...t.files.keys()], 1).sort()).toEqual([second(0), second(1)]);
+    expect(t.files.size).toBe(3);
   });
 
   it('an alarm waiting behind a forced backup of the same data skips', async () => {
@@ -524,36 +288,6 @@ describe('run attribution', () => {
     expect((await manual).skipped).toBeUndefined();
     expect((await alarm).skipped).toBe(true);
     expect(t.files.size).toBe(1);
-  });
-
-  it('a stalled cleanup warns on its own run, frees the queue and deletes nothing late', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    try {
-      const { deps, storage, content, t, reached, resume } = held();
-      storage.data[CONFIG_KEY] = { interval: 'daily', keep: 1 };
-      t.files.set('vc-backup-20250101-000000-laptop-aa00000000.vcb', new Uint8Array());
-      const del = vi.fn();
-      t.delete = del;
-      const first = runBackup(deps);
-      await reached;
-      await vi.advanceTimersByTimeAsync(10 * 60_000);
-      const stalled = await first;
-      expect(stalled).toMatchObject({
-        name: second(0),
-        error: 'Retention failed: The server did not finish in time',
-      });
-      expect(storage.data[STATUS_KEY]).toEqual(stalled);
-      content.css = 'b';
-      t.list = undefined;
-      const next = await runBackup(deps);
-      resume();
-      await vi.advanceTimersByTimeAsync(1);
-      expect(next.error).toBeUndefined();
-      expect(storage.data[STATUS_KEY]).toEqual(next);
-      expect(del).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it('a stalled upload fails its run only, and its late bytes never touch the last good file', async () => {
@@ -612,19 +346,6 @@ describe('run attribution', () => {
     expect(failed).toMatchObject({ name: good.name, hash: good.hash });
     expect(failed.error).toMatch(/did not match/);
     expect(t.files.get(good.name ?? '')).toBe(kept);
-  });
-
-  it('a verified backup is recorded even when the worker dies during cleanup', async () => {
-    const { deps, storage, reached, t } = held();
-    void runBackup(deps);
-    await reached; // Never resumed: the old worker is gone.
-    const reborn = { ...deps, storage: { get: storage.get, set: storage.set } };
-    expect(storage.data[STATUS_KEY]).toMatchObject({ name: second(0), cleanup: 'pending' });
-    // The unfinished cleanup is not a clean skip: the next run backs up and cleans again.
-    const next = await runBackup(reborn);
-    expect(next.skipped).toBeUndefined();
-    expect(next.cleanup).toBeUndefined();
-    expect([...t.files.keys()]).toEqual([second(0), second(1)]);
   });
 
   it('never prunes the copy it just verified when the clock moved back', async () => {
@@ -809,18 +530,14 @@ describe('oxicloud config', () => {
 });
 
 describe('hardening', () => {
-  it('never selects names that are not plain backup file names', () => {
+  it('never accepts names that are not plain backup file names', () => {
     const evil = [
       'vc-backup-20260101-000000/../../x.vcb',
       'vc-backup-20260101-000000-a/b.vcb',
       'vc-backup-20260101-000001..vcb',
     ];
-    expect(
-      selectToDelete(
-        [...evil, 'vc-backup-20260101-000002.vcb', 'vc-backup-20260101-000003.vcb'],
-        1,
-      ),
-    ).toEqual(['vc-backup-20260101-000002.vcb']);
+    expect(evil.filter((n) => BACKUP_FILE.test(n))).toEqual([]);
+    expect(BACKUP_FILE.test('vc-backup-20260101-000002.vcb')).toBe(true);
   });
 });
 
@@ -882,12 +599,6 @@ describe('audit regressions', () => {
     expect(s.skipped).toBeUndefined();
     expect(b.files.size).toBe(1);
     expect(s.to).toBe(targetKey(parseConfig(storage.data[CONFIG_KEY])));
-  });
-
-  it("keeps each device's newest copies instead of one shared count", () => {
-    const mk = (s: number, dev: string) => backupName(new Date(Date.UTC(2026, 0, 1, 0, 0, s)), dev);
-    const names = [mk(1, 'busy'), mk(2, 'busy'), mk(3, 'busy'), mk(4, 'busy'), mk(0, 'quiet')];
-    expect(selectToDelete(names, 2).sort()).toEqual([mk(1, 'busy'), mk(2, 'busy')].sort());
   });
 });
 
@@ -1019,7 +730,7 @@ describe('audit fixes', () => {
     ['a stable id', 'Old name-abcde12345', 'New name-abcde12345'],
     ['a legacy display name', 'laptop', 'laptop'],
     ['no device', '', ''],
-  ])('groups old and per-attempt names with %s', (_, before, after) => {
+  ])('names old and per-attempt files sortably with %s', (_, before, after) => {
     const at = (s: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, s));
     const names = [
       backupName(at(1), before),
@@ -1030,15 +741,7 @@ describe('audit fixes', () => {
     ];
     expect(names.every((n) => BACKUP_FILE.test(n))).toBe(true);
     expect([...names].sort()).toEqual(names);
-    expect(selectToDelete(names, 2).sort()).toEqual(names.slice(0, 2));
     // A device name can never look like an attempt, so the two kinds stay distinct.
     expect(backupName(at(1), '--ffffffff-laptop')).toBe(backupName(at(1), 'ffffffff-laptop'));
-  });
-
-  it('prunes a renamed device by its id', () => {
-    const at = (s: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, s));
-    const old = backupName(at(1), 'Old name-abcde12345');
-    const fresh = backupName(at(2), 'New name-abcde12345');
-    expect(selectToDelete([old, fresh], 1)).toEqual([old]);
   });
 });

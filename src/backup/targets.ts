@@ -136,7 +136,14 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       const resolved = davPath(r.href, folder);
       const trailingSlash = resolved?.at(-1) === '';
       const parts = trailingSlash ? resolved?.slice(0, -1) : resolved;
-      if (parent && parts && samePath(parts, parent) && r.collection && !folderSeen) {
+      // An untyped self href (dev listed it as an empty folder) only proves the folder answered.
+      if (
+        parent &&
+        parts &&
+        samePath(parts, parent) &&
+        (r.collection || r.untyped) &&
+        !folderSeen
+      ) {
         folderSeen = true;
         continue;
       }
@@ -329,6 +336,8 @@ export function s3Target(
   }
   return {
     async put(name, bytes, signal) {
+      // A ? or # would put the key outside the path, and every PUT could replace one object.
+      if (/[?#]/.test(root)) throw new Error('Enter an S3 endpoint address without ? or #');
       await ok(await send('PUT', objectUrl(name), signal, bytes), 'S3 upload');
     },
     // shortcut: one page only (up to 1,000 keys); paginate when someone has more backups.

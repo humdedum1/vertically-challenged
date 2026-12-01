@@ -38,8 +38,12 @@ function document(xml: string): Element | undefined {
     `<!--[^]*?-->|<\\?(?![Xx][Mm][Ll][\\t\\n\\r ?])${xmlName}(?:[\\t\\n\\r ][^]*?)?\\?>|<!\\[CDATA\\[([^]*?)\\]\\]>|</(${qname})\\s*>|<(${qname})((?:${attribute})*)\\s*(/?)>|([^<]+)`,
     'yu',
   );
-  const declaration = /^[\t\n\r ]*<\?xml\s+[^<>]*\?>/.exec(xml)?.[0];
-  token.lastIndex = declaration?.length ?? 0;
+  // A bare DOCTYPE (no external ID or internal subset) declares nothing; dev's listing accepted it.
+  const prolog = new RegExp(
+    `^[\\t\\n\\r ]*(?:<\\?xml\\s+[^<>]*\\?>)?(?:[\\t\\n\\r ]*<!DOCTYPE[\\t\\n\\r ]+${qname}[\\t\\n\\r ]*>)?`,
+    'u',
+  ).exec(xml)?.[0];
+  token.lastIndex = prolog?.length ?? 0;
   while (token.lastIndex < xml.length) {
     const match = token.exec(xml);
     const parent = frames.at(-1);

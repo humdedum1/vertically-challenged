@@ -48,6 +48,8 @@ export function reconcile(
     pending?: ReadonlyMap<number, number | null>;
     deferAdoption?: (tab: TabInfo) => boolean;
     holdOrder?: boolean;
+    /** Rows carried into a restored layout; placed in Chrome's order like adopted ones. */
+    carried?: ReadonlySet<string>;
   },
 ): ReconcileResult {
   const pending = opts.pending ?? new Map<number, number | null>();
@@ -125,7 +127,10 @@ export function reconcile(
 
   // A deferred pin's layout position is unknown until the replacement is resolved.
   // Rule 3: the user reordered in Chrome's strip; adopt that order.
-  if (!opts.inFlight && !deferred) out = adoptChromeOrder(out, windowTabs, liveItems(out), fresh);
+  if (!opts.inFlight && !deferred) {
+    const freshIds = new Set([...(opts.carried ?? []), ...fresh.map((i) => i.id)]);
+    out = adoptChromeOrder(out, windowTabs, liveItems(out), freshIds);
+  }
 
   // Rule 4: whatever still differs is put right in Chrome.
   const firstUnpinned = windowTabs.find((t) => !t.pinned);
@@ -158,7 +163,7 @@ function adoptChromeOrder(
   l: WindowLayout,
   windowTabs: readonly TabInfo[],
   live: readonly PinItem[],
-  fresh: readonly PinItem[],
+  freshIds: ReadonlySet<string>,
 ): WindowLayout {
   const byTab = new Map(live.map((i) => [i.tabId as number, i.id]));
   const chrome: string[] = [];
@@ -170,7 +175,6 @@ function adoptChromeOrder(
   if (chrome.every((id, k) => id === layoutOrder[k])) return l;
 
   const pos = new Map(chrome.map((id, k) => [id, k]));
-  const freshIds = new Set(fresh.map((i) => i.id));
   // A freshly adopted tab may turn out to be a replacement. It must not displace
   // existing rows from their folders, and fresh pins at the end keep their root position.
   const kept = new Set(
@@ -181,7 +185,7 @@ function adoptChromeOrder(
   );
   const lastKept = [...kept].at(-1);
   const end = lastKept === undefined ? -1 : (pos.get(lastKept) as number);
-  for (const id of freshIds) if ((pos.get(id) as number) > end) kept.add(id);
+  for (const id of freshIds) if ((pos.get(id) ?? -1) > end) kept.add(id);
 
   let out = l;
   for (let k = 0; k < chrome.length; k++) {

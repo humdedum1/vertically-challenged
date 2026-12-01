@@ -2084,3 +2084,252 @@ describe('held state from the previous worker', () => {
     expect(t.session.data.get(HELD_KEY)).toEqual({ order: [], replacements: [] });
   });
 });
+
+it('N1: expired persisted active hold still keeps replacement out of cold pairing', async () => {
+  const original = 'https://original.test/pin';
+  const unrelated = 'https://unrelated.test/saved';
+  const a = pinned(10, 1, original);
+  const replacement = pinned(20, 1, unrelated);
+  const saved = layout(1, [item('original', original, 10), item('unrelated', unrelated)]);
+  const t = setup({
+    windows: { 1: [a] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 77 }]) },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  const until = Date.now() + 5000;
+  pins.deferReplacementAdoption?.(
+    20,
+    () => a,
+    () => true,
+    () => 10,
+    until,
+  );
+  t.resync(1, [replacement]);
+  await pins.afterFlush([1]);
+  await vi.advanceTimersByTimeAsync(300);
+  const persisted = Object.fromEntries(t.session.data);
+  if (typeof pins.deferReplacementAdoption === 'function' && 'vc:held' in persisted) {
+    expect(persisted['vc:held']).toMatchObject({
+      replacements: [{ tabId: 20, windowId: 1, incognito: false, sourceTabId: 10, until }],
+    });
+  }
+  vi.clearAllTimers();
+  vi.setSystemTime(until + 1);
+  const wake = setup({
+    windows: { 1: [replacement] },
+    local: Object.fromEntries(t.local.data),
+    session: persisted,
+  });
+  const reopened = new PinManager(wake.deps);
+  await reopened.loaded;
+  await reopened.afterFlush([1]);
+  await settle();
+  expect(flattenItems(reopened.layoutOf(1))).toContainEqual(
+    expect.objectContaining({ id: 'unrelated', homeUrl: unrelated, tabId: null }),
+  );
+});
+
+it('N4: a held replacement still counts toward the size of a backup matching window', async () => {
+  const original = pinned(10, 1, 'https://original.test/start');
+  const replacement = pinned(20, 1, 'https://replacement.test/now');
+  const matched = pinned(11, 1, 'https://matched.test/');
+  const unmatched = pinned(12, 1, 'https://unmatched.test/now');
+  const home = 'https://unmatched.test/original-home';
+  const saved = layout(1, [
+    item('original', original.url, 10),
+    item('matched', matched.url, 11),
+    { ...item('unmatched', home, 12), lastUrl: unmatched.url },
+  ]);
+  const t = setup({
+    windows: { 1: [original, matched, unmatched] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  pins.deferReplacementAdoption?.(
+    20,
+    () => original,
+    () => true,
+    () => 10,
+  );
+  t.resync(1, [replacement, matched, unmatched]);
+  await pins.afterFlush([1]);
+  expect(flattenItems(pins.layoutOf(1))).toContainEqual(
+    expect.objectContaining({ id: 'unmatched', homeUrl: home, tabId: 12 }),
+  );
+  const backup = layout(9, [item('backup', matched.url)], { name: 'Imported backup' });
+  expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+  await settle();
+  const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+  expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
+    expect.objectContaining({ id: 'unmatched', homeUrl: home, tabId: 12 }),
+  );
+});
+
+it('backup import carries unmatched live rows into the layout it restores', async () => {
+  const extra = pinned(12, 1, 'https://extra.test/now');
+  const a = pinned(10, 1, 'https://a.test/');
+  const home = 'https://extra.test/home';
+  const saved = layout(1, [
+    { ...item('extra', home, 12), lastUrl: extra.url },
+    item('a', a.url, 10),
+  ]);
+  const t = setup({
+    windows: { 1: [extra, a] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  const backup = layout(9, [], {
+    pinned: [
+      {
+        kind: 'folder',
+        id: 'f',
+        name: 'F',
+        icon: 'folder',
+        collapsed: false,
+        children: [item('a2', a.url)],
+      },
+    ],
+  });
+  expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+  await settle();
+  const l = pins.layoutOf(1);
+  expect(flattenItems(l)).toContainEqual(
+    expect.objectContaining({ id: 'extra', homeUrl: home, tabId: 12 }),
+  );
+  const f = l.pinned.find((n) => n.kind === 'folder');
+  // The carried row, not the restored one, gives way to Chrome's order, like a new pin.
+  expect(f?.kind === 'folder' && f.children.map((n) => n.kind === 'item' && n.tabId)).toEqual([
+    12, 10,
+  ]);
+  expect(t.moves).toEqual([]);
+  expect(pins.setups()).toHaveLength(0);
+});
+
+it('backup import keeps an unmatched live row as a setup when the restored layout is full', async () => {
+  const a = pinned(10, 1, 'https://a.test/');
+  const extra = pinned(12, 1, 'https://extra.test/now');
+  const saved = layout(1, [item('a', a.url, 10), item('extra', 'https://extra.test/home', 12)]);
+  const t = setup({
+    windows: { 1: [a, extra] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  const full = Array.from({ length: MAX_ITEMS - 1 }, (_, i) =>
+    item(`x${i}`, `https://x${i}.test/`),
+  );
+  const backup = layout(9, [item('a2', a.url), ...full], { name: 'Full' });
+  expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+  await settle();
+  expect(pins.layoutOf(1).name).toBe('Full');
+  const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+  expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
+    expect.objectContaining({ id: 'extra', homeUrl: 'https://extra.test/home', tabId: null }),
+  );
+});
+
+it('an expired hold loaded during restart grace still allows ordinary adoption', async () => {
+  const until = Date.now() + 30_000;
+  const b = pinned(20, 1, 'https://a.test/');
+  const t = setup({
+    windows: { 1: [b] },
+    local: {
+      [LAYOUTS_KEY]: stored([layout(1, [item('a', b.url)])], [{ layoutId: ID(1), windowId: 1 }]),
+    },
+    session: {
+      [ALIVE_KEY]: true,
+      [LATE_KEY]: { until, candidates: [], matched: [1] },
+      [HELD_KEY]: {
+        order: [],
+        replacements: [
+          { tabId: 20, windowId: 1, incognito: false, sourceTabId: 10, until: Date.now() - 1 },
+        ],
+      },
+    },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  const items = flattenItems(pins.layoutOf(1));
+  expect(items.map((i) => i.tabId)).toEqual([null, 20]);
+  expect(items[0]?.id).toBe('a');
+  expect(t.session.data.get(HELD_KEY)).toMatchObject({
+    replacements: [{ tabId: 20, sourceTabId: null, until }],
+  });
+});
+
+describe('unread windows', () => {
+  const tabs = [10, 11, 12].map((id) => pinned(id, 1, `https://t${id}.test/`));
+  const saved = layout(
+    1,
+    tabs.map((t) => item(`i${t.id}`, t.url, t.id)),
+  );
+  const start = (move?: () => Promise<void>) => {
+    const unread = new Set<number>();
+    const t = setup({
+      windows: { 1: tabs },
+      local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+      session: { [ALIVE_KEY]: true },
+      move,
+    });
+    t.deps.unread = () => unread;
+    return { ...t, unread, pins: new PinManager(t.deps) };
+  };
+  const ids = (pins: PinManager) => flattenItems(pins.layoutOf(1)).map((i) => i.id);
+  const toEnd = (l: WindowLayout) => ({
+    ...l,
+    pinned: [...l.pinned.slice(1), ...l.pinned.slice(0, 1)],
+  });
+
+  it('applies a panel reorder to Chrome once the window has been read', async () => {
+    const t = start();
+    await t.pins.loaded;
+    await settle();
+    t.unread.add(1);
+    await t.pins.mutate(1, toEnd);
+    await settle();
+    expect(t.moves).toEqual([]);
+    t.unread.clear();
+    await t.pins.afterFlush([]);
+    await settle();
+    expect(ids(t.pins)).toEqual(['i11', 'i12', 'i10']);
+    expect(t.store.order(1)).toEqual([11, 12, 10]);
+  });
+
+  it('keeps a panel reorder whose moves time out while the window is unread', async () => {
+    const t = start(async () => {});
+    await t.pins.loaded;
+    await settle();
+    await t.pins.mutate(1, toEnd);
+    t.unread.add(1);
+    await settle();
+    t.unread.clear();
+    await t.pins.afterFlush([]);
+    await settle();
+    expect(ids(t.pins)).toEqual(['i11', 'i12', 'i10']);
+  });
+
+  it('a rename does not hold the order against a later native drag', async () => {
+    const t = start();
+    await t.pins.loaded;
+    await settle();
+    t.unread.add(1);
+    await t.pins.mutate(1, (l) => ({ ...l, name: 'Renamed' }));
+    t.unread.clear();
+    t.resync(1, [tabs[1], tabs[0], tabs[2]] as TabInfo[]);
+    await t.pins.afterFlush([1]);
+    await settle();
+    expect(ids(t.pins)).toEqual(['i11', 'i10', 'i12']);
+    expect(t.moves).toEqual([]);
+  });
+});

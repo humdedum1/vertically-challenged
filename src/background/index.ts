@@ -373,11 +373,8 @@ export function startBackground(): void {
         pendingReplacementChecks.set(chain, expected);
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
-    // A pin or membership event still unread (a failed read, or one during this read)
-    // makes this snapshot too old to delete or move that window's saved rows.
-    const unread = new Set([...pending.arrivals].map((id) => store.get(id)?.windowId));
     await pins.afterFlush(
-      patches.map((p) => p.windowId).filter((w) => !unread.has(w)),
+      patches.map((p) => p.windowId),
       (id) => queryOnly.has(id) && !pending.arrivals.has(id) && !pending.removed.has(id),
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
@@ -772,6 +769,14 @@ export function startBackground(): void {
     tabsApi: browser.tabs,
     storage: { local: browser.storage.local, session: browser.storage.session },
     windows: () => windowList,
+    // A pin or membership event still unread (a failed read, or one during a read) makes
+    // the store too old to delete or move that window's saved rows.
+    unread: () =>
+      new Set(
+        [...pending.arrivals, ...(queryingChanges?.arrivals ?? [])].map(
+          (id) => store.get(id)?.windowId,
+        ),
+      ),
     broadcast,
     notice: noticeTo,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.

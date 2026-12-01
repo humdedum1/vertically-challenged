@@ -1374,3 +1374,46 @@ it('R11: a wake after both query retry budgets expire still has the original sav
     expect.objectContaining({ id: itemId(10), homeUrl: home }),
   );
 });
+
+it('N2: pending tab reread protects a saved row during a panel rename', async () => {
+  const w = await reviewFixture();
+  const old = Promise.withResolvers<ReturnType<typeof tab>[]>();
+  const fresh = Promise.withResolvers<ReturnType<typeof tab>[]>();
+  const other = [tab(11, 1), tab(12, 2)];
+  w.attach([tab(10), ...other]);
+  api.tabs.query.mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise);
+  await advance(20);
+  const unpinned = { ...tab(10), pinned: false };
+  w.emit(api.tabs.onUpdated, 10, { pinned: false }, unpinned);
+  w.emit(api.tabs.onUpdated, 10, { pinned: true }, tab(10));
+  old.resolve([unpinned, ...other]);
+  await advance(20);
+  await w.send({ type: 'renameWindow', windowId: 1, name: 'Renamed' });
+  fresh.resolve([tab(10), ...other]);
+  await advance(400);
+  const disk = api.storage.local.set.mock.calls
+    .map(([values]) => values[LAYOUTS_KEY])
+    .filter(Boolean)
+    .at(-1) as LayoutStore;
+  expect(w.layout().name).toBe('Renamed');
+  expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
+    expect.objectContaining({ id: itemId(10), homeUrl: home, tabId: 10 }),
+  );
+});
+
+it('N3: a successful reread reconciles a skipped unpin without a second tab patch', async () => {
+  const w = await reviewFixture();
+  const first = Promise.withResolvers<ReturnType<typeof tab>[]>();
+  const unpinned = { ...tab(10), pinned: false };
+  const final = [unpinned, tab(11, 1), tab(12, 2)];
+  w.attach(final);
+  api.tabs.query.mockClear().mockReturnValueOnce(first.promise).mockResolvedValue(final);
+  await advance(20);
+  w.emit(api.tabs.onUpdated, 10, { pinned: false }, unpinned);
+  first.resolve(final);
+  await advance(400);
+  expect(api.tabs.query.mock.calls.filter(([q]) => q.windowId === 1).length).toBeGreaterThanOrEqual(
+    2,
+  );
+  expect(w.rows().find(([id]) => id === 'i10')).toBeUndefined();
+});

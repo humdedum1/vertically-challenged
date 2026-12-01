@@ -79,6 +79,8 @@ export function matchLayouts(
     incognito: boolean;
     pinned: readonly PinnedTabLite[];
     urls?: readonly string[];
+    /** All of the window's pinned tabs, when `pinned` leaves some out as evidence. */
+    pinnedCount?: number;
   }[],
 ): Map<number, Match> {
   const flat = new Map(layouts.map((l) => [l.id, flattenItems(l)]));
@@ -90,7 +92,7 @@ export function matchLayouts(
   }[] = [];
   const urlCandidates: typeof candidates = [];
   for (const w of windows) {
-    const need = Math.ceil(w.pinned.length / 2);
+    const need = Math.ceil((w.pinnedCount ?? w.pinned.length) / 2);
     for (const layout of layouts) {
       if (layout.incognito !== w.incognito) continue;
       const bind = pair(flat.get(layout.id) ?? [], w.pinned);

@@ -77,6 +77,8 @@ export interface PinManagerDeps {
   };
   storage: { local: StorageArea; session: StorageArea };
   windows: () => readonly WindowInfo[];
+  /** Windows whose tabs in the store are known to be out of date. */
+  unread?: () => ReadonlySet<number | undefined>;
   broadcast: (windowId: number | null, msg: WorkerMessage) => void;
   notice: (windowId: number, text: string) => void;
   /** Clock for the late-restore grace period; Date.now unless a test injects one. */
@@ -232,6 +234,11 @@ export class PinManager {
   /** Pinned tabs first seen by a window query, until a row adopts them; tab id → expiry. */
   private readonly queryPins = new Map<number, number>();
   private readonly heldOrder = new Map<number, { layoutId: string; incognito: boolean }>();
+
+  /** Windows not reconciled because they were unread; the next pass tries them again. */
+  private readonly skipped = new Set<number>();
+  /** Rows moved into a restored layout, until it is reconciled; see reconcile's `carried`. */
+  private readonly carried = new Set<string>();
 
   constructor(private readonly deps: PinManagerDeps) {
     this.loaded = this.load().catch((err: unknown) => {
@@ -419,14 +426,17 @@ export class PinManager {
     });
     const matches = matchLayouts(
       structured,
-      plain.map((w) => ({
-        windowId: w.id,
-        incognito: w.incognito,
-        pinned: this.deps.store
-          .snapshot(w.id)
-          .tabs.filter((t) => t.pinned && !this.skipRestartPair(t))
-          .map((t) => ({ id: t.id, url: t.url, title: t.title })),
-      })),
+      plain.map((w) => {
+        const pinned = this.deps.store.snapshot(w.id).tabs.filter((t) => t.pinned);
+        return {
+          windowId: w.id,
+          incognito: w.incognito,
+          pinnedCount: pinned.length,
+          pinned: pinned
+            .filter((t) => !this.skipRestartPair(t))
+            .map((t) => ({ id: t.id, url: t.url, title: t.title })),
+        };
+      }),
     );
     for (const [windowId, m] of matches) this.bindMatch(windowId, m);
     if (matches.size) this.publish(this.pass([...matches.keys()], 0, null));
@@ -436,21 +446,34 @@ export class PinManager {
   private bindMatch(windowId: number, m: Match): void {
     const x = this.layouts.get(m.layoutId);
     if (!x) return;
+    let next = withTabIds(x, (i) => m.bind.get(i.id) ?? null);
     const placeholder = this.bindings.get(windowId);
     if (placeholder !== undefined) {
       const old = this.layouts.get(placeholder);
       this.markDirty(old?.incognito ?? true);
-      // Dormant rows of a replaced plain layout stay saved as a setup; live rows moved over.
+      // Live rows of a replaced plain layout move over, unless a restored row took their tab.
+      // Dormant rows, and rows that don't fit, stay saved as a setup.
+      const taken = new Set(m.bind.values());
       let kept = old;
-      for (const i of old ? flattenItems(old) : [])
-        if (i.tabId !== null && kept) kept = removeItem(kept, i.id);
-      if (kept && flattenItems(kept).length > 0) this.layouts.set(placeholder, kept);
+      for (const i of old ? flattenItems(old) : []) {
+        if (i.tabId === null || !kept) continue;
+        if (!taken.has(i.tabId)) {
+          const dest: PinDest = { zone: 'pinned', folderId: null, index: next.pinned.length };
+          const grown = insertItems(next, [i], dest);
+          if (grown === next) continue;
+          next = grown;
+          this.carried.add(i.id);
+        }
+        kept = removeItem(kept, i.id);
+      }
+      if (kept && flattenItems(kept).length > 0)
+        this.layouts.set(
+          placeholder,
+          withTabIds(kept, () => null),
+        );
       else this.layouts.delete(placeholder);
     }
-    this.layouts.set(
-      x.id,
-      withTabIds(x, (i) => m.bind.get(i.id) ?? null),
-    );
+    this.layouts.set(x.id, next);
     this.bindings.set(windowId, x.id);
     this.lateCandidates.delete(x.id);
     this.restartMatched.add(windowId);
@@ -517,7 +540,10 @@ export class PinManager {
     }
   }
 
-  /** Picks up what the previous worker held; expired or malformed entries are dropped. */
+  /**
+   * Picks up what the previous worker held; malformed entries are dropped. One that expired
+   * meanwhile is released, as its timer would have done, while restart matching goes on.
+   */
   private resumeHeld(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
     this.lastHeld = JSON.stringify(raw);
@@ -529,18 +555,20 @@ export class PinManager {
       this.heldOrder.set(windowId, { layoutId, incognito });
     }
     const now = this.now();
+    const grace = this.pendingMatch || this.inLateRestore();
     for (const e of Array.isArray(replacements) ? replacements : []) {
       const { tabId, windowId, incognito, sourceTabId, until } = (e ?? {}) as Record<
         string,
         unknown
       >;
       if (typeof tabId !== 'number' || typeof windowId !== 'number') continue;
-      if (typeof incognito !== 'boolean' || typeof until !== 'number' || until <= now) continue;
+      if (typeof incognito !== 'boolean' || typeof until !== 'number') continue;
+      if (until <= now && !grace) continue;
       if (sourceTabId !== null && typeof sourceTabId !== 'number') continue;
       // This worker may already have seen a newer replacement of the same tab.
       if (this.replacementAdoptions.has(tabId)) continue;
       const scope = { windowId, incognito };
-      if (sourceTabId === null && (this.pendingMatch || this.inLateRestore())) {
+      if (grace && (sourceTabId === null || until <= now)) {
         this.releasedReplacements.set(tabId, scope);
         continue;
       }
@@ -1020,7 +1048,8 @@ export class PinManager {
         this.keepAdoptedPin(tabId);
     }
     const sources = this.heldPinSources({ windowId, incognito: before.incognito });
-    if (sources.length === 0) return;
+    // An unread window is reconciled later, when this edit must still win over Chrome's order.
+    if (sources.length === 0 && !this.deps.unread?.().has(windowId)) return;
     const activeRows = new Set(
       flattenItems(before)
         .filter((item) => item.tabId !== null)
@@ -1412,12 +1441,18 @@ export class PinManager {
       this.publishSetups();
     }
     const changed = this.transferPinned();
-    const todo = [...new Set([...ids, ...changed])];
+    const unread = this.deps.unread?.();
+    const todo = [...new Set([...ids, ...this.skipped, ...changed])];
     const passes = new Map<number, number>();
     for (let w = todo.shift(); w !== undefined; w = todo.shift()) {
       const n = (passes.get(w) ?? 0) + 1;
       if (n > MAX_PASSES) continue;
       passes.set(w, n);
+      if (unread?.has(w)) {
+        this.skipped.add(w);
+        continue;
+      }
+      this.skipped.delete(w);
       const r = this.reconcileOne(w, w === own, seq);
       if (r) {
         if (r.changed) changed.add(w);
@@ -1501,6 +1536,7 @@ export class PinManager {
       inFlight: own || edited || staleness !== 'none' || resumed || moving || settling,
       pending,
       holdOrder,
+      carried: this.carried,
       deferAdoption: (tab) => {
         const hold = this.replacementAdoptions.get(tab.id);
         return !!hold?.active() && sameScope(hold.scope(), tab);
@@ -1509,6 +1545,7 @@ export class PinManager {
     if (r.changed) {
       this.layouts.set(layout.id, r.layout);
     }
+    if (this.carried.size) for (const i of flattenItems(r.layout)) this.carried.delete(i.id);
     for (const item of r.adopted) {
       const until = item.tabId === null ? undefined : this.queryPins.get(item.tabId);
       if (item.tabId === null || until === undefined) continue;
@@ -1672,6 +1709,8 @@ export class PinManager {
       return;
     }
     this.retries.set(w, n);
+    // The pass below skips an unread window; its next one must still not adopt Chrome's order.
+    if (this.deps.unread?.().has(w)) this.resume.add(w);
     this.release(entry);
     this.publish(this.pass([w], 0, w));
   }

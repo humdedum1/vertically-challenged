@@ -32,14 +32,16 @@ function remote() {
   const files = new Map<string, Uint8Array>();
   const getNames: string[] = [];
   const deleted: string[] = [];
-  const target: Required<Pick<BackupTarget, 'put' | 'get' | 'list' | 'delete'>> = {
+  const get = async (name: string) => {
+    getNames.push(name);
+    const found = files.get(name);
+    if (!found) throw new Error('Fixture file missing');
+    return found;
+  };
+  const target: Required<Pick<BackupTarget, 'put' | 'get' | 'read' | 'list' | 'delete'>> = {
     put: async (name, body) => void files.set(name, body),
-    get: async (name) => {
-      getNames.push(name);
-      const found = files.get(name);
-      if (!found) throw new Error('Fixture file missing');
-      return found;
-    },
+    get,
+    read: async (name) => ({ bytes: await get(name), version: '"v"' }),
     list: async () => [...files.keys()],
     delete: async (name) => {
       deleted.push(name);
@@ -158,13 +160,13 @@ it('cleanup verification that outlives its deadline does not delete and keeps ve
   files.set(delayed, await bytes(3, 'recent'));
   const reached = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const get = target.get;
-  target.get = async (name) => {
+  const read = target.read;
+  target.read = async (name) => {
     if (name === delayed) {
       reached.resolve();
       await release.promise;
     }
-    return get(name);
+    return read(name);
   };
   const profile = device(target);
   const pending = runBackup(profile.deps, true);

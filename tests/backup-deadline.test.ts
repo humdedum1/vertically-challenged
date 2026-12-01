@@ -68,7 +68,10 @@ describe('expired runs', () => {
       methods.push(init?.method ?? '');
       if (init?.method === 'PUT') files.set(n, init.body as BodyInit);
       if (init?.method === 'GET')
-        return new Response(files.get(n === name ? ([...files.keys()][1] ?? n) : n)); // the old copy reads as a real backup
+        // the old copy reads as a real backup
+        return new Response(files.get(n === name ? ([...files.keys()][1] ?? n) : n), {
+          headers: { ETag: '"1"' },
+        });
       if (init?.method !== 'PROPFIND') return new Response(null, { status: 204 });
       if (new Headers(init.headers).get('Depth') === '1')
         return multi([...files.keys()].map((f) => row(`/B/${f}`, '<resourcetype/>')).join(''));
@@ -172,7 +175,8 @@ describe('targets send nothing after the deadline aborts them', () => {
   });
 
   it('WebDAV: DELETE after a valid proof', async () => {
-    const del = async (f: typeof fetch, s: AbortSignal) => webdavTarget(dav, f).delete?.(name, s);
+    const del = async (f: typeof fetch, s: AbortSignal) =>
+      webdavTarget(dav, f).delete?.(name, s, '"1"');
     expect(await requests(1, () => proof(name), del)).toEqual([`PROPFIND /B/${name}`]);
   });
 
@@ -192,7 +196,8 @@ describe('targets send nothing after the deadline aborts them', () => {
     const stop = new AbortController();
     const calls = [
       t.put(name, bytes, stop.signal),
-      t.delete?.(name, stop.signal),
+      t.delete?.(name, stop.signal, '"1"'),
+      t.read?.(name, stop.signal),
       t.get?.(name, stop.signal),
       t.list?.(stop.signal),
     ];
@@ -208,7 +213,7 @@ describe('targets send nothing after the deadline aborts them', () => {
     for (const call of [
       (t: BackupTarget, s: AbortSignal) => t.put(name, bytes, s),
       (t: BackupTarget, s: AbortSignal) => t.get?.(name, s),
-      (t: BackupTarget, s: AbortSignal) => t.delete?.(name, s),
+      (t: BackupTarget, s: AbortSignal) => t.delete?.(name, s, 'rev'),
       (t: BackupTarget, s: AbortSignal) => t.list?.(s),
     ])
       expect(await requests(1, token, async (f, s) => call(dropboxTarget(c, f), s))).toEqual([

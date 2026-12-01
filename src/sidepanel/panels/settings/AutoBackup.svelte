@@ -245,20 +245,25 @@ const remote = $derived(cfg.target !== 'downloads');
         {#if cfg.target === 'oxicloud'}
           Old copies stay on the server until you delete them.
         {:else if cfg.target === 'webdav'}
-          After a successful backup, cleanup downloads every copy whose name carries this
-          device’s id and deletes only the oldest of those it could fully read with the current
-          passphrase, beyond the number to keep. Copies it can’t read, including ones made with an
-          earlier passphrase, stay until you remove them by hand; if too few can be read, none are
-          deleted and a warning shows. Each deletion needs proof that the item is exactly that
-          file, and a strong <span class="nowrap">ETag</span>; without them cleanup stops with a
-          warning, though deletions already made stay made. The server must also enforce
+          After a successful backup, cleanup downloads this device’s copies (same name and id, or
+          the copy it last made) and deletes only the oldest of those it could fully read with the
+          current passphrase, beyond the number to keep. Copies it can’t read or can’t prove are
+          this device’s (an earlier passphrase, another name with the same id, such as a copied
+          profile) stay until you remove them by hand, with a warning. Nothing is deleted when the
+          listing is incomplete, a copy is dated after the run, or there are too many or too large
+          copies to check. Each deletion needs the strong <span class="nowrap">ETag</span> the
+          download returned, unchanged and with no redirect; otherwise the copy stays and a
+          warning shows, though deletions already made stay made. The server must also enforce
           <span class="nowrap">If-Match</span>, as noted above.
         {:else}
-          After a successful backup, cleanup downloads every copy whose name carries this
-          device’s id and deletes only the oldest of those it could fully read with the current
-          passphrase, beyond the number to keep. Copies it can’t read, including ones made with an
-          earlier passphrase, stay until you remove them by hand; if too few can be read, none are
-          deleted and a warning shows.
+          After a successful backup, cleanup downloads this device’s copies (same name and id, or
+          the copy it last made) and deletes only the oldest of those it could fully read with the
+          current passphrase, beyond the number to keep, and only if each is still the revision it
+          read. Copies it can’t read or can’t prove are this device’s (an earlier passphrase,
+          another name with the same id, such as a copied profile) stay until you remove them by
+          hand, with a warning. Nothing is deleted when the listing is incomplete (S3 checks one
+          page of up to 1,000 files), a copy is dated after the run, or there are too many or too
+          large copies to check.
         {/if}
         Without a passphrase the server can read every saved URL.
       {:else}

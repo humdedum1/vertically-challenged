@@ -1,6 +1,6 @@
 import { decode, encode } from '../../backup/codec';
 import type { DropboxConfig } from '../../backup/dropbox';
-import { backupName, deviceIdOf } from '../../backup/retention';
+import { backupName, deviceIdOf, labelOf } from '../../backup/retention';
 import { buildFullBackup, type FullParts, parseFullBackup } from '../../backup/snapshot';
 import {
   type BackupTarget,
@@ -281,6 +281,10 @@ async function sha256Bytes(b: Uint8Array): Promise<string> {
 /** How long one upload or cleanup may hold up later runs. A stalled request must not block them. */
 const PHASE_LIMIT_MS = 10 * 60_000;
 
+/** Automatic cleanup's read budget: copies beyond `keep` and total bytes. Manual restore has none. */
+const CLEANUP_EXTRA_READS = 5;
+const CLEANUP_MAX_BYTES = 200 * 1024 * 1024;
+
 /** Fails `task` after the limit. An expired task must check `signal` before every further request. */
 async function withinLimit<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const stop = new AbortController();
@@ -367,17 +371,26 @@ async function runOne(
       await deps.storage.set({ [STATUS_KEY]: status });
       try {
         await withinLimit(async (signal) => {
-          const { get, list } = target;
+          const { read, list } = target;
           // Only files this device certainly made: names without its stable id are left alone.
           const own = /-([a-z0-9]{10})$/.exec(device)?.[1];
-          if (!get || !list || !target.delete || !own) return;
+          if (!read || !list || !target.delete || !own) return;
+          // The id alone is not proof (a copied profile shares it; an old cut label can end in
+          // it): only this exact label, or the copy this profile last recorded, may be deleted.
+          const mine = labelOf(name);
+          const owned = (n: string) => labelOf(n) === mine || n === prev.name;
+          let spent = 0;
           // When the decoded copy was made, or undefined if it does not fully decode with the current
           // passphrase (partial, damaged, old passphrase): such copies never count and never go.
           const created = async (n: string) => {
             try {
-              const raw = await decode(await get(n, signal), cfg.passphrase);
+              const { bytes, version } = await read(n, signal);
+              spent += bytes.length;
+              const raw = await decode(bytes, cfg.passphrase);
               const at = Date.parse((raw as { createdAt?: string }).createdAt ?? '');
-              return parseFullBackup(raw, () => true).ok && !Number.isNaN(at) ? at : undefined;
+              return parseFullBackup(raw, () => true).ok && !Number.isNaN(at)
+                ? { at, version }
+                : undefined;
             } catch {
               signal.throwIfAborted();
               return undefined;
@@ -385,14 +398,25 @@ async function runOne(
           };
           const keep = Math.max(1, cfg.keep);
           // Every distinct name of this device is read; only copies just decoded are ever deleted.
-          const verified: { n: string; at: number }[] = [];
+          const verified: { n: string; at: number; version?: string }[] = [];
           let unread = 0;
+          let unsure = 0;
+          let reads = 0;
           for (const n of new Set(await list(signal))) {
             if (deviceIdOf(n) !== own) continue;
-            const at = await created(n);
-            if (at === undefined) unread++;
-            else verified.push({ n, at });
+            if (!owned(n)) {
+              unsure++;
+              continue;
+            }
+            // Automatic cleanup has its own budget; past it nothing is removed this run.
+            if (++reads > keep + CLEANUP_EXTRA_READS || spent > CLEANUP_MAX_BYTES)
+              throw new Error('too many or too large copies to check, so none were removed');
+            const got = await created(n);
+            if (got === undefined) unread++;
+            else verified.push({ n, ...got });
           }
+          if (spent > CLEANUP_MAX_BYTES)
+            throw new Error('too many or too large copies to check, so none were removed');
           // Newest first by when each copy was made, not by its name.
           verified.sort((x, y) => y.at - x.at || (x.n < y.n ? 1 : -1));
           // Too few readable copies is only news when some could not be read.
@@ -404,10 +428,19 @@ async function runOne(
             throw new Error(
               'a copy is dated after this run (clock moved back?), so none were removed',
             );
-          for (const { n } of verified.slice(keep)) {
+          let kept = 0;
+          for (const { n, version } of verified.slice(keep)) {
             signal.throwIfAborted();
-            if (n !== name) await target.delete(n, signal);
+            if (n === name) continue;
+            if (version) await target.delete(n, signal, version);
+            else kept++;
           }
+          if (kept)
+            throw new Error(`${kept} old copies were kept: the server gave no revision to check`);
+          if (unsure)
+            throw new Error(
+              `${unsure} copies with this device's id but another name were kept; remove them by hand if they are yours`,
+            );
         });
         return status;
       } catch (err) {

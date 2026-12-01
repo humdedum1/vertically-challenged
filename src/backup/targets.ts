@@ -9,10 +9,22 @@ export interface BackupTarget {
   list?(signal?: AbortSignal): Promise<string[]>;
   /** Names worth trying to restore, when wider than `list`. Never evidence for a delete. */
   listRestorable?(): Promise<string[]>;
-  delete?(name: string, signal?: AbortSignal): Promise<void>;
+  /** Deletes `name` only while it is still the revision `version` that `read` returned. */
+  delete?(name: string, signal: AbortSignal | undefined, version: string): Promise<void>;
   /** Reads one backup back, for restoring from the server. */
   get?(name: string, signal?: AbortSignal): Promise<Uint8Array>;
+  /** Cleanup's read: the bytes and the revision they are (none: the copy is never deleted). */
+  read?(name: string, signal?: AbortSignal): Promise<{ bytes: Uint8Array; version?: string }>;
 }
+
+/** A redirect would move a check or a DELETE to a resource the validator never described. */
+const isRedirect = (res: Response) =>
+  res.type === 'opaqueredirect' || res.redirected || (res.status >= 300 && res.status < 400);
+const STRONG_ETAG = /^"[\x21\x23-\x7e]*"$/;
+const strongEtag = (res: Response) => {
+  const tag = res.headers.get('ETag') ?? '';
+  return STRONG_ETAG.test(tag) ? tag : undefined;
+};
 
 export interface WebDavConfig {
   /** Folder URL, e.g. https://cloud.example.com/remote.php/dav/files/me/Backups */
@@ -219,7 +231,9 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       if (duplicate || (!file && !r.collection)) incomplete = true;
       candidates.set(name, file);
     }
-    // An incomplete listing can still provide verified backups.
+    // Cleanup never prunes from a listing known to be incomplete (a hidden copy may be newer).
+    if (incomplete && !untyped) throw new Error('WebDAV listing could not be read');
+    // An incomplete listing can still provide verified backups for restore.
     if (
       (incomplete || (!folderSeen && candidates.size === 0)) &&
       ![...candidates].some(([name, file]) => file && BACKUP_FILE.test(name))
@@ -235,6 +249,12 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       body: bytes as BodyInit,
       signal,
     });
+  const direct: Fetch = async (u, init) => {
+    const res = await f(u, { ...init, redirect: 'manual' });
+    if (isRedirect(res))
+      throw new Error('WebDAV cleanup refused a redirect. Use the server’s direct folder address.');
+    return res;
+  };
   return {
     async put(name, bytes, signal) {
       let res = await put(name, bytes, signal);
@@ -247,22 +267,9 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     },
     list: (signal) => fileNames(false, signal),
     listRestorable: () => fileNames(true),
-    async delete(name, signal) {
+    async delete(name, signal, version) {
       if (!BACKUP_FILE.test(name)) return;
       const url = new URL(file(name));
-      // A redirect would move the check or the DELETE to a resource the ETag never described.
-      const direct: Fetch = async (u, init) => {
-        const res = await f(u, { ...init, redirect: 'manual' });
-        if (
-          res.type === 'opaqueredirect' ||
-          res.redirected ||
-          (res.status >= 300 && res.status < 400)
-        )
-          throw new Error(
-            'WebDAV cleanup refused a redirect. Use the server’s direct folder address.',
-          );
-        return res;
-      };
       const props = '<resourcetype/><getetag/>';
       const resources = await propfind(
         direct,
@@ -281,15 +288,17 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
         throw new Error('WebDAV listing could not be read');
       if (r.collection) return; // A verified collection is never ours to delete.
       if (!r.file || match === 'slash') throw new Error('WebDAV listing could not be read');
-      // If-Match binds the DELETE to the file checked above: a resource replaced since then
+      // If-Match binds the DELETE to the bytes cleanup read: a resource replaced since then
       // (for example by a collection, which DELETE would remove recursively) fails with 412.
       // This holds only on servers that enforce If-Match; OxiCloud does not, so it never prunes.
-      if (!/^"[\x21\x23-\x7e]*"$/.test(r.etag))
+      if (!STRONG_ETAG.test(r.etag))
         throw new Error('WebDAV delete skipped: the server gave no strong ETag for the backup');
+      if (r.etag !== version)
+        throw new Error('a copy changed after it was checked, so it was kept');
       await ok(
         await direct(url.href, {
           method: 'DELETE',
-          headers: { ...auth, 'If-Match': r.etag },
+          headers: { ...auth, 'If-Match': version },
           signal,
         }),
         'WebDAV delete',
@@ -305,6 +314,13 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
         'WebDAV download',
       );
       return readBody(res);
+    },
+    async read(name, signal) {
+      const res = await ok(
+        await direct(file(name), { method: 'GET', headers: auth, signal }),
+        'WebDAV download',
+      );
+      return { version: strongEtag(res), bytes: await readBody(res) };
     },
   };
 }
@@ -398,7 +414,11 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
   let layout: Promise<void> | undefined;
   // No delete, so no automatic retention: OxiCloud's DELETE ignores If-Match (v0.10.1), so a
   // conditional delete cannot be bound to the checked file. Old copies are removed by hand.
-  const { delete: _unsafe, ...target } = webdavTarget({ ...c, url }, async (u, init) => {
+  const {
+    delete: _unsafe,
+    read: _read,
+    ...target
+  } = webdavTarget({ ...c, url }, async (u, init) => {
     layout ??= verifyLayout(init?.signal).catch((error) => {
       layout = undefined;
       throw error;
@@ -428,8 +448,10 @@ export function s3Target(
     url: URL,
     signal?: AbortSignal,
     body?: Uint8Array,
+    extra?: Record<string, string>,
   ): Promise<Response> {
     const headers = await signRequest({
+      headers: extra,
       method,
       url,
       region: c.region,
@@ -438,24 +460,46 @@ export function s3Target(
       payloadHash: await sha256Hex(body ?? ''),
       date: now(),
     });
-    return f(url.toString(), { method, headers, body: body as BodyInit | undefined, signal });
+    return f(url.toString(), {
+      method,
+      headers: { ...extra, ...headers },
+      body: body as BodyInit | undefined,
+      signal,
+    });
+  }
+  // shortcut: one page only (up to 1,000 keys); paginate when someone has more backups.
+  async function page(signal?: AbortSignal) {
+    const url = new URL(`${root}/`);
+    url.searchParams.set('list-type', '2');
+    url.searchParams.set('prefix', prefix);
+    const text = await (await ok(await send('GET', url, signal), 'S3 listing')).text();
+    const names = [...text.matchAll(/<Key>([^<]+)<\/Key>/g)]
+      .map((m) => unxml(m[1] ?? ''))
+      .filter((k) => k.startsWith(prefix))
+      .map((k) => k.slice(prefix.length));
+    return { names, truncated: /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(text) };
   }
   return {
     async put(name, bytes, signal) {
       await ok(await send('PUT', objectUrl(name), signal, bytes), 'S3 upload');
     },
     async list(signal) {
-      const url = new URL(`${root}/`);
-      url.searchParams.set('list-type', '2');
-      url.searchParams.set('prefix', prefix);
-      const res = await ok(await send('GET', url, signal), 'S3 listing');
-      return [...(await res.text()).matchAll(/<Key>([^<]+)<\/Key>/g)]
-        .map((m) => unxml(m[1] ?? ''))
-        .filter((k) => k.startsWith(prefix))
-        .map((k) => k.slice(prefix.length));
+      const { names, truncated } = await page(signal);
+      // Cleanup never prunes from a partial listing (a hidden copy may be newer).
+      if (truncated) throw new Error('the S3 listing was incomplete');
+      return names;
     },
-    async delete(name, signal) {
-      await ok(await send('DELETE', objectUrl(name), signal), 'S3 delete');
+    listRestorable: async () => (await page()).names,
+    async delete(name, signal, version) {
+      if (!STRONG_ETAG.test(version)) throw new Error('a copy had no revision, so it was kept');
+      await ok(
+        await send('DELETE', objectUrl(name), signal, undefined, { 'if-match': version }),
+        'S3 delete',
+      );
+    },
+    async read(name, signal) {
+      const res = await ok(await send('GET', objectUrl(name), signal), 'S3 download');
+      return { version: res.redirected ? undefined : strongEtag(res), bytes: await readBody(res) };
     },
     async get(name, signal) {
       const res = await ok(await send('GET', objectUrl(name), signal), 'S3 download');

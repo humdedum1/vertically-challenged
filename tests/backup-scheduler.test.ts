@@ -42,6 +42,7 @@ function target(): BackupTarget & { files: Map<string, Uint8Array> } {
     list: async () => [...files.keys()],
     delete: async (n) => void files.delete(n),
     get: async (n) => files.get(n) ?? new Uint8Array(),
+    read: async (n) => ({ bytes: files.get(n) ?? new Uint8Array(), version: '"v"' }),
   };
 }
 const setup = (cfg: unknown, t: BackupTarget, content = { css: 'a' }, clock = { n: 0 }) => {
@@ -157,9 +158,9 @@ describe('runBackup', () => {
         return new Response(null, { status: 201 });
       }
       if (request.method === 'GET')
-        return new Response(
-          files.get(new URL(request.url).pathname) ?? [...files.values()][0],
-        ) /* old copies are real backups */;
+        return new Response(files.get(new URL(request.url).pathname) ?? [...files.values()][0], {
+          headers: { ETag: '"e"' },
+        }) /* old copies are real backups */;
       if (request.headers.get('Depth') === '0')
         return new Response('<multistatus', { status: 207 });
       const names = [...old, ...[...files.keys()].map((p) => p.split('/').at(-1))];
@@ -204,7 +205,9 @@ describe('runBackup', () => {
           return new Response(null, { status: 201 });
         }
         if (request.method === 'GET')
-          return new Response(files.get(path) ?? [...files.values()][0]);
+          return new Response(files.get(path) ?? [...files.values()][0], {
+            headers: { ETag: '"e"' },
+          });
         if (request.method === 'DELETE') return new Response(null, { status: 204 });
         if (request.headers.get('Depth') === '0')
           return new Response(`<multistatus xmlns="DAV:">${row(path, '')}</multistatus>`, {
@@ -247,7 +250,10 @@ describe('runBackup', () => {
         files.set(path, await request.arrayBuffer());
         return new Response(null, { status: 201 });
       }
-      if (request.method === 'GET') return new Response(files.get(path) ?? [...files.values()][0]);
+      if (request.method === 'GET')
+        return new Response(files.get(path) ?? [...files.values()][0], {
+          headers: { ETag: '"e"' },
+        });
       if (request.method === 'DELETE')
         return new Response(null, { status: 307, headers: { Location: '/Elsewhere/x' } });
       if (request.headers.get('Depth') === '0')
@@ -274,8 +280,8 @@ describe('runBackup', () => {
       'PUT',
       'GET',
       'PROPFIND 1',
-      'GET',
-      'GET',
+      'GET  manual',
+      'GET  manual',
       'PROPFIND 0 manual',
       'DELETE  manual',
     ]);

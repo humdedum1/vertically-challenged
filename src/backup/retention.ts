@@ -19,9 +19,13 @@ export function backupName(now: Date, device: string, attempt = ''): string {
 
 /** The stable device id a name ends in, if any. Older names without one belong to no device. */
 export function deviceIdOf(name: string): string | undefined {
-  if (!BACKUP_FILE.test(name)) return;
-  const suffix = name.slice('vc-backup-00000000-000000'.length).replace(ATTEMPT, '');
-  return /-([a-z0-9]{10})\.vcb$/.exec(suffix)?.[1];
+  return /-([a-z0-9]{10})\.vcb$/.exec(labelOf(name) ?? '')?.[1];
+}
+
+/** The device label part of a name (after the time and attempt id), e.g. `-laptop-ab12345678.vcb`. */
+export function labelOf(name: string): string | undefined {
+  if (BACKUP_FILE.test(name))
+    return name.slice('vc-backup-00000000-000000'.length).replace(ATTEMPT, '');
 }
 
 /**

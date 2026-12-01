@@ -128,6 +128,18 @@ export function dropboxTarget(c: DropboxConfig, fetcher: Fetch = fetch): BackupT
     if (!res.ok) throw new Error(`Dropbox request failed (HTTP ${res.status})`);
     return res;
   }
+  async function download(name: string, signal?: AbortSignal) {
+    const res = await f(`${CONTENT}/2/files/download`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${await bearer(signal)}`,
+        'Dropbox-API-Arg': arg({ path: `/${name}` }),
+      },
+      signal,
+    });
+    if (!res.ok) throw new Error(`Dropbox download failed (HTTP ${res.status})`);
+    return res;
+  }
   return {
     async put(name, bytes, signal) {
       const res = await f(`${CONTENT}/2/files/upload`, {
@@ -157,20 +169,19 @@ export function dropboxTarget(c: DropboxConfig, fetcher: Fetch = fetch): BackupT
         ).json()) as Record<string, unknown>;
       }
     },
-    async delete(name, signal) {
-      await rpc('/2/files/delete_v2', { path: `/${name}` }, signal);
+    async delete(name, signal, version) {
+      // parent_rev makes Dropbox refuse the delete if the file changed since cleanup read it.
+      await rpc('/2/files/delete_v2', { path: `/${name}`, parent_rev: version }, signal);
     },
-    async get(name, signal) {
-      const res = await f(`${CONTENT}/2/files/download`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${await bearer(signal)}`,
-          'Dropbox-API-Arg': arg({ path: `/${name}` }),
-        },
-        signal,
-      });
-      if (!res.ok) throw new Error(`Dropbox download failed (HTTP ${res.status})`);
-      return readBody(res);
+    async read(name, signal) {
+      const res = await download(name, signal);
+      let rev: unknown;
+      try {
+        rev = JSON.parse(res.headers.get('Dropbox-API-Result') ?? '').rev;
+      } catch {}
+      const version = typeof rev === 'string' && rev && !res.redirected ? rev : undefined;
+      return { version, bytes: await readBody(res) };
     },
+    get: async (name, signal) => readBody(await download(name, signal)),
   };
 }

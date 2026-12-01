@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseConfig } from '../src/background/backup/scheduler';
 import { makeTarget } from '../src/backup/make-target';
-import { selectToDelete } from '../src/backup/retention';
 import { sha256Hex, signRequest } from '../src/backup/sigv4';
 import { oxicloudUrl, s3Target, webdavTarget } from '../src/backup/targets';
 
@@ -198,13 +197,15 @@ describe('webdav', () => {
       );
       const t = webdavTarget(cfg, f);
       expect((await t.listRestorable?.())?.sort()).toEqual([typed, untyped]);
-      expect(await t.list?.()).toEqual([typed]);
-      expect(selectToDelete((await t.list?.()) ?? [], 1)).toEqual([]);
+      // An incomplete listing is never evidence for cleanup.
+      await expect(t.list?.()).rejects.toThrow('WebDAV listing could not be read');
       expect(new TextDecoder().decode(await t.get?.(untyped))).toBe('bytes');
       const only = webdavTarget(cfg, fake(() => multistatus(folder, row)).f);
       expect(await only.listRestorable?.()).toEqual([untyped]);
       await expect(only.list?.()).rejects.toThrow('WebDAV listing could not be read');
-      await expect(only.delete?.(untyped)).rejects.toThrow('WebDAV listing could not be read');
+      await expect(only.delete?.(untyped, undefined, '"e1"')).rejects.toThrow(
+        'WebDAV listing could not be read',
+      );
       expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
     },
   );
@@ -234,7 +235,7 @@ describe('webdav', () => {
     expect(await one.listRestorable?.()).toEqual([typed]);
   });
 
-  it('retains and prunes only confirmed direct backup files', async () => {
+  it('refuses an incomplete listing for cleanup and prunes only a confirmed file', async () => {
     const dir = '/dav/Backups/';
     const older = 'vc-backup-20260101-000000-laptop.vcb';
     const newer = 'vc-backup-20260102-000000-laptop.vcb';
@@ -256,9 +257,9 @@ describe('webdav', () => {
       );
     });
     const t = webdavTarget(cfg, f);
-    const names = await t.list?.();
-    expect(names).toEqual([older, newer, 'notes.txt']);
-    for (const name of selectToDelete(names ?? [], 1)) await t.delete?.(name);
+    await expect(t.list?.()).rejects.toThrow('WebDAV listing could not be read');
+    expect(await t.listRestorable?.()).toEqual(expect.arrayContaining([older, newer]));
+    await t.delete?.(older, undefined, '"e1"');
     const deletes = calls.filter((c) => c.method === 'DELETE');
     expect(deletes.map((c) => [c.url, c.headers['If-Match']])).toEqual([
       [`https://cloud.example${dir}${older}`, '"e1"'],
@@ -286,7 +287,7 @@ describe('webdav', () => {
     async (_label, response) => {
       const { t, calls } = recheck(response);
       expect(await t.list?.()).toEqual([name]);
-      await t.delete?.(name);
+      await t.delete?.(name, undefined, '"e1"');
       expect(methods(calls)).toEqual([
         ['PROPFIND', '1'],
         ['PROPFIND', '0'],
@@ -305,7 +306,9 @@ describe('webdav', () => {
     async (_label, response) => {
       const { t, calls } = recheck(response);
       await t.list?.();
-      await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+      await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+        'WebDAV listing could not be read',
+      );
       expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
     },
   );
@@ -316,7 +319,9 @@ describe('webdav', () => {
     ['a malformed ETag', '<d:getetag>e1</d:getetag>'],
   ])('skips deletion and reports why when the server gives %s', async (_label, etag) => {
     const { t, calls } = recheck(() => multistatus(davEntry(href, fileType + etag)));
-    await expect(t.delete?.(name)).rejects.toThrow(/WebDAV delete skipped.*ETag/);
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+      /WebDAV delete skipped.*ETag/,
+    );
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
   });
 
@@ -326,7 +331,9 @@ describe('webdav', () => {
         ? new Response(null, { status: 412 })
         : multistatus(davEntry(href, `${fileType}<d:getetag>"abc-1"</d:getetag>`)),
     );
-    await expect(t.delete?.(name)).rejects.toThrow('WebDAV delete failed (HTTP 412)');
+    await expect(t.delete?.(name, undefined, '"abc-1"')).rejects.toThrow(
+      'WebDAV delete failed (HTTP 412)',
+    );
     expect(calls.at(-1)).toMatchObject({ method: 'DELETE', headers: { 'If-Match': '"abc-1"' } });
     // A refused precondition is never retried without it.
     expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
@@ -354,7 +361,7 @@ describe('webdav', () => {
     const { t, calls } = recheck((c) =>
       c.method === 'DELETE' ? new Response(null, { status: 204 }) : response(),
     );
-    await t.delete?.(name);
+    await t.delete?.(name, undefined, '"e1"');
     expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.headers['If-Match'])).toEqual([
       '"e1"',
     ]);
@@ -418,7 +425,7 @@ describe('webdav', () => {
     ],
   ] as const)('refuses an ambiguous deletion check with %s', async (_label, response) => {
     const { t, calls } = recheck(response);
-    await expect(t.delete?.(name)).rejects.toThrow(/could not be read|ETag/);
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(/could not be read|ETag/);
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
   });
 
@@ -453,7 +460,7 @@ describe('webdav', () => {
   ])('deletes when the href names the same URI: %s', async (_label, folderUrl, at) => {
     const n = at.includes('caf') ? 'vc-backup-20260101-000000-café.vcb' : name;
     const { t, calls } = prune(folderUrl, at);
-    await t.delete?.(n);
+    await t.delete?.(n, undefined, '"e1"');
     expect(deleted(calls)).toHaveLength(1);
   });
 
@@ -488,20 +495,22 @@ describe('webdav', () => {
     ['a trailing slash on a file', cfg.url, `${href}/`],
   ])('refuses a deletion check whose href is %s', async (_label, folderUrl, at) => {
     const { t, calls } = prune(folderUrl, at);
-    await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+      'WebDAV listing could not be read',
+    );
     expect(deleted(calls)).toEqual([]);
   });
 
   it('skips a verified collection named by the exact path with a trailing slash', async () => {
     const { t, calls } = recheck(xml(row(`${href}/`, ok(folderType + etag))));
-    await t.delete?.(name);
+    await t.delete?.(name, undefined, '"e1"');
     expect(deleted(calls)).toEqual([]);
   });
 
   it('sends the check and the single conditional DELETE to the exact URL without following redirects', async () => {
     const { t, calls } = prune(cfg.url, href);
     await t.list?.();
-    await t.delete?.(name);
+    await t.delete?.(name, undefined, '"e1"');
     const exact = `https://cloud.example${href}`;
     expect(calls.map((c) => [c.method, c.url, c.headers.Depth, c.redirect, c.credentials])).toEqual(
       [
@@ -521,10 +530,12 @@ describe('webdav', () => {
     async (status) => {
       const moved = { status, headers: { Location: 'https://cloud.example/dav/Other/x.vcb' } };
       const check = fake(() => new Response(null, moved));
-      await expect(webdavTarget(cfg, check.f).delete?.(name)).rejects.toThrow(/redirect/);
+      await expect(webdavTarget(cfg, check.f).delete?.(name, undefined, '"e1"')).rejects.toThrow(
+        /redirect/,
+      );
       expect(check.calls.map((c) => c.method)).toEqual(['PROPFIND']);
       const { t, calls } = prune(cfg.url, href, status);
-      await expect(t.delete?.(name)).rejects.toThrow(/redirect/);
+      await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(/redirect/);
       expect(deleted(calls)).toHaveLength(1);
     },
   );
@@ -539,7 +550,9 @@ describe('webdav', () => {
     ['a status without a code', ok('<d:getlastmodified/>').replace('HTTP/1.1 200 X', 'HTTP/1.1 X')],
   ])('refuses a deletion check with %s in another propstat', async (_label, extra) => {
     const { t, calls } = recheck(xml(row(href, fileProps, extra)));
-    await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+      'WebDAV listing could not be read',
+    );
     expect(deleted(calls)).toEqual([]);
   });
 
@@ -557,7 +570,7 @@ describe('webdav', () => {
             ),
           ),
     );
-    await t.delete?.(name);
+    await t.delete?.(name, undefined, '"e1"');
     expect(deleted(calls)).toHaveLength(1);
   });
 
@@ -570,7 +583,9 @@ describe('webdav', () => {
     ['a leading no-break space', `${nbsp}${href}`],
   ])('refuses a deletion check whose href has %s', async (_label, at) => {
     const { t, calls } = recheck(xml(row(at, ok(fileType + etag))));
-    await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+      'WebDAV listing could not be read',
+    );
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
   });
 
@@ -584,7 +599,7 @@ describe('webdav', () => {
         ? new Response(null, { status: 204 })
         : multistatus(row(at, ok(fileType + etag))),
     );
-    await t.delete?.('vc-backup-20260101-000000-café.vcb');
+    await t.delete?.('vc-backup-20260101-000000-café.vcb', undefined, '"e1"');
     expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
   });
 
@@ -606,7 +621,9 @@ describe('webdav', () => {
     ],
   ])('refuses a deletion check with %s', async (_label, group) => {
     const { t, calls } = recheck(xml(row(href, ok(fileType), ok(etag), group)));
-    await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+      'WebDAV listing could not be read',
+    );
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
   });
 
@@ -622,7 +639,7 @@ describe('webdav', () => {
         ? new Response(null, { status: 204 })
         : multistatus(row(href, ok(fileType), ok(etag), extra(status))),
     );
-    await t.delete?.(name);
+    await t.delete?.(name, undefined, '"e1"');
     expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
   });
 
@@ -698,7 +715,9 @@ describe('webdav', () => {
   ];
   it.each([...lexical, ...adjacent])('refuses a deletion check with %s', async (_label, text) => {
     const { t, calls } = recheck(() => davXml(text));
-    await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+      'WebDAV listing could not be read',
+    );
     expect(calls.map((c) => c.method)).toEqual(['PROPFIND']);
   });
 
@@ -742,7 +761,7 @@ describe('webdav', () => {
     const { t, calls } = recheck((c) =>
       c.method === 'DELETE' ? new Response(null, { status: 204 }) : davXml(text),
     );
-    await t.delete?.(name);
+    await t.delete?.(name, undefined, '"e1"');
     expect(calls.map((c) => [c.method, c.headers['If-Match']])).toEqual([
       ['PROPFIND', undefined],
       ['DELETE', '"e1"'],
@@ -761,7 +780,7 @@ describe('webdav', () => {
     const { t, calls } = recheck((c) =>
       c.method === 'DELETE' ? new Response(null, { status: 204 }) : davXml(text),
     );
-    await t.delete?.(name);
+    await t.delete?.(name, undefined, '"e1"');
     expect(calls.map((c) => [c.method, c.headers['If-Match']])).toEqual([
       ['PROPFIND', undefined],
       ['DELETE', '"e1"'],
@@ -786,7 +805,9 @@ describe('webdav', () => {
     ],
   ])('refuses a deletion check with %s', async (_label, text) => {
     const { t, calls } = recheck(() => davXml(text));
-    await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+      'WebDAV listing could not be read',
+    );
     expect(calls.map((c) => c.method)).toEqual(['PROPFIND']);
   });
 
@@ -825,7 +846,7 @@ describe('webdav', () => {
     const { t, calls } = recheck((c) =>
       c.method === 'DELETE' ? new Response(null, { status: 204 }) : davXml(bytes, headers),
     );
-    await t.delete?.(name);
+    await t.delete?.(name, undefined, '"e1"');
     expect(calls.map((c) => [c.method, c.headers['If-Match']])).toEqual([
       ['PROPFIND', undefined],
       ['DELETE', '"e1"'],
@@ -857,7 +878,9 @@ describe('webdav', () => {
   ];
   it.each(unproven)('refuses a deletion check with %s', async (_label, bytes, headers) => {
     const { t, calls } = recheck(() => davXml(bytes, headers));
-    await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+    await expect(t.delete?.(name, undefined, '"e1"')).rejects.toThrow(
+      'WebDAV listing could not be read',
+    );
     expect(calls.map((c) => c.method)).toEqual(['PROPFIND']);
   });
 

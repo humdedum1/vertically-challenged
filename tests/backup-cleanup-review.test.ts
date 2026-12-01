@@ -64,6 +64,7 @@ it('a queued alarm does not upload after its schedule is switched off', async ()
     },
     delete: async () => {},
     get: async () => last,
+    read: async () => ({ bytes: last }),
   }));
   const forced = runBackup(deps, true);
   await reachedList.promise;
@@ -119,6 +120,7 @@ it('an interrupted partial file does not displace a verified retained copy', asy
       });
     },
     get: async (name) => files.get(name)!,
+    read: async (name) => ({ bytes: files.get(name)!, version: '"v"' }),
     list: async () => [...files.keys()],
     delete: async (name) => void files.delete(name),
   };
@@ -156,7 +158,8 @@ it('device B cleanup keeps device A’s last verified backup after A has three p
         init.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
       });
     }
-    if (init?.method === 'GET') return new Response(files.get(name) as BodyInit);
+    if (init?.method === 'GET')
+      return new Response(files.get(name) as BodyInit, { headers: { ETag: '"fixture"' } });
     if (init?.method === 'PROPFIND') {
       if (new Headers(init.headers).get('Depth') === '0')
         return multistatus(resource(path, '<resourcetype/><getetag>"fixture"</getetag>'));
@@ -206,9 +209,10 @@ it('cleanup never reads or deletes another device, and keeps copies under anothe
   const deleted: string[] = [];
   const target: BackupTarget = {
     put: async (name, bytes) => void files.set(name, bytes),
-    get: async (name) => {
+    get: async (name) => files.get(name)!,
+    read: async (name) => {
       read.push(name);
-      return files.get(name)!;
+      return { bytes: files.get(name)!, version: '"v"' };
     },
     list: async () => [...files.keys()],
     delete: async (name) => {

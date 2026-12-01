@@ -89,12 +89,16 @@ async function remoteTarget(
   return t as BackupTarget & Required<Pick<BackupTarget, 'list' | 'get'>>;
 }
 
+/** The target behind the shown listing: opening reads from the folder that listing resolved. */
+let listed: { cfg: BackupConfig; t: BackupTarget } | undefined;
+
 /** Backup file names on the configured server, newest first. `unchanged`: is `cfg` still saved? */
 export async function listRemoteBackups(
   cfg: BackupConfig,
   unchanged = () => true,
 ): Promise<string[]> {
   const t = await remoteTarget(cfg, unchanged);
+  listed = { cfg, t };
   return (await (t.listRestorable ?? t.list)())
     .filter((n) => BACKUP_FILE.test(n))
     .sort()
@@ -108,7 +112,10 @@ export async function openRemoteBackup(
   unchanged = () => true,
 ): Promise<Opened> {
   if (!BACKUP_FILE.test(name)) return { ok: false, error: 'Not a backup file name' };
-  return openFullBackupBytes(await (await remoteTarget(cfg, unchanged)).get(name), passphrase);
+  const fresh = await remoteTarget(cfg, unchanged);
+  // Same saved config object as the listing (a changed config is a new object): reuse its target.
+  const t = listed?.cfg === cfg ? (listed.t as typeof fresh) : fresh;
+  return openFullBackupBytes(await t.get(name), passphrase);
 }
 
 /** Additive parts only; settings and themes are applied by the caller (they own that state). */

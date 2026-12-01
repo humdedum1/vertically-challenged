@@ -1,5 +1,9 @@
 import { browser } from 'wxt/browser';
-import { CONFIG_KEY, parseConfig } from '../../../background/backup/scheduler';
+import {
+  type BackupConfig,
+  originPattern,
+  requiredAccess,
+} from '../../../background/backup/scheduler';
 import { BackupError, decode, encode, isEncrypted, MAX_BACKUP_BYTES } from '../../../backup/codec';
 import { makeTarget } from '../../../backup/make-target';
 import { BACKUP_FILE } from '../../../backup/retention';
@@ -62,29 +66,49 @@ export async function openFullBackup(file: File, passphrase: string): Promise<Op
   return openFullBackupBytes(new Uint8Array(await file.arrayBuffer()), passphrase);
 }
 
-async function remoteTarget(): Promise<
-  BackupTarget & Required<Pick<BackupTarget, 'list' | 'get'>>
-> {
-  const stored = (await browser.storage.local.get(CONFIG_KEY))[CONFIG_KEY];
-  const cfg = parseConfig(stored);
+/** Call from a click with the saved config: synchronous up to the access request. */
+async function remoteTarget(
+  cfg: BackupConfig,
+  unchanged: () => boolean,
+): Promise<BackupTarget & Required<Pick<BackupTarget, 'list' | 'get'>>> {
   const t = makeTarget(cfg, () => ({ put: async () => {} }));
   if (cfg.target === 'downloads' || !t.list || !t.get)
     throw new Error('Choose and save a server under Automatic backups first');
+  // Reading a WebDAV folder may need no login; saving and uploading still require one.
+  const origin = cfg.target === 'webdav' && originPattern(cfg.webdav.url);
+  const access = origin ? { origins: [origin] } : requiredAccess(cfg);
+  // The framed Firefox popup has no permissions API; each request still checks or needs the grant.
+  if (browser.permissions) {
+    const granted = await (async () => browser.permissions.request(access as never))().catch(
+      // An unsupported pattern (a Firefox port) isn't a denial; OxiCloud alone requires the grant.
+      () => cfg.target !== 'oxicloud',
+    );
+    if (!granted) throw new Error('Permission was not granted, so nothing was read');
+  }
+  if (!unchanged()) throw new Error('The backup settings changed; list the backups again');
   return t as BackupTarget & Required<Pick<BackupTarget, 'list' | 'get'>>;
 }
 
-/** Backup file names on the configured server, newest first. */
-export async function listRemoteBackups(): Promise<string[]> {
-  const t = await remoteTarget();
-  return (await t.list())
+/** Backup file names on the configured server, newest first. `unchanged`: is `cfg` still saved? */
+export async function listRemoteBackups(
+  cfg: BackupConfig,
+  unchanged = () => true,
+): Promise<string[]> {
+  const t = await remoteTarget(cfg, unchanged);
+  return (await (t.listRestorable ?? t.list)())
     .filter((n) => BACKUP_FILE.test(n))
     .sort()
     .reverse();
 }
 
-export async function openRemoteBackup(name: string, passphrase: string): Promise<Opened> {
+export async function openRemoteBackup(
+  cfg: BackupConfig,
+  name: string,
+  passphrase: string,
+  unchanged = () => true,
+): Promise<Opened> {
   if (!BACKUP_FILE.test(name)) return { ok: false, error: 'Not a backup file name' };
-  return openFullBackupBytes(await (await remoteTarget()).get(name), passphrase);
+  return openFullBackupBytes(await (await remoteTarget(cfg, unchanged)).get(name), passphrase);
 }
 
 /** Additive parts only; settings and themes are applied by the caller (they own that state). */

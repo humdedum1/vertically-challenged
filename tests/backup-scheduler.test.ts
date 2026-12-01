@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type BackupTarget,
   backupHealth,
@@ -15,9 +15,14 @@ import {
 } from '../src/background/backup/scheduler';
 import { decode } from '../src/backup/codec';
 import { makeTarget } from '../src/backup/make-target';
-import { backupName, selectToDelete } from '../src/backup/retention';
+import { BACKUP_FILE, backupName, selectToDelete } from '../src/backup/retention';
 import { oxicloudTarget, webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
+
+// A fixed attempt id, so names are exact and same-second runs must still differ without it.
+beforeEach(() => {
+  vi.spyOn(crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000000');
+});
 
 function store(
   initial: Record<string, unknown> = {},
@@ -116,7 +121,7 @@ describe('runBackup', () => {
 
     expect(requests).toEqual(['PUT', 'GET', 'PROPFIND']);
     expect(first).toMatchObject({
-      name: 'vc-backup-20260101-000000-laptop.vcb',
+      name: 'vc-backup-20260101-000000--00000000-laptop.vcb',
       at: Date.UTC(2026, 0, 1),
       error: 'Retention failed: WebDAV listing could not be read',
     });
@@ -128,7 +133,7 @@ describe('runBackup', () => {
     expect(storage.data[STATUS_KEY]).toEqual(second);
 
     const forced = await runBackup(deps, true);
-    expect(forced.name).toBe('vc-backup-20260101-000002-laptop.vcb');
+    expect(forced.name).toBe('vc-backup-20260101-000002--00000000-laptop.vcb');
     expect(requests).toEqual(['PUT', 'GET', 'PROPFIND', 'PUT', 'GET', 'PROPFIND']);
   });
 
@@ -160,7 +165,7 @@ describe('runBackup', () => {
     const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
     const status = await runBackup(deps);
     expect(status).toMatchObject({
-      name: 'vc-backup-20260101-000000-laptop.vcb',
+      name: 'vc-backup-20260101-000000--00000000-laptop.vcb',
       hash: expect.any(String),
       error: 'Retention failed: WebDAV listing could not be read',
     });
@@ -208,7 +213,7 @@ describe('runBackup', () => {
       });
       const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
       expect(await runBackup(deps)).toMatchObject({
-        name: 'vc-backup-20260101-000000-laptop.vcb',
+        name: 'vc-backup-20260101-000000--00000000-laptop.vcb',
         hash: expect.any(String),
         error: 'Retention failed: WebDAV listing could not be read',
       });
@@ -253,7 +258,7 @@ describe('runBackup', () => {
     const { deps } = setup({ interval: 'daily', target: 'webdav', webdav, keep: 1 }, t);
     const status = await runBackup(deps);
     expect(status).toMatchObject({
-      name: 'vc-backup-20260101-000000-laptop.vcb',
+      name: 'vc-backup-20260101-000000--00000000-laptop.vcb',
       hash: expect.any(String),
       error: expect.stringMatching(/^Retention failed: .*redirect/),
     });
@@ -290,13 +295,13 @@ describe('runBackup', () => {
       const { deps } = setup({ interval: 'daily', target: 'oxicloud', oxicloud, keep: 1 }, t);
       await runBackup(deps, true);
       const second = await runBackup(deps, true);
-      expect(second).toMatchObject({ name: 'vc-backup-20260101-000001-laptop.vcb' });
+      expect(second).toMatchObject({ name: 'vc-backup-20260101-000001--00000000-laptop.vcb' });
       expect(second.error).toBeUndefined();
       expect(requests.filter((r) => !r.startsWith('PROPFIND /webdav/'))).toEqual([
-        'PUT /webdav/B/vc-backup-20260101-000000-laptop.vcb',
-        'GET /webdav/B/vc-backup-20260101-000000-laptop.vcb',
-        'PUT /webdav/B/vc-backup-20260101-000001-laptop.vcb',
-        'GET /webdav/B/vc-backup-20260101-000001-laptop.vcb',
+        'PUT /webdav/B/vc-backup-20260101-000000--00000000-laptop.vcb',
+        'GET /webdav/B/vc-backup-20260101-000000--00000000-laptop.vcb',
+        'PUT /webdav/B/vc-backup-20260101-000001--00000000-laptop.vcb',
+        'GET /webdav/B/vc-backup-20260101-000001--00000000-laptop.vcb',
       ]);
       expect(requests.filter((r) => r.startsWith('PROPFIND /webdav/B'))).toEqual([]);
     } finally {
@@ -315,12 +320,15 @@ describe('runBackup', () => {
     content.css = 'changed';
     const latest = await runBackup(deps);
     expect(latest).toMatchObject({
-      name: 'vc-backup-20260101-000001-laptop.vcb',
+      name: 'vc-backup-20260101-000001--00000000-laptop.vcb',
       at: Date.UTC(2026, 0, 1, 0, 0, 1),
       error: 'Retention failed: Delete failed (HTTP 403)',
     });
     expect((await runBackup(deps)).skipped).toBe(true);
-    expect([...t.files.keys()]).toEqual(['vc-backup-20260101-000000-laptop.vcb', latest.name]);
+    expect([...t.files.keys()]).toEqual([
+      'vc-backup-20260101-000000--00000000-laptop.vcb',
+      latest.name,
+    ]);
   });
 
   it('reports a Firefox OxiCloud port error even if the backup would be unchanged', async () => {
@@ -385,7 +393,7 @@ describe('runBackup', () => {
       fail = false;
       const retried = await runBackup(deps);
       expect(retried.error).toBeUndefined();
-      expect(retried.name).toBe('vc-backup-20260101-000002-laptop.vcb');
+      expect(retried.name).toBe('vc-backup-20260101-000002--00000000-laptop.vcb');
     },
   );
 
@@ -408,7 +416,190 @@ describe('runBackup', () => {
     const retried = await runBackup(deps);
     expect(retried.skipped).toBeUndefined();
     expect(retried.error).toBeUndefined();
-    expect(retried.name).toBe('vc-backup-20260101-000002-laptop.vcb');
+    expect(retried.name).toBe('vc-backup-20260101-000002--00000000-laptop.vcb');
+  });
+});
+
+describe('run attribution', () => {
+  const second = (n: number) => `vc-backup-20260101-00000${n}--00000000-laptop.vcb`;
+  /** A target whose listing waits, inside one fixed second. */
+  function held() {
+    const reached = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const t = target();
+    let listings = 0;
+    const full: BackupTarget & { files: Map<string, Uint8Array> } = {
+      ...t,
+      get: async (n) => t.files.get(n) ?? new Uint8Array(),
+      list: async () => {
+        if (++listings === 1) {
+          reached.resolve();
+          await resume.promise;
+        }
+        return [...t.files.keys()];
+      },
+    };
+    const s = setup({ interval: 'daily', keep: 7 }, full, { css: 'a{color:red}' });
+    s.deps.now = () => new Date(Date.UTC(2026, 0, 1));
+    return { ...s, t: full, reached: reached.promise, resume: resume.resolve };
+  }
+
+  it('records the verified backup before cleanup, and runs a forced backup after it', async () => {
+    const { deps, storage, content, t, reached, resume } = held();
+    const alarm = runBackup(deps);
+    await reached;
+    const committed = storage.data[STATUS_KEY];
+    content.css = 'a{color:blue}';
+    const manual = runBackup(deps, true);
+    await new Promise((r) => setTimeout(r, 20));
+    const whileHeld = [...t.files.keys()];
+    resume();
+    const [a, b] = await Promise.all([alarm, manual]);
+    expect(committed).toEqual(a);
+    expect(whileHeld).toEqual([second(0)]);
+    expect([a.name, b.name]).toEqual([second(0), second(1)]);
+    expect(storage.data[STATUS_KEY]).toEqual(b);
+    const css = async (n = '') => decode(t.files.get(n) as Uint8Array, '');
+    expect(await css(a.name)).toMatchObject({ customCss: 'a{color:red}' });
+    expect(await css(b.name)).toMatchObject({ customCss: 'a{color:blue}' });
+    // Going back to A's content is a change again, so it must not be skipped.
+    content.css = 'a{color:red}';
+    const again = await runBackup(deps);
+    expect(again.skipped).toBeUndefined();
+    expect(await css(again.name)).toMatchObject({ customCss: 'a{color:red}' });
+    expect(selectToDelete([...t.files.keys()], 1).sort()).toEqual([second(0), second(1)]);
+  });
+
+  it('an alarm waiting behind a forced backup of the same data skips', async () => {
+    const { deps, reached, resume, t } = held();
+    const manual = runBackup(deps, true);
+    await reached;
+    const alarm = runBackup(deps);
+    resume();
+    expect((await manual).skipped).toBeUndefined();
+    expect((await alarm).skipped).toBe(true);
+    expect(t.files.size).toBe(1);
+  });
+
+  it('a stalled cleanup warns on its own run, frees the queue and deletes nothing late', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { deps, storage, content, t, reached, resume } = held();
+      storage.data[CONFIG_KEY] = { interval: 'daily', keep: 1 };
+      t.files.set('vc-backup-20250101-000000-laptop.vcb', new Uint8Array());
+      const del = vi.fn();
+      t.delete = del;
+      const first = runBackup(deps);
+      await reached;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      const stalled = await first;
+      expect(stalled).toMatchObject({
+        name: second(0),
+        error: 'Retention failed: The server did not finish in time',
+      });
+      expect(storage.data[STATUS_KEY]).toEqual(stalled);
+      content.css = 'b';
+      t.list = undefined;
+      const next = await runBackup(deps);
+      resume();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(next.error).toBeUndefined();
+      expect(storage.data[STATUS_KEY]).toEqual(next);
+      expect(del).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a stalled upload fails its run only, and its late bytes never touch the last good file', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const t = target();
+      const { deps, content, storage } = setup({}, t);
+      deps.now = () => new Date(Date.UTC(2026, 0, 1));
+      const good = await runBackup(deps);
+      const reached = Promise.withResolvers<void>();
+      const resume = Promise.withResolvers<void>();
+      const put = t.put;
+      t.put = async (n, b) => {
+        reached.resolve();
+        await resume.promise;
+        await put(n, b);
+      };
+      content.css = 'late';
+      const stuck = runBackup(deps);
+      await reached.promise;
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(await stuck).toMatchObject({
+        name: good.name,
+        hash: good.hash,
+        error: 'The server did not finish in time',
+      });
+      t.put = put;
+      content.css = 'next';
+      const next = await runBackup(deps);
+      resume.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect([good.name, next.name]).toEqual([second(0), second(2)]);
+      expect(storage.data[STATUS_KEY]).toEqual(next);
+      expect(await decode(t.files.get(second(2)) as Uint8Array, '')).toMatchObject({
+        customCss: 'next',
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a restarted worker in the same second leaves the last good file and status alone', async () => {
+    const t = target();
+    const full = { ...t, get: async (n: string) => t.files.get(n) ?? new Uint8Array() };
+    const { deps, storage, content } = setup({}, full);
+    deps.now = () => new Date(Date.UTC(2026, 0, 1));
+    const good = await runBackup(deps);
+    const kept = t.files.get(good.name ?? '');
+    content.css = 'b';
+    // A new storage object stands in for a new worker's empty memory.
+    const reborn = { ...deps, storage: { get: storage.get, set: storage.set } };
+    full.put = async (n, b) => {
+      await t.put(n, b.slice(0, 3)); // Interrupted: truncated bytes land on the server.
+    };
+    const failed = await runBackup(reborn, true);
+    expect(failed).toMatchObject({ name: good.name, hash: good.hash });
+    expect(failed.error).toMatch(/did not match/);
+    expect(t.files.get(good.name ?? '')).toBe(kept);
+  });
+
+  it('a verified backup is recorded even when the worker dies during cleanup', async () => {
+    const { deps, storage, reached, t } = held();
+    void runBackup(deps);
+    await reached; // Never resumed: the old worker is gone.
+    const reborn = { ...deps, storage: { get: storage.get, set: storage.set } };
+    expect((await runBackup(reborn)).skipped).toBe(true);
+    expect([...t.files.keys()]).toEqual([second(0)]);
+  });
+
+  it('never prunes the copy it just verified when the clock moved back', async () => {
+    const t = target();
+    const { deps } = setup({ interval: 'daily', keep: 1 }, t);
+    const future = 'vc-backup-20300101-000000-laptop.vcb';
+    t.files.set(future, new Uint8Array());
+    const s = await runBackup(deps);
+    expect([...t.files.keys()]).toEqual([future, s.name]);
+  });
+
+  it('a failed status write does not block later runs or start cleanup', async () => {
+    const t = target();
+    const { deps, storage } = setup({ interval: 'daily' }, t);
+    const list = vi.fn(async () => []);
+    t.list = list;
+    const set = storage.set;
+    storage.set = async () => {
+      throw new Error('quota');
+    };
+    await expect(runBackup(deps)).rejects.toThrow('quota');
+    expect(list).not.toHaveBeenCalled();
+    storage.set = set;
+    expect((await runBackup(deps)).error).toBeUndefined();
   });
 });
 
@@ -772,6 +963,26 @@ describe('audit fixes', () => {
     const s = await runBackup(deps);
     expect(s.skipped).toBeUndefined();
     expect(t.files.size).toBe(2);
+  });
+
+  it.each([
+    ['a stable id', 'Old name-abcde12345', 'New name-abcde12345'],
+    ['a legacy display name', 'laptop', 'laptop'],
+    ['no device', '', ''],
+  ])('groups old and per-attempt names with %s', (_, before, after) => {
+    const at = (s: number) => new Date(Date.UTC(2026, 0, 1, 0, 0, s));
+    const names = [
+      backupName(at(1), before),
+      backupName(at(2), after, 'ffffffff'),
+      backupName(at(3), before),
+      backupName(at(4), after, '00000000'),
+      backupName(at(9), 'elsewhere', '11111111'),
+    ];
+    expect(names.every((n) => BACKUP_FILE.test(n))).toBe(true);
+    expect([...names].sort()).toEqual(names);
+    expect(selectToDelete(names, 2).sort()).toEqual(names.slice(0, 2));
+    // A device name can never look like an attempt, so the two kinds stay distinct.
+    expect(backupName(at(1), '--ffffffff-laptop')).toBe(backupName(at(1), 'ffffffff-laptop'));
   });
 
   it('prunes a renamed device by its id', () => {

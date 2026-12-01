@@ -82,6 +82,7 @@ function document(xml: string, encoding: ProvenEncoding): { root?: Element; stri
       for (const [, key, double, single] of (attrs ?? '').matchAll(new RegExp(attribute, 'g'))) {
         if (!key || seen.has(key)) return { strict: false };
         seen.add(key);
+        strict &&= legalReferences(double ?? single ?? '');
         const value = decode(double ?? single ?? '');
         // Namespaces in XML 1.0 §3: the reserved namespace names are never the default.
         if (key === 'xmlns') {
@@ -116,6 +117,7 @@ function document(xml: string, encoding: ProvenEncoding): { root?: Element; stri
       if (content.includes(']]>')) return { strict: false };
       // §2.1: outside the root only raw S, checked before references are decoded.
       if (frames.length === 1) strict &&= /^[\t\n\r ]*$/.test(content);
+      strict &&= legalReferences(content);
       parent.node.text += decode(content);
     }
   }
@@ -131,17 +133,19 @@ const simpleText = (node: Element | undefined) => (node && !node.children.length
 // XML 1.0 §2.2 Char, and the only whitespace XML treats as formatting.
 const xmlChars = /^[\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]*$/u;
 const xmlTrim = (s: string) => s.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
-/** Raw text and every character reference are legal XML characters (checked strictly, over all text). */
-const legalXml = (xml: string) =>
-  xmlChars.test(xml) &&
-  [...xml.matchAll(/&#(x[\da-f]+|\d+);/gi)].every(([, ref = '']) => {
+/**
+ * Every character reference names a legal XML character. Only for text and attribute values: XML
+ * parses no references in comments, processing instructions or CDATA (§2.4).
+ */
+const legalReferences = (text: string) =>
+  [...text.matchAll(/&#(x[\da-f]+|\d+);/gi)].every(([, ref = '']) => {
     const n = ref[0] === 'x' || ref[0] === 'X' ? Number.parseInt(ref.slice(1), 16) : Number(ref);
     return n <= 0x10ffff && xmlChars.test(String.fromCodePoint(n));
   });
 
 /** `encoding` is what bytes and media type prove (`propfind`); only DELETE evidence needs it. */
 export function davResources(xml: string, encoding: ProvenEncoding) {
-  const legal = legalXml(xml);
+  const legal = xmlChars.test(xml); // Raw characters, everywhere in the document.
   let doc: Element | undefined;
   let strict = false;
   try {
@@ -186,6 +190,11 @@ export function davResources(xml: string, encoding: ProvenEncoding) {
     });
     const types = properties.filter(({ name }) => name === 'resourcetype');
     const type = types.length === 1 && !types[0]?.text.trim() ? types[0] : undefined;
+    // No type was reported: never proof of a file, and never a denied type that names something.
+    const claims = groups
+      .flatMap((props) => props.flatMap((p) => children(p, 'resourcetype')))
+      .some((p) => p.children.length > 0 || p.text.trim());
+    const untyped = propstats.length > 0 && types.length === 0 && !claims;
     const property = (name: string) => {
       const matches = properties.filter((p) => p.name === name);
       return matches.length === 1 ? simpleText(matches[0]) : '';
@@ -194,6 +203,7 @@ export function davResources(xml: string, encoding: ProvenEncoding) {
       href,
       strictHref,
       file: type?.children.length === 0,
+      untyped,
       collection: type?.children.some(({ name }) => name === 'collection') === true,
       etag: property('getetag').trim(),
       displayName: property('displayname'),

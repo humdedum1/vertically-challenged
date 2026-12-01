@@ -11,6 +11,7 @@ import {
   type WebDavConfig,
 } from '../../backup/targets';
 import { FIREFOX } from '../../shared/browser-urls';
+import { createWriteQueue } from '../write-queue';
 
 export type { BackupTarget };
 
@@ -18,7 +19,7 @@ export const CONFIG_KEY = 'vc:backup:config';
 export const STATUS_KEY = 'vc:backup:status';
 export const BACKUP_ALARM = 'vc-auto-backup';
 const BACKUP_CONFIG_VERSION = 1;
-const RETENTION_ERROR_PREFIX = 'Retention failed: ';
+export const RETENTION_ERROR_PREFIX = 'Retention failed: ';
 
 export type Interval = 'off' | 'daily' | 'weekly';
 export type TargetKind = 'downloads' | 'webdav' | 'oxicloud' | 's3' | 'dropbox';
@@ -277,8 +278,52 @@ async function sha256Bytes(b: Uint8Array): Promise<string> {
   return [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, '0')).join('');
 }
 
-/** Runs one backup. `force` ignores the unchanged-content skip (Back up now). Never throws. */
-export async function runBackup(deps: SchedulerDeps, force = false): Promise<BackupStatus> {
+/** How long one upload or cleanup may hold up later runs. A stalled request must not block them. */
+const PHASE_LIMIT_MS = 10 * 60_000;
+
+/** Fails `task` after the limit. An expired task must check `signal` before every further request. */
+async function withinLimit<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const stop = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error('The server did not finish in time');
+      reject(err);
+      stop.abort(err);
+    }, PHASE_LIMIT_MS);
+  });
+  try {
+    return await Promise.race([task(stop.signal), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Per storage area: the run queue, and the seconds this worker already used there. */
+const lanes = new WeakMap<
+  StorageLike,
+  { queue: ReturnType<typeof createWriteQueue>; used: Set<string> }
+>();
+
+/**
+ * Runs one backup. `force` ignores the unchanged-content skip (Back up now). Scheduled and forced
+ * runs take turns, so the status always describes the bytes at its recorded name.
+ */
+export function runBackup(deps: SchedulerDeps, force = false): Promise<BackupStatus> {
+  let lane = lanes.get(deps.storage);
+  if (!lane) {
+    lane = { queue: createWriteQueue(), used: new Set() };
+    lanes.set(deps.storage, lane);
+  }
+  const { queue, used } = lane;
+  return queue(() => runOne(deps, force, used));
+}
+
+async function runOne(
+  deps: SchedulerDeps,
+  force: boolean,
+  used: Set<string>,
+): Promise<BackupStatus> {
   const now = (deps.now ?? (() => new Date()))();
   const stored = await deps.storage.get(STATUS_KEY);
   const prev = (stored[STATUS_KEY] ?? {}) as BackupStatus;
@@ -296,20 +341,43 @@ export async function runBackup(deps: SchedulerDeps, force = false): Promise<Bac
     } else {
       const bytes = await encode(buildFullBackup(parts, deps.version, now), cfg.passphrase);
       const target = deps.target(cfg);
-      const name = backupName(now, await deps.device());
-      await target.put(name, bytes);
-      // Read it back: a server that accepted the upload but stored something else is caught now,
-      // not on the day the backup is needed.
-      if (target.get && (await sha256Bytes(await target.get(name))) !== (await sha256Bytes(bytes)))
-        throw new Error('The uploaded backup did not match what was sent; check the server');
+      const device = await deps.device();
+      // A second run in the same second takes the next free one, so names sort in run order.
+      let at = now.getTime();
+      const second = () => backupName(new Date(at), '').replace('.vcb', '');
+      while (prev.name?.startsWith(second()) || used.has(second())) at += 1000;
+      used.add(second());
+      // The second alone is not unique: a dead worker's upload may still land in it.
+      const name = backupName(new Date(at), device, crypto.randomUUID().slice(0, 8));
+      await withinLimit(async (signal) => {
+        await target.put(name, bytes, signal);
+        signal.throwIfAborted();
+        // Read it back: a server that accepted the upload but stored something else is caught now,
+        // not on the day the backup is needed.
+        if (
+          target.get &&
+          (await sha256Bytes(await target.get(name, signal))) !== (await sha256Bytes(bytes))
+        )
+          throw new Error('The uploaded backup did not match what was sent; check the server');
+      });
       status = { at: now.getTime(), checkedAt: now.getTime(), name, hash, to };
+      // Recorded before cleanup, which can stall or be interrupted.
+      await deps.storage.set({ [STATUS_KEY]: status });
       try {
-        if (target.list && target.delete) {
-          for (const old of selectToDelete(await target.list(), cfg.keep)) await target.delete(old);
-        }
+        await withinLimit(async (signal) => {
+          if (!target.list || !target.delete) return;
+          for (const old of selectToDelete(await target.list(signal), cfg.keep)) {
+            signal.throwIfAborted();
+            // The clock may have moved back: the copy just verified is never an old one.
+            if (old !== name) await target.delete(old, signal);
+          }
+        });
+        return status;
       } catch (err) {
-        status.error =
-          RETENTION_ERROR_PREFIX + (err instanceof Error ? err.message : 'Unknown error');
+        status = {
+          ...status,
+          error: RETENTION_ERROR_PREFIX + (err instanceof Error ? err.message : 'Unknown error'),
+        };
       }
     }
   } catch (err) {

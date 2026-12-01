@@ -1,5 +1,5 @@
 import { readBody } from './codec';
-import type { BackupTarget } from './targets';
+import { type BackupTarget, beforeDeadline } from './targets';
 
 /**
  * Dropbox via OAuth 2 + PKCE (no client secret). The user registers their own "App folder"
@@ -59,8 +59,16 @@ export function codeFromRedirect(redirectUrl: string, state: string): string {
   return code;
 }
 
-async function token(body: Record<string, string>, f: Fetch): Promise<Record<string, unknown>> {
-  const res = await f(`${API}/oauth2/token`, { method: 'POST', body: new URLSearchParams(body) });
+async function token(
+  body: Record<string, string>,
+  f: Fetch,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>> {
+  const res = await f(`${API}/oauth2/token`, {
+    method: 'POST',
+    body: new URLSearchParams(body),
+    signal,
+  });
   if (!res.ok) throw new Error(`Dropbox sign-in failed (HTTP ${res.status})`);
   return (await res.json()) as Record<string, unknown>;
 }
@@ -94,42 +102,49 @@ const arg = (o: unknown): string =>
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
 
-export function dropboxTarget(c: DropboxConfig, f: Fetch = fetch): BackupTarget {
+export function dropboxTarget(c: DropboxConfig, fetcher: Fetch = fetch): BackupTarget {
+  const f = beforeDeadline(fetcher);
   let access: Promise<string> | null = null;
-  const bearer = () =>
+  const bearer = (signal?: AbortSignal) =>
     (access ??= token(
       { grant_type: 'refresh_token', refresh_token: c.refreshToken, client_id: c.appKey },
       f,
+      signal,
     ).then((r) => {
       if (typeof r.access_token !== 'string')
         throw new Error('Dropbox did not return an access token');
       return r.access_token;
     }));
-  async function rpc(path: string, body: unknown): Promise<Response> {
+  async function rpc(path: string, body: unknown, signal?: AbortSignal): Promise<Response> {
     const res = await f(`${API}${path}`, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${await bearer()}`, 'Content-Type': 'application/json' },
+      headers: {
+        Authorization: `Bearer ${await bearer(signal)}`,
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify(body),
+      signal,
     });
     if (!res.ok) throw new Error(`Dropbox request failed (HTTP ${res.status})`);
     return res;
   }
   return {
-    async put(name, bytes) {
+    async put(name, bytes, signal) {
       const res = await f(`${CONTENT}/2/files/upload`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${await bearer()}`,
+          Authorization: `Bearer ${await bearer(signal)}`,
           'Content-Type': 'application/octet-stream',
           'Dropbox-API-Arg': arg({ path: `/${name}`, mode: 'overwrite', mute: true }),
         },
         body: bytes as BodyInit,
+        signal,
       });
       if (!res.ok) throw new Error(`Dropbox upload failed (HTTP ${res.status})`);
     },
-    async list() {
+    async list(signal) {
       const names: string[] = [];
-      let r = (await (await rpc('/2/files/list_folder', { path: '' })).json()) as Record<
+      let r = (await (await rpc('/2/files/list_folder', { path: '' }, signal)).json()) as Record<
         string,
         unknown
       >;
@@ -138,20 +153,21 @@ export function dropboxTarget(c: DropboxConfig, f: Fetch = fetch): BackupTarget 
           if (typeof e.name === 'string') names.push(e.name);
         if (r.has_more !== true) return names;
         r = (await (
-          await rpc('/2/files/list_folder/continue', { cursor: r.cursor })
+          await rpc('/2/files/list_folder/continue', { cursor: r.cursor }, signal)
         ).json()) as Record<string, unknown>;
       }
     },
-    async delete(name) {
-      await rpc('/2/files/delete_v2', { path: `/${name}` });
+    async delete(name, signal) {
+      await rpc('/2/files/delete_v2', { path: `/${name}` }, signal);
     },
-    async get(name) {
+    async get(name, signal) {
       const res = await f(`${CONTENT}/2/files/download`, {
         method: 'POST',
         headers: {
-          Authorization: `Bearer ${await bearer()}`,
+          Authorization: `Bearer ${await bearer(signal)}`,
           'Dropbox-API-Arg': arg({ path: `/${name}` }),
         },
+        signal,
       });
       if (!res.ok) throw new Error(`Dropbox download failed (HTTP ${res.status})`);
       return readBody(res);

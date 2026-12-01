@@ -3,12 +3,15 @@ import { BACKUP_FILE } from './retention';
 import { sha256Hex, signRequest } from './sigv4';
 import { davResources, type ProvenEncoding } from './webdav-properties';
 
+/** `signal` is the caller's deadline: once aborted, no further request is sent. */
 export interface BackupTarget {
-  put(name: string, bytes: Uint8Array): Promise<void>;
-  list?(): Promise<string[]>;
-  delete?(name: string): Promise<void>;
+  put(name: string, bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
+  list?(signal?: AbortSignal): Promise<string[]>;
+  /** Names worth trying to restore, when wider than `list`. Never evidence for a delete. */
+  listRestorable?(): Promise<string[]>;
+  delete?(name: string, signal?: AbortSignal): Promise<void>;
   /** Reads one backup back, for restoring from the server. */
-  get?(name: string): Promise<Uint8Array>;
+  get?(name: string, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
 export interface WebDavConfig {
@@ -36,6 +39,14 @@ export interface S3Config {
   secretKey: string;
 }
 type Fetch = typeof fetch;
+
+/** Checks the deadline right before every request, after whatever the caller awaited. */
+export const beforeDeadline =
+  (f: Fetch): Fetch =>
+  async (u, init) => {
+    init?.signal?.throwIfAborted();
+    return f(u, init);
+  };
 
 /** Secrets must never reach logs or the UI, so errors carry only the verb and status. */
 async function ok(res: Response, what: string): Promise<Response> {
@@ -93,11 +104,13 @@ async function propfind(
   depth: '0' | '1',
   what: string,
   props = '<resourcetype/>',
+  signal?: AbortSignal,
 ) {
   const res = await f(url, {
     method: 'PROPFIND',
     headers: { ...auth, Depth: depth, 'Content-Type': 'application/xml' },
     body: `<propfind xmlns="DAV:"><prop>${props}</prop></propfind>`,
+    signal,
   });
   if (depth === '0' && res.status === 404) return;
   await ok(res, what);
@@ -162,12 +175,14 @@ const samePath = (a: string[], b: string[]) =>
 
 export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTarget {
   // No cookies: Nextcloud rejects (401, CSRF) a Basic-auth call that also carries a logged-in session.
-  const f: Fetch = (u, init) => fetcher(u, { ...init, credentials: 'omit' });
+  const f = beforeDeadline((u, init) => fetcher(u, { ...init, credentials: 'omit' }));
   const base = c.url.replace(/\/+$/, '');
   const auth = basicAuth(c);
   const file = (name: string) => `${base}/${encodeURIComponent(name)}`;
-  async function classifiedFiles() {
-    const resources = (await propfind(f, base, auth, '1', 'WebDAV listing')) ?? [];
+  /** `untyped` also admits direct backup files whose type the server withheld (restore only). */
+  async function fileNames(untyped: boolean, signal?: AbortSignal) {
+    const resources =
+      (await propfind(f, base, auth, '1', 'WebDAV listing', undefined, signal)) ?? [];
     const folder = new URL(`${base}/`);
     const parent = davPath(folder.href, folder)?.slice(0, -1);
     const candidates = new Map<string, boolean>();
@@ -187,7 +202,10 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
         continue;
       }
       const duplicate = candidates.has(name);
-      const file = !duplicate && !trailingSlash && r.file;
+      const file =
+        !duplicate &&
+        !trailingSlash &&
+        (r.file || (untyped && r.untyped && BACKUP_FILE.test(name)));
       if (duplicate || (!file && !r.collection)) incomplete = true;
       candidates.set(name, file);
     }
@@ -198,28 +216,28 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     ) {
       throw new Error('WebDAV listing could not be read');
     }
-    return candidates;
+    return [...candidates].flatMap(([name, file]) => (file ? [name] : []));
   }
-  const put = (name: string, bytes: Uint8Array) =>
+  const put = (name: string, bytes: Uint8Array, signal?: AbortSignal) =>
     f(file(name), {
       method: 'PUT',
       headers: { ...auth, 'Content-Type': 'application/octet-stream' },
       body: bytes as BodyInit,
+      signal,
     });
   return {
-    async put(name, bytes) {
-      let res = await put(name, bytes);
+    async put(name, bytes, signal) {
+      let res = await put(name, bytes, signal);
       if (res.status === 404 || res.status === 409) {
         // The folder may not exist yet; create it (one level) and retry once.
-        await f(base, { method: 'MKCOL', headers: auth });
-        res = await put(name, bytes);
+        await f(base, { method: 'MKCOL', headers: auth, signal });
+        res = await put(name, bytes, signal);
       }
       await ok(res, 'WebDAV upload');
     },
-    async list() {
-      return [...(await classifiedFiles())].flatMap(([name, file]) => (file ? [name] : []));
-    },
-    async delete(name) {
+    list: (signal) => fileNames(false, signal),
+    listRestorable: () => fileNames(true),
+    async delete(name, signal) {
       if (!BACKUP_FILE.test(name)) return;
       const url = new URL(file(name));
       // A redirect would move the check or the DELETE to a resource the ETag never described.
@@ -236,7 +254,15 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
         return res;
       };
       const props = '<resourcetype/><getetag/>';
-      const resources = await propfind(direct, url.href, auth, '0', 'WebDAV listing', props);
+      const resources = await propfind(
+        direct,
+        url.href,
+        auth,
+        '0',
+        'WebDAV listing',
+        props,
+        signal,
+      );
       if (!resources) return; // Already gone (404).
       // Exactly one unambiguous response, for exactly the requested resource.
       const [r] = resources;
@@ -251,13 +277,17 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       if (!/^"[\x21\x23-\x7e]*"$/.test(r.etag))
         throw new Error('WebDAV delete skipped: the server gave no strong ETag for the backup');
       await ok(
-        await direct(url.href, { method: 'DELETE', headers: { ...auth, 'If-Match': r.etag } }),
+        await direct(url.href, {
+          method: 'DELETE',
+          headers: { ...auth, 'If-Match': r.etag },
+          signal,
+        }),
         'WebDAV delete',
       );
     },
-    async get(name) {
+    async get(name, signal) {
       const res = await ok(
-        await f(file(name), { method: 'GET', headers: auth }),
+        await f(file(name), { method: 'GET', headers: auth, signal }),
         'WebDAV download',
       );
       return readBody(res);
@@ -306,6 +336,7 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
       throw new Error(
         'OxiCloud origin permission is missing. Grant access in Auto Backup settings.',
       );
+    init?.signal?.throwIfAborted();
     let response: Response;
     try {
       response = await fetch(u, { ...init, credentials: 'omit', redirect: 'manual' });
@@ -320,7 +351,7 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
       throw new Error('OxiCloud redirected the WebDAV request. Use the server’s direct address.');
     return response;
   };
-  async function verifyLayout() {
+  async function verifyLayout(signal?: AbortSignal | null) {
     async function collection(at: URL, prop: string) {
       const resources =
         (await propfind(
@@ -330,6 +361,7 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
           '0',
           'OxiCloud drive layout check',
           `<resourcetype/>${prop}`,
+          signal ?? undefined,
         )) ?? [];
       const path = davPath(at.href, at)?.slice(0, -1);
       const matches = resources.filter(({ href }) => {
@@ -353,7 +385,7 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
   // No delete, so no automatic retention: OxiCloud's DELETE ignores If-Match (v0.10.1), so a
   // conditional delete cannot be bound to the checked file. Old copies are removed by hand.
   const { delete: _unsafe, ...target } = webdavTarget({ ...c, url }, async (u, init) => {
-    layout ??= verifyLayout().catch((error) => {
+    layout ??= verifyLayout(init?.signal).catch((error) => {
       layout = undefined;
       throw error;
     });
@@ -365,9 +397,10 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
 
 export function s3Target(
   c: S3Config,
-  f: Fetch = fetch,
+  fetcher: Fetch = fetch,
   now: () => Date = () => new Date(),
 ): BackupTarget {
+  const f = beforeDeadline(fetcher);
   const prefix = c.prefix
     .replace(/^\/+/, '')
     .replace(/([^/])$/, '$1/')
@@ -376,7 +409,12 @@ export function s3Target(
   const key = (name: string) => `${prefix}${name}`;
   const objectUrl = (name: string) =>
     new URL(`${root}/${key(name).split('/').map(encodeURIComponent).join('/')}`);
-  async function send(method: string, url: URL, body?: Uint8Array): Promise<Response> {
+  async function send(
+    method: string,
+    url: URL,
+    signal?: AbortSignal,
+    body?: Uint8Array,
+  ): Promise<Response> {
     const headers = await signRequest({
       method,
       url,
@@ -386,27 +424,27 @@ export function s3Target(
       payloadHash: await sha256Hex(body ?? ''),
       date: now(),
     });
-    return f(url.toString(), { method, headers, body: body as BodyInit | undefined });
+    return f(url.toString(), { method, headers, body: body as BodyInit | undefined, signal });
   }
   return {
-    async put(name, bytes) {
-      await ok(await send('PUT', objectUrl(name), bytes), 'S3 upload');
+    async put(name, bytes, signal) {
+      await ok(await send('PUT', objectUrl(name), signal, bytes), 'S3 upload');
     },
-    async list() {
+    async list(signal) {
       const url = new URL(`${root}/`);
       url.searchParams.set('list-type', '2');
       url.searchParams.set('prefix', prefix);
-      const res = await ok(await send('GET', url), 'S3 listing');
+      const res = await ok(await send('GET', url, signal), 'S3 listing');
       return [...(await res.text()).matchAll(/<Key>([^<]+)<\/Key>/g)]
         .map((m) => unxml(m[1] ?? ''))
         .filter((k) => k.startsWith(prefix))
         .map((k) => k.slice(prefix.length));
     },
-    async delete(name) {
-      await ok(await send('DELETE', objectUrl(name)), 'S3 delete');
+    async delete(name, signal) {
+      await ok(await send('DELETE', objectUrl(name), signal), 'S3 delete');
     },
-    async get(name) {
-      const res = await ok(await send('GET', objectUrl(name)), 'S3 download');
+    async get(name, signal) {
+      const res = await ok(await send('GET', objectUrl(name), signal), 'S3 download');
       return readBody(res);
     },
   };

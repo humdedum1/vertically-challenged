@@ -8,6 +8,7 @@ import {
   type Interval,
   parseConfig,
   prepareSave,
+  RETENTION_ERROR_PREFIX,
   STATUS_KEY,
   type TargetKind,
 } from '../../../background/backup/scheduler';
@@ -114,6 +115,11 @@ async function runNow(): Promise<void> {
 }
 
 const last = $derived(status.at ? new Date(status.at).toLocaleString() : 'never');
+const problem = $derived.by(() => {
+  const text = error || status.error || '';
+  if (text.startsWith(RETENTION_ERROR_PREFIX)) return `Backup saved. ${text}`;
+  return error || (text && `Last run failed: ${text}`);
+});
 const redirectUri = browser.identity?.getRedirectURL?.() ?? '';
 const insecure = $derived(
   (cfg.target === 'webdav' && isPlainHttp(cfg.webdav.url)) ||
@@ -238,6 +244,12 @@ const remote = $derived(cfg.target !== 'downloads');
         alone.
         {#if cfg.target === 'oxicloud'}
           Old copies stay on the server until you delete them.
+        {:else if cfg.target === 'webdav'}
+          After a successful backup, copies beyond the number to keep may be deleted from that
+          folder (only files named vc-backup-….vcb). Each deletion needs proof that the item is
+          exactly that file, and a strong <span class="nowrap">ETag</span>; without them cleanup
+          stops with a warning and the copies stay. The server must also enforce
+          <span class="nowrap">If-Match</span>, as noted above.
         {:else}
           Copies beyond the number to keep are deleted from that folder (only files named
           vc-backup-….vcb).
@@ -258,7 +270,7 @@ const remote = $derived(cfg.target !== 'downloads');
     </div>
   {/if}
   <p class="hint" role="status">{saved ? 'Saved. ' : ''}Last backup: {last}{status.name ? ` (${status.name})` : ''}</p>
-  <p class="error" role="alert">{status.error && !error ? `Last run failed: ${status.error}` : error}</p>
+  <p class="error" role="alert">{problem}</p>
 </div>
 
 <style>

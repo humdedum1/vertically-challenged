@@ -181,6 +181,59 @@ describe('webdav', () => {
     await expect(t.list?.()).rejects.toThrow('WebDAV listing could not be read');
   });
 
+  const untyped = 'vc-backup-20260104-000000-laptop.vcb';
+  const typed = 'vc-backup-20260101-000000-laptop.vcb';
+  const at = (n: string) => `/dav/Backups/${n}`;
+  it.each([
+    ['denied', davEntry(at(untyped), fileType, 403)],
+    ['not found', davEntry(at(untyped), fileType, 404)],
+    ['omitted', davEntry(at(untyped), '')],
+  ])(
+    'offers a direct backup whose type is %s for restore, never for retention',
+    async (_l, row) => {
+      const { f, calls } = fake((c) =>
+        c.method === 'GET'
+          ? new Response('bytes')
+          : multistatus(folder, row, davEntry(at(typed), fileType)),
+      );
+      const t = webdavTarget(cfg, f);
+      expect((await t.listRestorable?.())?.sort()).toEqual([typed, untyped]);
+      expect(await t.list?.()).toEqual([typed]);
+      expect(selectToDelete((await t.list?.()) ?? [], 1)).toEqual([]);
+      expect(new TextDecoder().decode(await t.get?.(untyped))).toBe('bytes');
+      const only = webdavTarget(cfg, fake(() => multistatus(folder, row)).f);
+      expect(await only.listRestorable?.()).toEqual([untyped]);
+      await expect(only.list?.()).rejects.toThrow('WebDAV listing could not be read');
+      await expect(only.delete?.(untyped)).rejects.toThrow('WebDAV listing could not be read');
+      expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+    },
+  );
+
+  it.each([
+    ['a known collection', davEntry(at(untyped), folderType)],
+    ['a denied collection type', davEntry(at(untyped), folderType, 403)],
+    ['an unknown type', davEntry(at(untyped), '<d:resourcetype><d:other/></d:resourcetype>')],
+    ['a trailing slash', davEntry(`${at(untyped)}/`, '')],
+    ['a nested path', davEntry(`/dav/Backups/sub/${untyped}`, '')],
+    ['another folder', davEntry(`/dav/Other/${untyped}`, '')],
+    ['another origin', davEntry(`https://other.example${at(untyped)}`, '')],
+    ['an escaped separator', davEntry(`/dav/Backups/sub%2F${untyped}`, '')],
+    ['a query', davEntry(`${at(untyped)}?v=1`, '')],
+    ['another name', davEntry(at('notes.txt'), '')],
+    ['a duplicate', davEntry(at(untyped), '') + davEntry(at(untyped), '')],
+    ['a duplicate collection', davEntry(at(untyped), '') + davEntry(at(untyped), folderType)],
+    [
+      'a response-level error',
+      `<d:response><d:href>${at(untyped)}</d:href><d:status>HTTP/1.1 404 Gone</d:status></d:response>`,
+    ],
+  ])('does not offer %s for restore', async (_label, row) => {
+    const one = webdavTarget(
+      cfg,
+      fake(() => multistatus(folder, row, davEntry(at(typed), fileType))).f,
+    );
+    expect(await one.listRestorable?.()).toEqual([typed]);
+  });
+
   it('retains and prunes only confirmed direct backup files', async () => {
     const dir = '/dav/Backups/';
     const older = 'vc-backup-20260101-000000-laptop.vcb';
@@ -694,6 +747,47 @@ describe('webdav', () => {
       ['PROPFIND', undefined],
       ['DELETE', '"e1"'],
     ]);
+  });
+
+  // XML parses no references in comments, processing instructions or CDATA (§2.4).
+  const literal = (inner: string) =>
+    body().replace('<d:getlastmodified/>', `<d:displayname>${inner}</d:displayname>`);
+  it.each([
+    ['a comment', literal('<!-- &#1; &#xD800; -->')],
+    ['a processing instruction', literal('<?note &#1; &#x110000;?>')],
+    ['CDATA', literal('<![CDATA[&#1; &#xFFFE;]]>')],
+    ['a comment outside the root', body('', '<!--&#1;-->')],
+  ])('deletes once given literal reference text in %s', async (_label, text) => {
+    const { t, calls } = recheck((c) =>
+      c.method === 'DELETE' ? new Response(null, { status: 204 }) : davXml(text),
+    );
+    await t.delete?.(name);
+    expect(calls.map((c) => [c.method, c.headers['If-Match']])).toEqual([
+      ['PROPFIND', undefined],
+      ['DELETE', '"e1"'],
+    ]);
+  });
+
+  it.each([
+    ['a parsed reference beside a comment', literal('<!--&#1;-->&#1;')],
+    ['a parsed reference after CDATA', literal('<![CDATA[&#1;]]>&#xFFFE;')],
+    ['a reference in an attribute', ns('x="&#1;"')],
+    ['a reference in a single-quoted attribute', ns("x='&#xD800;'")],
+    ['a reference in a namespace name', ns('xmlns:p="u&#1;"')],
+    ['a raw control in a comment', literal('<!--\u0001-->')],
+    ['a raw control in a processing instruction', literal('<?note \u0001?>')],
+    ['a raw control in CDATA', literal('<![CDATA[\u0001]]>')],
+    ['a raw noncharacter in a comment', literal('<!--￾-->')],
+    ['a double hyphen beside literal text', literal('<!--&#1;--x-->')],
+    ['a literal reference in the href', body().replace(href, `<![CDATA[${href}&#1;]]>`)],
+    [
+      'a literal reference as the type',
+      body().replace(fileType, '<d:resourcetype><![CDATA[&#1;]]></d:resourcetype>'),
+    ],
+  ])('refuses a deletion check with %s', async (_label, text) => {
+    const { t, calls } = recheck(() => davXml(text));
+    await expect(t.delete?.(name)).rejects.toThrow('WebDAV listing could not be read');
+    expect(calls.map((c) => c.method)).toEqual(['PROPFIND']);
   });
 
   it.each(lexical)('keeps depth-one restore listings for %s', async (_label, text) => {

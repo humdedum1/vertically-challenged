@@ -1,6 +1,6 @@
 <script lang="ts">
 import { browser } from 'wxt/browser';
-import { CONFIG_KEY, parseConfig } from '../../../background/backup/scheduler';
+import { type BackupConfig, CONFIG_KEY, parseConfig } from '../../../background/backup/scheduler';
 import type { RestoredFull } from '../../../backup/snapshot';
 import { buildUndo, type RestoreUndo, UNDO_KEY } from '../../../backup/undo';
 import { DEFAULT_SETTINGS } from '../../../settings/schema';
@@ -38,11 +38,21 @@ const summary = $derived(
 );
 let passphrase = $state('');
 // The same passphrase serves manual and automatic backups; prefill what this device saved.
+// `saved` is kept in memory so a restore click can ask for access before anything asynchronous.
+let saved = $state.raw<BackupConfig>();
 $effect(() => {
   void browser.storage.local.get(CONFIG_KEY).then((s) => {
-    const saved = parseConfig(s[CONFIG_KEY]).passphrase;
-    if (saved && !passphrase) passphrase = saved;
+    saved ??= parseConfig(s[CONFIG_KEY]);
+    if (saved.passphrase && !passphrase) passphrase = saved.passphrase;
   });
+  const on = (c: Record<string, { newValue?: unknown }>, area: string) => {
+    const change = area === 'local' ? c[CONFIG_KEY] : undefined;
+    if (!change) return;
+    saved = parseConfig(change.newValue);
+    remoteNames = null; // These names belong to the destination they were listed from.
+  };
+  browser.storage.onChanged.addListener(on);
+  return () => browser.storage.onChanged.removeListener(on);
 });
 let fullPending = $state<RestoredFull | null>(null);
 let fullFile = $state<File | null>(null);
@@ -82,10 +92,14 @@ let remoteNames = $state<string[] | null>(null);
 let remoteBusy = $state(false);
 
 async function showRemote(): Promise<void> {
+  const cfg = saved;
+  if (!cfg) return;
   clear();
   remoteBusy = true;
   try {
-    remoteNames = await listRemoteBackups();
+    const names = await listRemoteBackups(cfg, () => cfg === saved);
+    if (cfg !== saved) throw new Error('The backup settings changed; list the backups again');
+    remoteNames = names;
     if (!remoteNames.length) status = 'No backups found on the server yet.';
   } catch (err) {
     remoteNames = null;
@@ -96,11 +110,14 @@ async function showRemote(): Promise<void> {
 }
 
 async function openRemote(name: string): Promise<void> {
+  const cfg = saved;
+  if (!cfg) return;
   clear();
   fullPending = null;
   remoteBusy = true;
   try {
-    const r = await openRemoteBackup(name, passphrase);
+    const r = await openRemoteBackup(cfg, name, passphrase, () => cfg === saved);
+    if (cfg !== saved) throw new Error('The backup settings changed; list the backups again');
     if (!r.ok) {
       error = r.needsPassphrase
         ? 'This backup is encrypted: enter its passphrase above, then pick it again.'
@@ -299,7 +316,7 @@ function reset(): void {
         />
       </div>
       <div class="row">
-        <Button disabled={remoteBusy || applying} onclick={showRemote}>{remoteBusy ? 'Contacting server…' : 'Restore from server…'}</Button>
+        <Button disabled={!saved || remoteBusy || applying} onclick={showRemote}>{remoteBusy ? 'Contacting server…' : 'Restore from server…'}</Button>
       </div>
       {#if remoteNames?.length}
         <ul class="remote" aria-label="Backups on the server">

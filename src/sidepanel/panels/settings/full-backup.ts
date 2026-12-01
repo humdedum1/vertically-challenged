@@ -101,7 +101,8 @@ export async function listRemoteBackups(
 ): Promise<string[]> {
   const t = await remoteTarget(cfg, unchanged);
   listed = { cfg, t };
-  return (await t.list(warn))
+  // The picker keys its rows by name, so a name a server lists twice must appear once.
+  return [...new Set(await t.list(warn))]
     .filter((n) => BACKUP_FILE.test(n))
     .sort()
     .reverse();

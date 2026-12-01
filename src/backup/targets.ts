@@ -143,7 +143,9 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       resources.some((r) => BACKUP_FILE.test(pathOf(r.href)?.at(-1) ?? ''))
     ) {
       const selves = resources.flatMap((r) => {
-        const self = davPath(r.href, folder)?.at(-1) === '' ? pathOf(r.href) : undefined;
+        // RFC 4918 lets a collection href omit its trailing slash when the response types it.
+        const self =
+          davPath(r.href, folder)?.at(-1) === '' || r.collection ? pathOf(r.href) : undefined;
         const holdsAll =
           self &&
           (r.collection || r.untyped) &&
@@ -370,7 +372,8 @@ export function s3Target(
       await ok(await send('PUT', objectUrl(name), signal, bytes), 'S3 upload');
     },
     async list(warn) {
-      const names: string[] = [];
+      // A repeated token or overlapping pages can name a key twice; the picker keys rows by name.
+      const names = new Set<string>();
       const tokens = new Set<string>();
       let pages = 0;
       try {
@@ -385,13 +388,11 @@ export function s3Target(
           const signal = token ? AbortSignal.timeout(S3_PAGE_MS) : undefined;
           const text = await (await ok(await send('GET', url, signal), 'S3 listing')).text();
           pages++;
-          names.push(
-            ...[...text.matchAll(/<Key>([^<]+)<\/Key>/g)]
-              .map((m) => unxml(m[1] ?? ''))
-              .filter((k) => k.startsWith(prefix))
-              .map((k) => k.slice(prefix.length)),
-          );
-          if (!/<IsTruncated>\s*true\s*<\/IsTruncated>/.test(text)) return names;
+          for (const m of text.matchAll(/<Key>([^<]+)<\/Key>/g)) {
+            const k = unxml(m[1] ?? '');
+            if (k.startsWith(prefix)) names.add(k.slice(prefix.length));
+          }
+          if (!/<IsTruncated>\s*true\s*<\/IsTruncated>/.test(text)) return [...names];
           const next = unxml(
             /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(text)?.[1] ?? '',
           );
@@ -411,7 +412,7 @@ export function s3Target(
               ? err.message
               : 'S3 listing failed';
         warn?.(`This list may be incomplete: ${why}.`);
-        return names;
+        return [...names];
       }
     },
     async get(name, signal) {

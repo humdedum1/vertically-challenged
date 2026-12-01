@@ -154,7 +154,7 @@ it('stops at a repeated S3 continuation token and keeps the listed names', async
       ),
   );
   const warn = vi.fn();
-  expect(await s3Target(s3, fetcher).list?.(warn)).toEqual(['a.vcb', 'a.vcb']);
+  expect(await s3Target(s3, fetcher).list?.(warn)).toEqual(['a.vcb']);
   expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete.*repeated/));
   expect(fetcher).toHaveBeenCalledTimes(2);
 });

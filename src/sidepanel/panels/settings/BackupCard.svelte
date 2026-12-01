@@ -89,6 +89,8 @@ async function openFull(file: File): Promise<void> {
 }
 
 let remoteNames = $state<string[] | null>(null);
+/** Why `remoteNames` may be incomplete, shown beside the picker so it is seen. */
+let remoteNotes = $state<string[]>([]);
 let remoteBusy = $state(false);
 
 async function showRemote(): Promise<void> {
@@ -105,8 +107,7 @@ async function showRemote(): Promise<void> {
     );
     if (cfg !== saved) throw new Error('The backup settings changed; list the backups again');
     remoteNames = names;
-    warnings = notes;
-    if (!remoteNames.length) status = 'No backups found on the server yet.';
+    remoteNotes = notes;
   } catch (err) {
     remoteNames = null;
     error = err instanceof Error ? err.message : 'Couldn’t reach the server';
@@ -324,12 +325,23 @@ function reset(): void {
       <div class="row">
         <Button disabled={!saved || remoteBusy || applying} onclick={showRemote}>{remoteBusy ? 'Contacting server…' : 'Restore from server…'}</Button>
       </div>
-      {#if remoteNames?.length}
-        <ul class="remote" aria-label="Backups on the server">
-          {#each remoteNames.slice(0, 10) as n (n)}
-            <li><span>{n}</span><Button disabled={remoteBusy || applying} onclick={() => openRemote(n)}>Restore</Button></li>
-          {/each}
-        </ul>
+      {#if remoteNames}
+        {#if remoteNotes.length > 0}
+          <ul class="notes" aria-label="Server listing notes">
+            {#each remoteNotes as w (w)}<li>{w}</li>{/each}
+          </ul>
+        {/if}
+        {#if remoteNames.length}
+          <ul class="remote" aria-label="Backups on the server">
+            {#each remoteNames.slice(0, 10) as n (n)}
+              <li><span>{n}</span><Button disabled={remoteBusy || applying} onclick={() => openRemote(n)}>Restore</Button></li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="hint" role="status">
+            {remoteNotes.length ? 'No backups found in the part of the list the server returned.' : 'No backups found on the server yet.'}
+          </p>
+        {/if}
       {/if}
       <details class="how">
         <summary>What a full backup contains</summary>

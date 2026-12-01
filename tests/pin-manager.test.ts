@@ -14,6 +14,7 @@ import {
   MAX_ITEMS,
   MAX_SETUPS,
   type PinItem,
+  type PinNode,
   type WindowLayout,
 } from '../src/shared/layout';
 import type { WorkerMessage } from '../src/shared/protocol';
@@ -1773,4 +1774,177 @@ it('excludes private windows from file backups', async () => {
   const layouts = await pins.backupLayouts();
   expect(layouts).toHaveLength(1);
   expect(JSON.stringify(layouts)).not.toContain('secret.test');
+});
+
+it('R5: a query pin expires even when an earlier pass waits behind a user command', async () => {
+  const url = 'https://same.test/pin';
+  const saved = layout(1, [item('i10', url, 10)]);
+  const t = setup({
+    windows: { 1: [pinned(10, 1, url)] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  const t20 = pinned(20, 1, url);
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const blocking = pins.restoreLayout(async () => {
+    started.resolve();
+    await gate.promise;
+  });
+  await started.promise;
+  const edit = pins.mutate(1, (l) => ({ ...l, name: 'Renamed' }));
+  t.resync(1, [t20]);
+  const flush = pins.afterFlush([1], (id) => id === 20);
+  await vi.advanceTimersByTimeAsync(5001);
+  gate.resolve();
+  await Promise.all([blocking, edit, flush]);
+
+  // A prior query-only candidate cannot authorize removal after its first 5-second deadline.
+  const provisional = flattenItems(pins.layoutOf(1))
+    .map((i) => [i.id, i.tabId])
+    .find(([, id]) => id === 20)?.[0];
+  expect(provisional).toEqual(expect.any(String));
+  pins.onReplaced(t20, 10);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(flattenItems(pins.layoutOf(1)).map((i) => [i.id, i.tabId])).toContainEqual([
+    provisional,
+    20,
+  ]);
+});
+
+// Known gap (R6): needs new session data; see .output/pr38-repair2/REPORT.md.
+it.fails('R6: a wake while a replacement is held preserves the last saved panel order', async () => {
+  const a = pinned(10, 1, 'https://a.test/');
+  const b = pinned(11, 1, 'https://b.test/');
+  const c = pinned(12, 1, 'https://c.test/');
+  const saved = layout(1, [item('a', a.url, 10), item('b', b.url, 11), item('c', c.url, 12)]);
+  const t = setup({
+    windows: { 1: [a, b, c] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  pins.deferReplacementAdoption(
+    20,
+    () => a,
+    () => true,
+    () => 10,
+  );
+  t.resync(1, [pinned(20, 1, a.url), b, c]);
+  await pins.afterFlush([1]);
+  await pins.mutate(1, (l) => ({ ...l, pinned: [0, 2, 1].map((i) => l.pinned[i] as PinNode) }));
+  await settle();
+  const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+  expect(disk.layouts.flatMap(flattenItems).map((i) => i.id)).toEqual(['a', 'c', 'b']);
+  const wake = setup({
+    windows: { 1: [pinned(20, 1, a.url), b, c] },
+    local: Object.fromEntries(t.local.data),
+    session: Object.fromEntries(t.session.data),
+  });
+  const reopened = new PinManager(wake.deps);
+  await reopened.loaded;
+  await reopened.afterFlush([1]);
+  await settle();
+  expect(
+    flattenItems(reopened.layoutOf(1))
+      .map((i) => i.id)
+      .filter((id) => ['a', 'b', 'c'].includes(id)),
+  ).toEqual(['a', 'c', 'b']);
+});
+
+// Known gap (R9): needs new session data; see .output/pr38-repair2/REPORT.md.
+it.fails('R9: an unverified replacement cannot bind an unrelated dormant row after worker wake', async () => {
+  const original = 'https://original.test/pin';
+  const unrelated = 'https://unrelated.test/saved';
+  const a = pinned(10, 1, original);
+  const replacement = pinned(20, 1, unrelated);
+  const saved = layout(1, [item('original', original, 10), item('unrelated', unrelated)]);
+  const t = setup({
+    windows: { 1: [a] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 77 }]) },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  pins.deferReplacementAdoption(
+    20,
+    () => a,
+    () => true,
+    () => 10,
+  );
+  t.resync(1, [replacement]);
+  await pins.afterFlush([1]);
+  await vi.advanceTimersByTimeAsync(300);
+  const ids = (layout: WindowLayout) => flattenItems(layout).map((i) => [i.id, i.tabId]);
+  expect(ids(pins.layoutOf(1))).toEqual([
+    ['original', null],
+    ['unrelated', null],
+  ]);
+  const wake = setup({
+    windows: { 1: [replacement] },
+    local: Object.fromEntries(t.local.data),
+    session: Object.fromEntries(t.session.data),
+  });
+  const reopened = new PinManager(wake.deps);
+  await reopened.loaded;
+  await reopened.afterFlush([1]);
+  await settle();
+  expect(ids(reopened.layoutOf(1))).toContainEqual(['unrelated', null]);
+});
+
+it('R10: backup matching does not use an unverified replacement or erase a dormant original', async () => {
+  const a = pinned(10, 1, 'https://original.test/pin');
+  const replacement = pinned(20, 1, 'https://unrelated.test/held');
+  const saved = layout(1, [item('original', a.url, 10)]);
+  const t = setup({
+    windows: { 1: [a] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  pins.deferReplacementAdoption(
+    20,
+    () => a,
+    () => true,
+    () => 10,
+  );
+  t.resync(1, [replacement]);
+  await pins.afterFlush([1]);
+  expect(flattenItems(pins.layoutOf(1)).map((i) => [i.id, i.tabId])).toEqual([['original', null]]);
+  const backup = layout(9, [item('backup', replacement.url)], { name: 'Imported backup' });
+  expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+  await settle();
+  const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+  expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
+    expect.objectContaining({ id: 'original', homeUrl: a.url, tabId: null }),
+  );
+  expect(pins.layoutOf(1).id).toBe(ID(1));
+});
+
+it('backup import keeps dormant rows of the plain layout it replaces', async () => {
+  const live = pinned(10, 1, 'https://live.test/');
+  const saved = layout(1, [item('live', live.url, 10), item('dormant', 'https://gone.test/')]);
+  const t = setup({
+    windows: { 1: [live] },
+    local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  const backup = layout(9, [item('backup', live.url)], { name: 'Imported backup' });
+  expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+  await settle();
+  expect(pins.layoutOf(1).name).toBe('Imported backup');
+  const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+  expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
+    expect.objectContaining({ id: 'dormant', homeUrl: 'https://gone.test/', tabId: null }),
+  );
 });

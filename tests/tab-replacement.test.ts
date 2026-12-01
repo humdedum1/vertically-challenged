@@ -1186,3 +1186,191 @@ it('accepts a native reorder after a pin placed during a hold arrives where it b
     ['i11', 11],
   ]);
 });
+
+it('R1: a failed source and destination query does not delete a pin during a cross-window move', async () => {
+  api.windows.getAll.mockResolvedValue([
+    { id: 1, incognito: false, focused: true },
+    { id: 2, incognito: false, focused: false },
+  ]);
+  const w = await reviewFixture();
+  const dest = { ...tab(10), windowId: 2 };
+  api.tabs.query.mockImplementation(async ({ windowId }: { windowId?: number }) =>
+    windowId === 2 ? [dest] : [tab(11), tab(12, 1)],
+  );
+  const source = Promise.withResolvers<ReturnType<typeof tab>[]>();
+  const target = Promise.withResolvers<ReturnType<typeof tab>[]>();
+  api.tabs.query.mockReturnValueOnce(source.promise).mockReturnValueOnce(target.promise);
+  // An API tab move can emit the unpin against the old window before detach.
+  w.emit(api.tabs.onUpdated, 10, { pinned: false }, { ...tab(10), pinned: false });
+  w.emit(api.tabs.onDetached, 10, { oldWindowId: 1, oldPosition: 0 });
+  w.emit(api.tabs.onAttached, 10, { newWindowId: 2 });
+  await advance(20);
+  // A new pinned update is queued behind the queries' older snapshot.
+  w.emit(api.tabs.onUpdated, 10, { pinned: true }, dest);
+  source.reject(new Error('source query failed'));
+  target.reject(new Error('destination query failed'));
+  await advance(400);
+  // Parent has no timer, so force the same eventual fresh reads on both versions.
+  w.emit(api.tabs.onAttached, 10, { newWindowId: 2 });
+  w.emit(api.tabs.onAttached, 99, { newWindowId: 1 });
+  await advance(400);
+
+  const disk = api.storage.local.set.mock.calls
+    .map(([values]) => values[LAYOUTS_KEY])
+    .filter(Boolean)
+    .at(-1) as LayoutStore;
+  expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
+    expect.objectContaining({ id: itemId(10), homeUrl: home }),
+  );
+});
+
+it('R2: a slow pre-move query does not delete saved pin metadata when the final tab remains pinned', async () => {
+  const w = await reviewFixture();
+  const stale = Promise.withResolvers<ReturnType<typeof tab>[]>();
+  w.attach([tab(10), tab(11, 1), tab(12, 2)]);
+  api.tabs.query.mockReturnValueOnce(stale.promise);
+  await advance(20);
+  w.emit(api.tabs.onUpdated, 10, { pinned: false }, { ...tab(10), pinned: false });
+  w.emit(api.tabs.onUpdated, 10, { pinned: true }, tab(10));
+  stale.resolve([{ ...tab(10, 2), pinned: false }, tab(11), tab(12, 1)]);
+  await advance(400);
+
+  const disk = api.storage.local.set.mock.calls
+    .map(([values]) => values[LAYOUTS_KEY])
+    .filter(Boolean)
+    .at(-1) as LayoutStore;
+  expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
+    expect.objectContaining({ id: itemId(10), homeUrl: home, tabId: 10 }),
+  );
+});
+
+it('R3: keeps native provenance if a successful query omits the arrival', async () => {
+  const w = await reviewFixture();
+  api.tabs.query.mockResolvedValueOnce([tab(10), tab(11, 1), tab(12, 2)]);
+  w.emit(api.tabs.onAttached, 20, { newWindowId: 1 });
+  await advance();
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  const native = w.rows().find((r) => r[1] === 20)?.[0];
+  expect(native).toEqual(expect.any(String));
+
+  api.tabs.get.mockResolvedValueOnce(tab(20));
+  w.replace(20, 10);
+  await advance();
+  expect(w.rows()).toContainEqual(['i10', null]);
+  expect(w.rows()).toContainEqual([native, 20]);
+});
+
+it('R4: later wake re-reads after the retry budget and preserves the saved row', async () => {
+  const w = await reviewFixture();
+  w.attach([tab(10), tab(11, 1), tab(12, 2)]);
+  api.tabs.query.mockRejectedValue(new Error('scope query unavailable'));
+  w.emit(api.tabs.onRemoved, 10, { windowId: 1, isWindowClosing: false });
+  await advance(60_000);
+  expect(w.rows()).toContainEqual(['i10', null]);
+  const disk = api.storage.local.set.mock.calls
+    .map(([values]) => values[LAYOUTS_KEY])
+    .filter(Boolean)
+    .at(-1) as LayoutStore;
+  vi.clearAllTimers();
+  api.runtime.onConnect.addListener.mockClear();
+  api.tabs.onMoved.addListener.mockClear();
+  api.storage.local.get.mockImplementation(async (key) =>
+    key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: disk } : {},
+  );
+  api.tabs.query.mockResolvedValue([tab(11), tab(12, 1)]);
+  startBackground();
+  await advance();
+  const panel = {
+    name: 'vc-panel',
+    sender: {},
+    postMessage: vi.fn(),
+    onMessage: { addListener: vi.fn() },
+    onDisconnect: { addListener: vi.fn() },
+  };
+  api.runtime.onConnect.addListener.mock.calls[0]?.[0](panel);
+  await panel.onMessage.addListener.mock.calls[0]?.[0]({ type: 'subscribe', windowId: 1 });
+  const layout = panel.postMessage.mock.calls
+    .map(([m]) => m)
+    .filter((m) => m.type === 'layout' && m.windowId === 1)
+    .at(-1)?.layout;
+  expect(flattenItems(layout)).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: itemId(10), homeUrl: home, tabId: null }),
+    ]),
+  );
+});
+
+it('R7: expires provisional adoption and keeps the independently adopted row', async () => {
+  const w = await reviewFixture();
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  const provisional = w.rows().find((r) => r[1] === 20)?.[0];
+  expect(provisional).toEqual(expect.any(String));
+  await advance(5001);
+  api.tabs.get.mockResolvedValueOnce(tab(20));
+  w.replace(20, 10);
+  await advance();
+  expect(w.rows()).toContainEqual(['i10', null]);
+  expect(w.rows()).toContainEqual([provisional, 20]);
+});
+
+it('R8: a later native arrival clears old provenance for a reused tab id', async () => {
+  const w = await reviewFixture();
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  const provisional = w.rows().find((r) => r[1] === 20)?.[0];
+  expect(provisional).toEqual(expect.any(String));
+  w.emit(api.tabs.onRemoved, 20, { windowId: 1, isWindowClosing: false });
+  await advance();
+  w.emit(api.tabs.onCreated, tab(20));
+  api.tabs.query.mockResolvedValue([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  const native = w.rows().find((r) => r[1] === 20)?.[0];
+  expect(native).toEqual(expect.any(String));
+  expect(native).not.toEqual(provisional);
+  api.tabs.get.mockResolvedValueOnce(tab(20));
+  w.replace(20, 10);
+  await advance();
+  expect(w.rows()).toContainEqual([native, 20]);
+});
+
+it('R11: a wake after both query retry budgets expire still has the original saved pin', async () => {
+  const windows = [
+    { id: 1, incognito: false, focused: true },
+    { id: 2, incognito: false, focused: false },
+  ];
+  api.windows.getAll.mockResolvedValue(windows);
+  const w = await reviewFixture();
+  const dest = { ...tab(10), windowId: 2 };
+  api.tabs.query.mockClear().mockRejectedValue(new Error('scope query unavailable'));
+  w.emit(api.tabs.onUpdated, 10, { pinned: false }, { ...tab(10), pinned: false });
+  w.emit(api.tabs.onDetached, 10, { oldWindowId: 1, oldPosition: 0 });
+  w.emit(api.tabs.onAttached, 10, { newWindowId: 2 });
+  await advance(20);
+  w.emit(api.tabs.onUpdated, 10, { pinned: true }, dest);
+  await advance(60_000);
+  const beforeWake = api.tabs.query.mock.calls.length;
+  expect(beforeWake).toBeGreaterThanOrEqual(2);
+  await advance(60_000);
+  expect(api.tabs.query.mock.calls.length).toBe(beforeWake);
+  const disk = api.storage.local.set.mock.calls
+    .map(([values]) => values[LAYOUTS_KEY])
+    .filter(Boolean)
+    .at(-1) as LayoutStore;
+  vi.clearAllTimers();
+  api.runtime.onConnect.addListener.mockClear();
+  api.tabs.onMoved.addListener.mockClear();
+  api.storage.local.get.mockImplementation(async (key) =>
+    key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: disk } : {},
+  );
+  api.tabs.query.mockResolvedValue([tab(11), tab(12, 1), dest]);
+  startBackground();
+  await advance();
+  const writes = api.storage.local.set.mock.calls
+    .map(([values]) => values[LAYOUTS_KEY])
+    .filter(Boolean) as LayoutStore[];
+  expect(writes.at(-1)?.layouts.flatMap(flattenItems)).toContainEqual(
+    expect.objectContaining({ id: itemId(10), homeUrl: home }),
+  );
+});

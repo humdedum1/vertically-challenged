@@ -349,6 +349,10 @@ export function startBackground(): void {
       }
     }
     const patches = store.apply(changes, resynced, groups);
+    // Native provenance lasts until a read lists the tab or it is removed.
+    for (const id of changes.arrivals)
+      if (!store.get(id) && !changes.removed.has(id) && !pending.removed.has(id))
+        pending.arrivals.add(id);
     for (const patch of patches) {
       if (replacements.size > 0) {
         for (const tab of patch.upserts ?? []) observeReplacementTab(tab);
@@ -369,8 +373,11 @@ export function startBackground(): void {
         pendingReplacementChecks.set(chain, expected);
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
+    // A pin or membership event still unread (a failed read, or one during this read)
+    // makes this snapshot too old to delete or move that window's saved rows.
+    const unread = new Set([...pending.arrivals].map((id) => store.get(id)?.windowId));
     await pins.afterFlush(
-      patches.map((p) => p.windowId),
+      patches.map((p) => p.windowId).filter((w) => !unread.has(w)),
       (id) => queryOnly.has(id) && !pending.arrivals.has(id) && !pending.removed.has(id),
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();

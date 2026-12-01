@@ -402,7 +402,7 @@ export class PinManager {
         incognito: w.incognito,
         pinned: this.deps.store
           .snapshot(w.id)
-          .tabs.filter((t) => t.pinned)
+          .tabs.filter((t) => t.pinned && !this.skipRestartPair(t))
           .map((t) => ({ id: t.id, url: t.url, title: t.title })),
       })),
     );
@@ -416,8 +416,14 @@ export class PinManager {
     if (!x) return;
     const placeholder = this.bindings.get(windowId);
     if (placeholder !== undefined) {
-      this.markDirty(this.layouts.get(placeholder)?.incognito ?? true);
-      this.layouts.delete(placeholder);
+      const old = this.layouts.get(placeholder);
+      this.markDirty(old?.incognito ?? true);
+      // Dormant rows of a replaced plain layout stay saved as a setup; live rows moved over.
+      let kept = old;
+      for (const i of old ? flattenItems(old) : [])
+        if (i.tabId !== null && kept) kept = removeItem(kept, i.id);
+      if (kept && flattenItems(kept).length > 0) this.layouts.set(placeholder, kept);
+      else this.layouts.delete(placeholder);
     }
     this.layouts.set(
       x.id,
@@ -1440,7 +1446,10 @@ export class PinManager {
       this.layouts.set(layout.id, r.layout);
     }
     for (const item of r.adopted) {
-      if (item.tabId === null || !this.queryPins.delete(item.tabId)) continue;
+      const until = item.tabId === null ? undefined : this.queryPins.get(item.tabId);
+      if (item.tabId === null || until === undefined) continue;
+      this.queryPins.delete(item.tabId);
+      if (this.now() >= until) continue;
       if (sameScope(this.releasedReplacements.get(item.tabId), scope)) continue;
       this.queryAdoptions.set(item.tabId, {
         scope,

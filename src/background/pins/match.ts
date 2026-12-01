@@ -148,34 +148,33 @@ export function matchLayouts(
   const taken = new Set<string>();
   // Both URL passes weigh the same contenders, so neither reserves a setup the other ties or beats.
   const urlRivals = [...copiedCandidates, ...urlCandidates];
+  // Identical evidence cannot identify a window safely; never choose a name by id or recency.
+  const rivalled = (c: (typeof candidates)[number]) =>
+    urlRivals.some(
+      (other) =>
+        (other.windowId !== c.windowId || other.layout.id !== c.layout.id) &&
+        !out.has(other.windowId) &&
+        !taken.has(other.layout.id) &&
+        other.overlap >= c.overlap &&
+        (other.windowId === c.windowId || other.layout.id === c.layout.id),
+    );
+  const copiedOnly = (c: (typeof candidates)[number]) =>
+    !distinctiveWindows.has(c.windowId) && !distinctiveLayouts.has(c.layout.id);
   const matchUrls = (from: typeof candidates) => {
     const available = from.filter((c) => !out.has(c.windowId) && !taken.has(c.layout.id));
     available.sort((a, b) => b.overlap - a.overlap);
     for (const c of available) {
-      if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
-      // Identical evidence cannot identify a window safely; never choose a name by id or recency.
-      if (
-        urlRivals.some(
-          (other) =>
-            (other.windowId !== c.windowId || other.layout.id !== c.layout.id) &&
-            !out.has(other.windowId) &&
-            !taken.has(other.layout.id) &&
-            other.overlap >= c.overlap &&
-            (other.windowId === c.windowId || other.layout.id === c.layout.id),
-        )
-      )
-        continue;
+      if (out.has(c.windowId) || taken.has(c.layout.id) || rivalled(c)) continue;
       out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
       taken.add(c.layout.id);
     }
   };
-  matchUrls(
-    copiedCandidates.filter(
-      (c) => !distinctiveWindows.has(c.windowId) && !distinctiveLayouts.has(c.layout.id),
-    ),
-  );
+  const copiedFirst = copiedCandidates.filter(copiedOnly);
+  matchUrls(copiedFirst);
   for (const c of candidates) {
     if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
+    // Copied pins tell nothing apart, so ordinary URL evidence of a rival still counts.
+    if (copiedOnly(c) && rivalled(c)) continue;
     if (
       c.layout.name &&
       c.layout.tabUrls?.length &&
@@ -193,6 +192,7 @@ export function matchLayouts(
     out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
     taken.add(c.layout.id);
   }
-  matchUrls(urlCandidates);
+  // A rival that took a distinctive setup no longer ties the copied URL match it blocked.
+  matchUrls([...copiedFirst, ...urlCandidates]);
   return out;
 }

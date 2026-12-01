@@ -381,3 +381,38 @@ it.each([false, true])('compares URL evidence across copied pins and no pins (ti
   ];
   expect([...matchLayouts([saved], windows).keys()]).toEqual(tie ? [] : [2]);
 });
+
+describe('PR 48 round 3: ordinary URL evidence against copied pins', () => {
+  const shared = 'https://shared.test/';
+  const distinctive = 'https://distinct.test/';
+  const docs = ['https://docs.test/a', 'https://docs.test/b', 'https://docs.test/c'];
+  const candidate = (id: number, urls: string[], ...pins: string[]) => ({
+    ...win(id, tabs(...pins)),
+    urls: [...pins, ...urls],
+  });
+  it.each([2, 3])('keeps copied pins from overruling %i ordinary URL matches', (count) => {
+    const saved = layout('Work', [item(shared)], { name: 'Work', tabUrls: docs.slice(0, count) });
+    const a = candidate(1, docs.slice(0, 2), shared);
+    const b = candidate(2, docs.slice(0, count));
+    const c = candidate(3, [], shared);
+    const m = matchLayouts([saved], [a, b], [a, b, c]);
+    expect([...m.keys()]).toEqual(count === 2 ? [] : [2]);
+  });
+
+  it('does not drop a copied URL match once its rival takes a distinctive pinned layout', () => {
+    const more = 'https://more.test/';
+    const third = 'https://third.test/';
+    const wanted = layout('Wanted', [item(shared), item(more)], {
+      name: 'Wanted',
+      tabUrls: docs.slice(0, 2),
+    });
+    const old = layout('Stale', [item(shared), item(more), item(third)]);
+    const pinned = layout('Distinctive', [item(distinctive)]);
+    const a = candidate(1, docs.slice(0, 2), shared, more, third);
+    const b = candidate(2, docs.slice(0, 2), distinctive);
+    const open = candidate(3, [], shared, more, third);
+    const m = matchLayouts([wanted, old, pinned], [a, b], [a, b, open]);
+    expect(m.get(2)?.layoutId).toBe('Distinctive');
+    expect(m.get(1)?.layoutId).toBe('Wanted');
+  });
+});

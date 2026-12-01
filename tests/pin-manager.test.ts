@@ -10,6 +10,7 @@ import { ChangeSet, TabStore } from '../src/background/tab-store';
 import {
   flattenItems,
   INCOGNITO_LAYOUTS_KEY,
+  isEmptyLayout,
   LAYOUTS_KEY,
   type LayoutStore,
   MAX_ITEMS,
@@ -2461,7 +2462,14 @@ describe('PR 48 review: wake after partial storage failures', () => {
       expect(t.session.data.get('vc:late-timeouts')).toMatchObject({
         windows: rejectMarker ? [] : [7, 8],
       });
-      expect(layoutWrite(t).bindings).toEqual([]);
+      // Each timeout is saved as a binding to an empty placeholder, so a wake still sees it.
+      const written = layoutWrite(t);
+      expect(written.bindings.map((b) => b.windowId)).toEqual([7, 8]);
+      expect(
+        written.bindings.every((b) =>
+          written.layouts.some((l) => l.id === b.layoutId && isEmptyLayout(l)),
+        ),
+      ).toBe(true);
       expect(
         await pins.restoreBackupLayouts([
           layout(20, [item('backup-pin', 'https://backup.fixture.test/')], { name: 'Backup' }),
@@ -2481,4 +2489,219 @@ describe('PR 48 review: wake after partial storage failures', () => {
       expect(active.setups().map(({ name }) => name)).toContain('Work');
     },
   );
+});
+
+describe('PR 48 round 3: wake after storage failures', () => {
+  const note = 'https://notes.example.test/a';
+  const docs = ['https://docs.example.test/a', 'https://docs.example.test/b'];
+  const win = (...ids: number[]) => ids.map((id) => ({ id, focused: false, incognito: false }));
+  const named = (id: number) => layout(id, [], { name: 'Work', tabUrls: docs });
+  const disk = (t: ReturnType<typeof setup>) => t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+  const session = (t: ReturnType<typeof setup>) =>
+    t.session.data.get(INCOGNITO_LAYOUTS_KEY) as LayoutStore;
+  const tabs = (id: number) => docs.map((url, i) => tab(id * 10 + i, { windowId: id, url }));
+  const restart = () => vi.clearAllTimers();
+
+  it('keeps a newer acknowledged provisional edit after a failed local classification save', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const t = setup({ windows: { 1: [] }, session: { [ALIVE_KEY]: true } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await pins.mutate(5, (l) => ({ ...l, name: 'First' }));
+    await settle();
+    const id = pins.layoutOf(5).id;
+    t.setWindows(win(1, 5));
+    t.resync(5, tabs(5));
+    await pins.afterFlush([5]);
+    const cleanup = vi.spyOn(t.session, 'set').mockRejectedValue(new Error('Private cleanup'));
+    await settle();
+    expect(disk(t).layouts.find((l) => l.id === id)?.name).toBe('First');
+    expect(session(t).layouts.find((l) => l.id === id)?.name).toBe('First');
+
+    restart();
+    cleanup.mockRestore();
+    // Both startup queries temporarily fail. The established binding is still intact.
+    const partial = setup({ windows: {} });
+    const active = new PinManager({ ...partial.deps, storage: t.deps.storage });
+    await active.loaded;
+    await active.mutate(5, (l) => ({ ...l, name: 'Session edit' }));
+    await settle();
+    expect(session(t).layouts.find((l) => l.id === id)?.name).toBe('Session edit');
+    const localSet = vi.spyOn(t.local, 'set').mockRejectedValue(new Error('Local unavailable'));
+    partial.setWindows(win(1, 5));
+    partial.resync(5, tabs(5));
+    await active.afterFlush([5]);
+    await settle();
+    expect(localSet).toHaveBeenCalled();
+    expect(session(t).layouts.find((l) => l.id === id)?.name).toBe('Session edit');
+    expect(disk(t).layouts.find((l) => l.id === id)?.name).toBe('First');
+
+    restart();
+    localSet.mockRestore();
+    const full = setup({ windows: { 1: [], 5: tabs(5) } });
+    const recovered = new PinManager({ ...full.deps, storage: t.deps.storage });
+    await recovered.loaded;
+    await recovered.afterFlush([5]);
+    await settle();
+    expect({
+      current: recovered.layoutOf(5).name,
+      durable: disk(t).layouts.find((l) => l.id === id)?.name,
+    }).toEqual({ current: 'Session edit', durable: 'Session edit' });
+  });
+
+  it('keeps post-classification edits in the existing session fallback while local rejects', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const t = setup({ windows: { 1: [] }, session: { [ALIVE_KEY]: true } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await pins.mutate(5, (l) => ({ ...l, name: 'Provisional' }));
+    await settle();
+    const id = pins.layoutOf(5).id;
+    const local = vi.spyOn(t.local, 'set').mockRejectedValue(new Error('Local unavailable'));
+    const sessionWrite = vi.spyOn(t.session, 'set');
+    t.setWindows(win(1, 5));
+    t.resync(5, tabs(5));
+    await pins.afterFlush([5]);
+    expect(pins.layoutOf(5).incognito).toBe(false);
+    await pins.mutate(5, (l) => ({ ...l, name: 'Normal edit' }));
+    await settle();
+    expect(local).toHaveBeenCalled();
+    expect(sessionWrite).toHaveBeenCalled();
+    expect(disk(t)?.layouts.find((l) => l.id === id)).toBeUndefined();
+    expect(pins.layoutOf(5).name).toBe('Normal edit');
+    expect(session(t).layouts.find((l) => l.id === id)?.name).toBe('Normal edit');
+  });
+
+  it.each(['empty marker at startup', 'wake after successful marker retry'])(
+    'keeps an uncontested layout eligible through %s',
+    async (mode) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const saved = named(1);
+      const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+      const write = t.session.set;
+      let markerAttempts = 0;
+      const mock = vi.spyOn(t.session, 'set').mockImplementation(async (items) => {
+        if ('vc:late-timeouts' in items && !markerAttempts++) throw new Error('First marker');
+        if (
+          mode === 'wake after successful marker retry' &&
+          markerAttempts > 1 &&
+          LATE_KEY in items
+        )
+          return new Promise<void>(() => {});
+        return write(items);
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await vi.advanceTimersByTimeAsync(mode === 'empty marker at startup' ? 275 : 525);
+      expect(t.session.data.get(ALIVE_KEY)).toBe(true);
+      expect(disk(t).bindings).toEqual([]);
+      if (mode === 'wake after successful marker retry') {
+        expect(t.session.data.get('vc:late-timeouts')).toMatchObject({ windows: [] });
+      }
+
+      restart();
+      mock.mockRestore();
+      const wake = setup({ windows: { 2: [], 7: tabs(7) } });
+      const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+      await active.loaded;
+      await active.afterFlush([7]);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(active.layoutOf(7).id).toBe(saved.id);
+    },
+  );
+
+  it('does not assign a setup during the gap between marker rejection and guarded LATE write', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const saved = named(1);
+    const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(500);
+    t.setWindows(win(2, 7, 8));
+    t.resync(7, tabs(7));
+    t.resync(8, tabs(8));
+    await pins.afterFlush([7, 8]);
+    const write = t.session.set;
+    const mock = vi.spyOn(t.session, 'set').mockImplementation(async (items) => {
+      if ('vc:late-timeouts' in items) throw new Error('Marker');
+      if (LATE_KEY in items) {
+        return new Promise<void>(() => {});
+      }
+      return write(items);
+    });
+    await vi.advanceTimersByTimeAsync(6500);
+    expect(t.session.data.get(LATE_KEY)).toMatchObject({ candidates: [saved.id] });
+    expect(t.session.data.get('vc:late-timeouts')).toMatchObject({ windows: [] });
+
+    restart();
+    mock.mockRestore();
+    const wake = setup({ windows: { 2: [], 8: tabs(8) } });
+    const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+    await active.loaded;
+    await active.afterFlush([8]);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(active.setups().map((s) => s.id)).toContain(saved.id);
+  });
+
+  it.each([false, true])(
+    'does not pair a manual setup on wake as a restart match (privacy unknown: %s)',
+    async (unknown) => {
+      const saved = layout(1, [item('original', note)], { name: 'Work' });
+      const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await vi.advanceTimersByTimeAsync(500);
+      t.setWindows(win(2, 7));
+      await pins.bindSetup(saved.id, 7);
+      await settle();
+      expect(t.session.data.get(LATE_KEY)).toMatchObject({ matched: [] });
+      expect(disk(t).bindings).toContainEqual({ windowId: 7, layoutId: saved.id });
+
+      restart();
+      const wake = setup({ windows: unknown ? {} : { 2: [], 7: [] } });
+      const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+      await active.loaded;
+      await active.afterFlush([]);
+      const userPin = pinned(70, 7, 'https://notes.example.test/unrelated');
+      wake.resync(7, [userPin]);
+      // In the unknown case the pin is the first privacy signal after startup.
+      await active.afterFlush([7]);
+      const items = flattenItems(active.layoutOf(7));
+      expect(items.find((i) => i.id === 'original')?.tabId).toBeNull();
+      expect(items.some((i) => i.id !== 'original' && i.tabId === 70)).toBe(true);
+    },
+  );
+
+  it('matches late tabs whose window metadata refresh was delayed', async () => {
+    const saved = named(1);
+    const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(500);
+    t.resync(7, tabs(7));
+    await pins.afterFlush([7]);
+    await vi.advanceTimersByTimeAsync(6500);
+    t.setWindows(win(2, 7));
+    await pins.afterFlush([7]);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(pins.layoutOf(7).id).toBe(saved.id);
+  });
+
+  it('turns an absent plain binding into a saved setup again when grace expires', async () => {
+    const absent = layout(1, [item('dormant', note, 70)]);
+    const t = setup({
+      windows: { 2: [] },
+      local: { [LAYOUTS_KEY]: stored([absent], [{ windowId: 7, layoutId: absent.id }]) },
+      session: {
+        [ALIVE_KEY]: true,
+        [LATE_KEY]: { until: Date.now() + 4000, candidates: [], matched: [] },
+      },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(4500);
+    await pins.afterFlush([2]);
+    await settle();
+    expect(pins.setups().map((s) => s.id)).toContain(absent.id);
+  });
 });

@@ -425,7 +425,7 @@ it('does not break a tie by counting a repeated pinned URL only for the pinless 
   const other = { ...win(2, []), urls: [shared, ...docs] };
   const witness = { ...win(3, tabs(shared)), urls: [shared] };
   const m = matchLayouts([saved], [first, other], [first, other, witness]);
-  expect([...m.keys()]).not.toContain(2);
+  expect(m.size).toBe(0);
 });
 
 describe('PR 48 round 5: URLs that are pinned in other windows', () => {
@@ -538,4 +538,65 @@ it('does not let another setup with a distinctive pin hand a named window to cop
   ]) {
     expect(matchLayouts(layouts, [w1], [w1, w2]).get(1)?.layoutId).toBe('Work');
   }
+});
+
+describe('PR 48 round 7 review cases', () => {
+  it('keeps a window whose best pinned match is distinctive from a copied URL match', () => {
+    const p = 'https://shared.test/';
+    const d1 = 'https://staple1.test/';
+    const d2 = 'https://staple2.test/';
+    const docs = ['https://docs.test/a', 'https://docs.test/b', 'https://docs.test/c'];
+    const myStaples = layout('MyStaples', [item(p), item(d1), item(d2)]);
+    const oldNamed = layout('OldNamed', [], { name: 'OldNamed', tabUrls: docs });
+    const w1 = { ...win(1, tabs(p, d1, d2)), urls: [p, d1, d2, ...docs] };
+    const w2 = { ...win(2, tabs(p)), urls: [p] };
+    expect(matchLayouts([myStaples, oldNamed], [w1], [w1, w2]).get(1)?.layoutId).toBe('MyStaples');
+  });
+
+  describe('a timed-out blocker holds back only the one setup it would win', () => {
+    const d = 'https://distinct.test/';
+    const alpha = layout('Alpha', [item(d)]);
+    const beta = layout('Beta', [], {
+      name: 'Beta',
+      tabUrls: ['https://u.test/x', 'https://u.test/b', 'https://u.test/b2'],
+    });
+    const wrong = layout('Wrong', [], {
+      name: 'Wrong',
+      tabUrls: ['https://u.test/x', 'https://u.test/c'],
+    });
+    const w7 = {
+      ...win(7, tabs(d)),
+      urls: [d, 'https://u.test/x', 'https://u.test/b', 'https://u.test/b2'],
+    };
+    it('keeps a held setup in the tie checks of other windows', () => {
+      const w8 = {
+        ...win(8, []),
+        urls: ['https://u.test/x', 'https://u.test/b', 'https://u.test/c'],
+      };
+      expect(matchLayouts([alpha, beta, wrong], [w7, w8], [w7, w8], new Set([7])).get(8)).toBe(
+        undefined,
+      );
+    });
+    it('does not reserve a second setup', () => {
+      const w8 = { ...win(8, []), urls: ['https://u.test/x', 'https://u.test/b'] };
+      expect(matchLayouts([alpha, beta], [w7, w8], [w7, w8], new Set([7])).get(8)?.layoutId).toBe(
+        'Beta',
+      );
+    });
+  });
+
+  it('does not hand a setup to a weaker window when the stronger one is skipped as tied', () => {
+    const p = 'https://p.test/';
+    const q = 'https://q.test/';
+    const u = (s: string) => `https://u.test/${s}`;
+    const work = layout('Work', [item(p), item(q)], {
+      name: 'Work',
+      tabUrls: [p, q, ...['a', 'b', 'x', 'y', 'z', 'w'].map(u)],
+    });
+    const rival1 = layout('Rival1', [], { name: 'Rival1', tabUrls: [p, q, u('a'), u('b')] });
+    const rival2 = layout('Rival2', [], { name: 'Rival2', tabUrls: [p, q, u('a'), u('c')] });
+    const w1 = { ...win(1, tabs(p, q)), urls: [p, q, u('a'), u('b'), u('c')] };
+    const w2 = { ...win(2, tabs(p, q)), urls: [p, q, u('d'), u('e')] };
+    expect(matchLayouts([work, rival1, rival2], [w1, w2]).get(2)).toBe(undefined);
+  });
 });

@@ -419,6 +419,7 @@ export class PinManager {
       withTabIds(x, (i) => m.bind.get(i.id) ?? null),
     );
     this.bindings.set(windowId, x.id);
+    this.lateTimedOut.delete(windowId);
     this.lateCandidates.delete(x.id);
     this.restartMatched.add(windowId);
     this.lateDirty = true;
@@ -529,7 +530,8 @@ export class PinManager {
   private lateEligible(windowId: number, tabs: readonly TabInfo[]): boolean {
     if (
       this.lateDone.has(windowId) ||
-      this.lateTimedOut.has(windowId) ||
+      // A pinless window has nothing reconciled yet, so a timeout does not end its grace.
+      (this.lateTimedOut.has(windowId) && tabs.some((t) => t.pinned)) ||
       this.lateCandidates.size === 0 ||
       this.incognitoOf(windowId) !== false
     )
@@ -596,19 +598,18 @@ export class PinManager {
     const windows = [...open.values()].filter(({ windowId: id }) =>
       this.lateEligible(id, this.deps.store.snapshot(id).tabs),
     );
+    const eligible = new Set(windows.map(({ windowId }) => windowId));
+    const blockers = new Set<number>();
     for (const id of this.lateTimedOut) {
       if (!this.lateBlocker(id)) continue;
       const w = open.get(id);
       // A missing window, tab snapshot, or URL can hide competing evidence.
       if (!w?.urls.length || w.urls.includes('')) return new Map();
+      if (eligible.has(id)) continue;
       windows.push(w);
+      blockers.add(id);
     }
-    return matchLayouts(
-      this.lateCandidateLayouts(),
-      windows,
-      [...open.values()],
-      this.lateTimedOut,
-    );
+    return matchLayouts(this.lateCandidateLayouts(), windows, [...open.values()], blockers);
   }
 
   /** Scores all waiting windows together, then reconciles the windows that are due. */

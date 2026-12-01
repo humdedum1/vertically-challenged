@@ -81,7 +81,7 @@ interface MatchWindow {
  * Pinned tabs that another of the `open` windows also has cannot tell windows apart, so
  * saved URLs are compared without them. Two or more matching URLs can take priority
  * unless that assignment's own pinned evidence, or the layout's, is distinctive.
- * `blockers` compete and keep the setups they would win, but never receive one.
+ * `blockers` compete and hold back the one setup they would win, but never receive it.
  */
 export function matchLayouts(
   layouts: readonly WindowLayout[],
@@ -156,42 +156,66 @@ export function matchLayouts(
       a.windowId - b.windowId,
   );
 
+  // A window whose strongest pinned match is distinctive keeps pinned priority, as on dev.
+  const pinnedFirst = new Set<number>();
+  const best = new Map<number, number>();
+  for (const c of candidates) {
+    if (!best.has(c.windowId)) best.set(c.windowId, c.bind.size);
+    if (c.distinctive && c.bind.size === best.get(c.windowId)) pinnedFirst.add(c.windowId);
+  }
+
   const out = new Map<number, Match>();
   const taken = new Set<string>();
+  // Held by blockers: no other window gets them, yet they still count in tie checks.
+  const heldWindows = new Set<number>();
+  const heldLayouts = new Set<string>();
+  const free = (c: (typeof candidates)[number]) =>
+    !out.has(c.windowId) &&
+    !heldWindows.has(c.windowId) &&
+    !taken.has(c.layout.id) &&
+    !heldLayouts.has(c.layout.id);
   // Compared without either window's copied pins, so a window that pins a URL scores like one
   // that only has it open.
   const assign = (c: (typeof candidates)[number]) => {
-    if (!blockers.has(c.windowId)) out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
-    taken.add(c.layout.id);
+    if (blockers.has(c.windowId)) {
+      heldWindows.add(c.windowId);
+      heldLayouts.add(c.layout.id);
+    } else {
+      out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
+      taken.add(c.layout.id);
+    }
   };
   const lead = (c: (typeof candidates)[number], other: (typeof candidates)[number]) =>
     c.matched.filter((url) => !other.copied.has(url)).length -
     other.matched.filter((url) => !c.copied.has(url)).length;
+  // An open rival with at least c's evidence. A blocker that holds its setup wins nothing
+  // more, so it keeps only exact ties.
+  const contends = (c: (typeof candidates)[number], other: (typeof candidates)[number]) =>
+    !out.has(other.windowId) &&
+    !taken.has(other.layout.id) &&
+    (heldWindows.has(other.windowId) ? lead(c, other) === 0 : lead(c, other) <= 0);
   // Both URL passes weigh the same contenders, so neither reserves a setup the other ties or beats.
   const urlRivals = [...copiedCandidates, ...urlCandidates, ...copiedRivals];
   // Identical evidence cannot identify a window safely; never choose a name by id or recency.
   const rivalled = (c: (typeof candidates)[number]) =>
     urlRivals.some(
       (other) =>
-        (other.windowId === c.windowId) !== (other.layout.id === c.layout.id) &&
-        !out.has(other.windowId) &&
-        !taken.has(other.layout.id) &&
-        lead(c, other) <= 0,
+        (other.windowId === c.windowId) !== (other.layout.id === c.layout.id) && contends(c, other),
     );
   const copiedOnly = (c: (typeof candidates)[number]) =>
     !c.distinctive && !distinctiveLayouts.has(c.layout.id);
   const matchUrls = (from: typeof candidates) => {
-    const available = from.filter((c) => !out.has(c.windowId) && !taken.has(c.layout.id));
+    const available = from.filter(free);
     available.sort((a, b) => b.overlap - a.overlap);
     for (const c of available) {
-      if (out.has(c.windowId) || taken.has(c.layout.id) || rivalled(c)) continue;
+      if (!free(c) || rivalled(c)) continue;
       assign(c);
     }
   };
-  const copiedFirst = copiedCandidates.filter(copiedOnly);
+  const copiedFirst = copiedCandidates.filter((c) => copiedOnly(c) && !pinnedFirst.has(c.windowId));
   matchUrls(copiedFirst);
   for (const c of candidates) {
-    if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
+    if (!free(c)) continue;
     // Copied pins tell nothing apart, so ordinary URL evidence of a rival still counts.
     if (copiedOnly(c) && rivalled(c)) continue;
     if (
@@ -200,12 +224,10 @@ export function matchLayouts(
       candidates.some(
         (other) =>
           other !== c &&
-          !out.has(other.windowId) &&
-          !taken.has(other.layout.id) &&
           other.bind.size === c.bind.size &&
           (other.windowId === c.windowId || other.layout.id === c.layout.id) &&
-          // A rival that leads but sorts later lost only its copied pins to the sort.
-          (lead(c, other) === 0 || (lead(c, other) < 0 && other.overlap <= c.overlap)),
+          // Even a rival that sorted earlier but was skipped as tied still outranks c.
+          contends(c, other),
       )
     )
       continue;

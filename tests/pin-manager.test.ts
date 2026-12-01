@@ -2408,3 +2408,28 @@ it.each([false, true])(
     expect(pins.setups().map(({ id }) => id)).toContain(wanted.id);
   },
 );
+
+it('still matches a pinless late window whose tabs load after the settle limit', async () => {
+  vi.setSystemTime(1_000_000);
+  const [a, b] = ['https://work.test/a', 'https://work.test/b'];
+  const saved = layout(1, [], { name: 'Work', tabUrls: [a, b] });
+  const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await vi.advanceTimersByTimeAsync(500);
+  t.setWindows([
+    { id: 2, focused: false, incognito: false },
+    { id: 7, focused: true, incognito: false },
+  ]);
+  t.resync(7, [
+    tab(70, { windowId: 7, url: 'about:blank' }),
+    tab(71, { windowId: 7, url: 'about:blank' }),
+  ]);
+  await pins.afterFlush([7]);
+  await vi.advanceTimersByTimeAsync(7000);
+  expect(pins.layoutOf(7).name).toBeNull();
+  t.resync(7, [tab(70, { windowId: 7, url: a }), tab(71, { windowId: 7, url: b })]);
+  await pins.afterFlush([7]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(pins.layoutOf(7).name).toBe('Work');
+});

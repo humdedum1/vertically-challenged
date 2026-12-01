@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ALIVE_KEY,
+  HELD_KEY,
+  LATE_KEY,
   MOVING_KEY,
   PinManager,
   type PinManagerDeps,
@@ -1815,8 +1817,7 @@ it('R5: a query pin expires even when an earlier pass waits behind a user comman
   ]);
 });
 
-// Known gap (R6): needs new session data; see .output/pr38-repair2/REPORT.md.
-it.fails('R6: a wake while a replacement is held preserves the last saved panel order', async () => {
+it('R6: a wake while a replacement is held preserves the last saved panel order', async () => {
   const a = pinned(10, 1, 'https://a.test/');
   const b = pinned(11, 1, 'https://b.test/');
   const c = pinned(12, 1, 'https://c.test/');
@@ -1857,8 +1858,7 @@ it.fails('R6: a wake while a replacement is held preserves the last saved panel 
   ).toEqual(['a', 'c', 'b']);
 });
 
-// Known gap (R9): needs new session data; see .output/pr38-repair2/REPORT.md.
-it.fails('R9: an unverified replacement cannot bind an unrelated dormant row after worker wake', async () => {
+it('R9: an unverified replacement cannot bind an unrelated dormant row after worker wake', async () => {
   const original = 'https://original.test/pin';
   const unrelated = 'https://unrelated.test/saved';
   const a = pinned(10, 1, original);
@@ -1947,4 +1947,140 @@ it('backup import keeps dormant rows of the plain layout it replaces', async () 
   expect(disk.layouts.flatMap(flattenItems)).toContainEqual(
     expect.objectContaining({ id: 'dormant', homeUrl: 'https://gone.test/', tabId: null }),
   );
+});
+
+describe('held state from the previous worker', () => {
+  const b = pinned(11, 1, 'https://b.test/');
+  const c = pinned(12, 1, 'https://c.test/');
+  const replacement = pinned(20, 1, 'https://a.test/');
+  const saved = layout(1, [
+    item('a', 'https://a.test/'),
+    item('c', c.url, 12),
+    item('b', b.url, 11),
+  ]);
+  const wake = (held: unknown, session: Record<string, unknown> = {}) =>
+    setup({
+      windows: { 1: [replacement, b, c] },
+      local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+      session: { [ALIVE_KEY]: true, [HELD_KEY]: held, ...session },
+    });
+  const entry = (until: number, sourceTabId: number | null = 10) => ({
+    tabId: 20,
+    windowId: 1,
+    incognito: false,
+    sourceTabId,
+    until,
+  });
+  const order = [{ windowId: 1, layoutId: ID(1), incognito: false }];
+  const ids = (p: PinManager) => flattenItems(p.layoutOf(1)).map((i) => i.id);
+  const tabIds = (p: PinManager) => flattenItems(p.layoutOf(1)).map((i) => i.tabId);
+
+  it('loads the stored shape, and lets go and clears it at the deadline', async () => {
+    const t = wake({ order, replacements: [entry(Date.now() + 3000)] });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(ids(pins)).toEqual(['a', 'c', 'b']);
+    expect(tabIds(pins)).not.toContain(20);
+    expect(t.moves).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(tabIds(pins)).toEqual([null, 12, 11, 20]);
+    await settle();
+    expect(t.store.order(1)).toEqual([12, 11, 20]);
+    expect(t.session.data.get(HELD_KEY)).toEqual({ order: [], replacements: [] });
+  });
+
+  it('keeps stored entries when a replacement arrives before load has read them', async () => {
+    const stale = entry(Date.now() + 3000);
+    const t = wake({ order, replacements: [stale, { ...stale, tabId: 21 }] });
+    const pins = new PinManager(t.deps);
+    pins.deferReplacementAdoption(
+      20,
+      () => replacement,
+      () => true,
+      () => 15,
+    );
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.session.data.get(HELD_KEY)).toEqual({
+      order,
+      replacements: [
+        { ...stale, sourceTabId: 15, until: Date.now() + 5000 },
+        { ...stale, tabId: 21 },
+      ],
+    });
+  });
+
+  it('drops an expired replacement on load', async () => {
+    const t = wake({ order: [], replacements: [entry(Date.now())] });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(tabIds(pins)).toContain(20);
+    expect(t.session.data.get(HELD_KEY)).toEqual({ order: [], replacements: [] });
+  });
+
+  it('keeps restart matching off a released replacement', async () => {
+    const until = Date.now() + 30_000;
+    const t = wake(
+      { order: [], replacements: [entry(until, null)] },
+      { [LATE_KEY]: { until, candidates: [], matched: [1] } },
+    );
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    // Adopted as a new row; the dormant row with the same URL stays dormant.
+    expect(flattenItems(pins.layoutOf(1)).find((i) => i.id === 'a')?.tabId).toBeNull();
+    expect(tabIds(pins)).toContain(20);
+  });
+
+  it.each([
+    null,
+    'x',
+    7,
+    [],
+    { order: 1, replacements: 'x' },
+    { order: [null, 1, {}], replacements: [null, 1, {}, { ...entry(1e15), windowId: 'x' }] },
+    { order: [{ ...order[0], layoutId: ID(9) }], replacements: [{ ...entry(1e15), incognito: 1 }] },
+  ])('treats a malformed value as empty: %j', async (held) => {
+    const t = wake(held);
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(tabIds(pins)).toContain(20);
+    expect(pins.layoutOf(1).id).toBe(ID(1));
+  });
+
+  it('writes ids and a flag only, to session storage, for an incognito window', async () => {
+    const tabs = [10, 11, 12].map((id) =>
+      pinned(id, 1, `https://secret${id}.test/`, { incognito: true }),
+    );
+    const t = setup({ windows: { 1: tabs }, incognito: [1], session: { [ALIVE_KEY]: true } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    let scope: TabInfo | undefined;
+    const until = Date.now() + 5000;
+    const release = pins.deferReplacementAdoption(
+      20,
+      () => scope,
+      () => true,
+      () => 10,
+    );
+    // The window is only known once a flush has read the new tab.
+    scope = pinned(20, 1, 'https://secret20.test/', { incognito: true });
+    t.resync(1, [scope, ...tabs.slice(1)]);
+    await pins.afterFlush([1]);
+    await pins.mutate(1, (l) => ({ ...l, pinned: [0, 2, 1].map((i) => l.pinned[i] as PinNode) }));
+    await settle();
+    expect(t.session.data.get(HELD_KEY)).toEqual({
+      order: [{ windowId: 1, layoutId: pins.layoutOf(1).id, incognito: true }],
+      replacements: [{ tabId: 20, windowId: 1, incognito: true, sourceTabId: 10, until }],
+    });
+    expect(t.local.data.has(HELD_KEY)).toBe(false);
+    expect(JSON.stringify(Object.fromEntries(t.local.data))).not.toContain('secret');
+    release();
+    await settle();
+    expect(t.session.data.get(HELD_KEY)).toEqual({ order: [], replacements: [] });
+  });
 });

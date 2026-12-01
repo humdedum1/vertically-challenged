@@ -100,6 +100,11 @@ export const MOVING_KEY = 'vc:moving';
  * woken during it carries on matching late windows. Holds layout and window ids only.
  */
 export const LATE_KEY = 'vc:late';
+/**
+ * Pin order and replacements held while a tab swap settles, so a worker that wakes meanwhile
+ * keeps holding them. Holds layout, window and tab ids only; see HeldState.
+ */
+export const HELD_KEY = 'vc:held';
 const PERSIST_DELAY_MS = 250;
 const LAST_USED_THROTTLE_MS = 60_000;
 /** How long Chrome gets to report a batch of moves before it is re-planned. */
@@ -143,7 +148,20 @@ type ReplacementHold = {
   scope: () => PinScope | undefined;
   active: () => boolean;
   source: () => number | undefined;
+  until: number;
 };
+
+interface HeldState {
+  order: { windowId: number; layoutId: string; incognito: boolean }[];
+  /** sourceTabId null: no longer held, but restart matching still ignores the tab. */
+  replacements: {
+    tabId: number;
+    windowId: number;
+    incognito: boolean;
+    sourceTabId: number | null;
+    until: number;
+  }[];
+}
 
 function sameScope(scope: PinScope | undefined, tab: PinScope): boolean {
   return scope?.windowId === tab.windowId && scope.incognito === tab.incognito;
@@ -195,6 +213,7 @@ export class PinManager {
   private dirty = { local: false, session: false };
   private lastSetups = '[]';
   private lastMoving = '[]';
+  private lastHeld = '{"order":[],"replacements":[]}';
   /** Tabs our own commands are pinning into a window, or (null) closing or unpinning; see reconcile's `pending`. */
   private readonly pending = new Map<
     number,
@@ -245,6 +264,7 @@ export class PinManager {
       session.get(ALIVE_KEY),
       session.get(MOVING_KEY),
       session.get(LATE_KEY),
+      session.get(HELD_KEY),
     ]);
   }
 
@@ -263,7 +283,7 @@ export class PinManager {
         return;
       }
     }
-    const [l = {}, s = {}, a = {}, mv = {}, lt = {}] = raw;
+    const [l = {}, s = {}, a = {}, mv = {}, lt = {}, h = {}] = raw;
     const saved = parseLayoutStore(l[LAYOUTS_KEY]);
     const priv = parseLayoutStore(s[INCOGNITO_LAYOUTS_KEY]);
     // Each area only ever holds its own kind; anything else is ignored.
@@ -296,6 +316,7 @@ export class PinManager {
       }
       this.lastMoving = JSON.stringify(Array.isArray(moving) ? moving : []);
       this.resumeLate(lt[LATE_KEY]);
+      this.resumeHeld(h[HELD_KEY]);
     } else {
       // Updates clear storage.session too; live tab IDs can still identify their windows.
       for (const b of saved.bindings) {
@@ -334,6 +355,7 @@ export class PinManager {
           );
       }
       this.pendingMatch = true;
+      this.resumeHeld(h[HELD_KEY]);
       this.tryMatch();
     }
     this.lastSetups = JSON.stringify(this.setups());
@@ -492,6 +514,45 @@ export class PinManager {
     if (Array.isArray(matched)) {
       for (const w of matched)
         if (typeof w === 'number' && this.bindings.has(w)) this.restartMatched.add(w);
+    }
+  }
+
+  /** Picks up what the previous worker held; expired or malformed entries are dropped. */
+  private resumeHeld(raw: unknown): void {
+    if (typeof raw !== 'object' || raw === null) return;
+    this.lastHeld = JSON.stringify(raw);
+    const { order, replacements } = raw as Record<string, unknown>;
+    for (const e of Array.isArray(order) ? order : []) {
+      const { windowId, layoutId, incognito } = (e ?? {}) as Record<string, unknown>;
+      if (typeof windowId !== 'number' || typeof layoutId !== 'string') continue;
+      if (typeof incognito !== 'boolean' || this.bindings.get(windowId) !== layoutId) continue;
+      this.heldOrder.set(windowId, { layoutId, incognito });
+    }
+    const now = this.now();
+    for (const e of Array.isArray(replacements) ? replacements : []) {
+      const { tabId, windowId, incognito, sourceTabId, until } = (e ?? {}) as Record<
+        string,
+        unknown
+      >;
+      if (typeof tabId !== 'number' || typeof windowId !== 'number') continue;
+      if (typeof incognito !== 'boolean' || typeof until !== 'number' || until <= now) continue;
+      if (sourceTabId !== null && typeof sourceTabId !== 'number') continue;
+      // This worker may already have seen a newer replacement of the same tab.
+      if (this.replacementAdoptions.has(tabId)) continue;
+      const scope = { windowId, incognito };
+      if (sourceTabId === null && (this.pendingMatch || this.inLateRestore())) {
+        this.releasedReplacements.set(tabId, scope);
+        continue;
+      }
+      const end = Math.min(until, now + REPLACEMENT_TIMEOUT_MS);
+      const release = this.deferReplacementAdoption(
+        tabId,
+        () => scope,
+        () => sourceTabId !== null && this.now() < end,
+        () => sourceTabId ?? undefined,
+        end,
+      );
+      setTimeout(release, end - now);
     }
   }
 
@@ -766,9 +827,12 @@ export class PinManager {
     scope: ReplacementHold['scope'],
     active: ReplacementHold['active'],
     source: ReplacementHold['source'],
+    until = this.now() + REPLACEMENT_TIMEOUT_MS,
   ): () => void {
-    const hold = { scope, active, source };
+    const hold = { scope, active, source, until };
     this.replacementAdoptions.set(tabId, hold);
+    // Not before load has read what the previous worker held.
+    void this.loaded.then(() => this.writeHeld());
     return () => {
       void this.exclusive(() => {
         if (this.replacementAdoptions.get(tabId) !== hold) return;
@@ -1645,6 +1709,32 @@ export class PinManager {
     return this.writes;
   }
 
+  /** Mirrors the held order and replacements into storage.session (see HELD_KEY). */
+  private writeHeld(): void {
+    const replacements: HeldState['replacements'] = [];
+    for (const [tabId, hold] of this.replacementAdoptions) {
+      const scope = hold.scope();
+      if (!scope) continue;
+      const { windowId, incognito } = scope;
+      const sourceTabId = hold.active() ? (hold.source() ?? null) : null;
+      replacements.push({ tabId, windowId, incognito, sourceTabId, until: hold.until });
+    }
+    // Restart matching may still be waiting for windows, so the grace period has no end yet.
+    const until = this.lateUntil || this.now() + LATE_RESTORE_MS;
+    for (const [tabId, { windowId, incognito }] of this.releasedReplacements)
+      replacements.push({ tabId, windowId, incognito, sourceTabId: null, until });
+    const held: HeldState = {
+      order: [...this.heldOrder].map(([windowId, o]) => ({ windowId, ...o })),
+      replacements,
+    };
+    const json = JSON.stringify(held);
+    if (this.noPersist || json === this.lastHeld) return;
+    this.lastHeld = json;
+    this.writes = this.writes
+      .then(() => this.deps.storage.session.set({ [HELD_KEY]: held }))
+      .catch((err: unknown) => console.warn('[vc] saving held pins failed', err));
+  }
+
   // --- Setups ----------------------------------------------------------------------------
 
   /** Incognito and empty layouts are dropped; anything else stays as a setup, all dormant. */
@@ -1696,6 +1786,7 @@ export class PinManager {
   // --- Output ----------------------------------------------------------------------------
 
   private publish(changed: ReadonlySet<number>): void {
+    this.writeHeld();
     for (const w of changed) {
       const l = this.boundLayout(w);
       if (!l) continue;

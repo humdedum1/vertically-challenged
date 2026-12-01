@@ -1581,8 +1581,13 @@ export class PinManager {
       .then(async () => {
         // A wake during this save must already know about competitors with durable plain pins.
         if (timeoutKey !== this.savedLateTimeouts) {
-          await this.deps.storage.session.set({ [LATE_TIMEOUTS_KEY]: timeouts });
-          this.savedLateTimeouts = timeoutKey;
+          // Layouts are saved even when this write fails.
+          try {
+            await this.deps.storage.session.set({ [LATE_TIMEOUTS_KEY]: timeouts });
+            this.savedLateTimeouts = timeoutKey;
+          } catch (err) {
+            console.warn('[vc] saving late-restore timeouts failed', err);
+          }
         }
         if (local) await this.deps.storage.local.set({ [LAYOUTS_KEY]: data.local });
         // After the local write, so a wake never trusts bindings that weren't saved.

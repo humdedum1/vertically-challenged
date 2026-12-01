@@ -1622,6 +1622,68 @@ describe('late startup restore across worker wakes and settle retries', () => {
     },
   );
 
+  it.each(['the marker', 'every session write'])(
+    'saves layouts in the grace period while %s fails',
+    async (which) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const { t, pins } = await timedOutPeer();
+      const write = t.session.set;
+      vi.spyOn(t.session, 'set').mockImplementation(async (items) => {
+        if (which !== 'the marker' || 'vc:late-timeouts' in items) throw new Error('session');
+        return write(items);
+      });
+      await pins.mutate(2, (l) => ({ ...l, name: 'My rename' }));
+      await vi.advanceTimersByTimeAsync(300);
+      const local = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+      expect(local.layouts.map(({ name }) => name)).toContain('My rename');
+      expect(local.bindings).toContainEqual({ windowId: 7, layoutId: pins.layoutOf(7).id });
+    },
+  );
+
+  it('saves normal and private layouts while the marker fails outside the grace period', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const t = setup({
+      windows: {
+        1: [pinned(10, 1, 'https://normal.test/')],
+        3: [pinned(30, 3, 'https://private.test/', { incognito: true })],
+      },
+      incognito: [3],
+      session: { [ALIVE_KEY]: true },
+    });
+    const write = t.session.set;
+    vi.spyOn(t.session, 'set').mockImplementation(async (items) => {
+      if ('vc:late-timeouts' in items) throw new Error('session');
+      return write(items);
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(JSON.stringify(t.local.data.get(LAYOUTS_KEY))).toContain('normal.test');
+    expect(JSON.stringify(t.session.data.get(INCOGNITO_LAYOUTS_KEY))).toContain('private.test');
+    expect(JSON.stringify(t.local.sets)).not.toContain('private.test');
+  });
+
+  it('keeps a late window eligible after a wake when the first marker write failed', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.setSystemTime(epoch);
+    const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+    const failure = vi.spyOn(t.session, 'set').mockRejectedValueOnce(new Error('session'));
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(300);
+    expect(t.session.data.get(ALIVE_KEY)).toBe(true);
+    const wakeAt = Date.now();
+    vi.clearAllTimers();
+    vi.setSystemTime(wakeAt);
+    failure.mockRestore();
+    const wake = setup({ windows: { 2: [], 7: evidence(7) } });
+    const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+    await active.loaded;
+    await active.afterFlush([7]);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(active.layoutOf(7).id).toBe(saved.id);
+  });
+
   it('adopts unresolved pins at their original six-second deadline across quiet retries', async () => {
     const { t, pins } = await timedOutPeer();
     // B has waited 800 ms. Let its first three quiet retries run.

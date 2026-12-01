@@ -1050,8 +1050,8 @@ export class PinManager {
         this.keepAdoptedPin(tabId);
     }
     const sources = this.heldPinSources({ windowId, incognito: before.incognito });
-    // An unread window is reconciled later, when this edit must still win over Chrome's order.
-    if (sources.length === 0 && !this.deps.unread?.().has(windowId)) return;
+    // A window waiting for a read is reconciled later, when this edit must still win over Chrome's order.
+    if (sources.length === 0 && !this.waitsForRead(windowId)) return;
     const activeRows = new Set(
       flattenItems(before)
         .filter((item) => item.tabId !== null)
@@ -1669,6 +1669,28 @@ export class PinManager {
     return { touched, waiting };
   }
 
+  /** Whether pass() skips the window: unread, or one end of a pinned move whose other end is unread. */
+  private waitsForRead(windowId: number): boolean {
+    const unread = this.deps.unread?.();
+    if (!unread?.size) return false;
+    if (unread.has(windowId)) return true;
+    for (const [w, layoutId] of this.bindings) {
+      const layout = this.layouts.get(layoutId);
+      if (!layout) continue;
+      for (const item of flattenItems(layout)) {
+        if (item.tabId === null) continue;
+        const t = this.deps.store.get(item.tabId);
+        if (!t?.pinned || t.windowId === w || this.closed.has(t.windowId)) continue;
+        if (
+          (w === windowId || t.windowId === windowId) &&
+          (unread.has(w) || unread.has(t.windowId))
+        )
+          return true;
+      }
+    }
+    return false;
+  }
+
   /** Appends to the window's pinned root; false when the window is gone or the layout is full. */
   private appendPinned(windowId: number, item: PinItem): boolean {
     if (this.closed.has(windowId)) return false;
@@ -1727,8 +1749,8 @@ export class PinManager {
       return;
     }
     this.retries.set(w, n);
-    // The pass below skips an unread window; its next one must still not adopt Chrome's order.
-    if (this.deps.unread?.().has(w)) this.resume.add(w);
+    // The pass below skips a window waiting for a read; its next one must still not adopt Chrome's order.
+    if (this.waitsForRead(w)) this.resume.add(w);
     this.release(entry);
     this.publish(this.pass([w], 0, w));
   }

@@ -219,7 +219,10 @@ export function startBackground(): void {
   /** Window ids are never reused; reading a closed window may fail for good. */
   const closedWindows = new Set<number>();
   /** Timed re-reads of windows whose last query failed; `waiting` while a timer runs. */
-  const queryRetries = new Map<number, { tries: number; waiting: boolean }>();
+  const queryRetries = new Map<
+    number,
+    { tries: number; waiting: boolean; timer?: ReturnType<typeof setTimeout> }
+  >();
   const MAX_QUERY_RETRIES = 4;
 
   /** The window's tabs, or null when they couldn't be read. */
@@ -243,7 +246,7 @@ export function startBackground(): void {
     queryRetries.set(windowId, retry);
     if (retry.waiting || retry.tries >= MAX_QUERY_RETRIES) return;
     retry.waiting = true;
-    setTimeout(
+    retry.timer = setTimeout(
       () => {
         retry.waiting = false;
         batcher.schedule();
@@ -311,11 +314,12 @@ export function startBackground(): void {
 
   const batcher = createBatcher(async () => {
     await ready;
+    // Swapping an empty set would drop the replacement checks and arrivals it carries over.
+    if (pending.isEmpty) return;
     const changes = pending;
     pending = new ChangeSet();
     const replacementChecks = pendingReplacementChecks;
     pendingReplacementChecks = new Map();
-    if (changes.isEmpty) return;
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
@@ -327,6 +331,7 @@ export function startBackground(): void {
           const tabs = await queryWindow(w);
           if (tabs) {
             resynced.set(w, tabs);
+            clearTimeout(queryRetries.get(w)?.timer);
             queryRetries.delete(w);
             return;
           }

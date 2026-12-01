@@ -416,3 +416,14 @@ describe('PR 48 round 3: ordinary URL evidence against copied pins', () => {
     expect(m.get(1)?.layoutId).toBe('Wanted');
   });
 });
+
+it('does not break a tie by counting a repeated pinned URL only for the pinless rival', () => {
+  const shared = 'https://shared.test/';
+  const docs = ['https://docs.test/a', 'https://docs.test/b'];
+  const saved = layout('Work', [item(shared)], { name: 'Work', tabUrls: [shared, ...docs] });
+  const first = { ...win(1, tabs(shared)), urls: [shared, ...docs] };
+  const other = { ...win(2, []), urls: [shared, ...docs] };
+  const witness = { ...win(3, tabs(shared)), urls: [shared] };
+  const m = matchLayouts([saved], [first, other], [first, other, witness]);
+  expect([...m.keys()]).not.toContain(2);
+});

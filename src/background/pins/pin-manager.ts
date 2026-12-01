@@ -103,8 +103,8 @@ export const LATE_KEY = 'vc:late';
 /** Session-only window IDs, written before the plain layouts they can block from matching. */
 const LATE_TIMEOUTS_KEY = 'vc:late-timeouts';
 const PERSIST_DELAY_MS = 250;
-/** Failed writes are retried with a doubling delay up to this; later changes don't wait for it. */
-const PERSIST_RETRY_MAX_MS = 10_000;
+/** Failed writes are retried this often; later changes don't wait for it. */
+const PERSIST_RETRY_MS = 10_000;
 const LAST_USED_THROTTLE_MS = 60_000;
 /** How long Chrome gets to report a batch of moves before it is re-planned. */
 const SETTLE_TIMEOUT_MS = 1000;
@@ -168,6 +168,8 @@ export class PinManager {
   private readonly lateWaiting = new Map<number, { since: number; signature: string }>();
   /** Unmatched timeouts compete for identity without receiving a setup. */
   private readonly lateTimedOut = new Set<number>();
+  /** Windows that showed no tabs since a wake; kept bound in case they are only late. */
+  private readonly lateUnseen = new Set<number>();
   private savedLateTimeouts = '';
   /** Late windows already matched (or found unmatched); they are reconciled normally. */
   private readonly lateDone = new Set<number>();
@@ -183,7 +185,6 @@ export class PinManager {
   private writes: Promise<unknown> = Promise.resolve();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  private retryDelay = PERSIST_DELAY_MS;
   private dirty = { local: false, session: false };
   private lastSetups = '[]';
   private lastMoving = '[]';
@@ -191,6 +192,8 @@ export class PinManager {
   private localBehind = false;
   /** What storage.session holds under INCOGNITO_LAYOUTS_KEY. */
   private savedPrivate: LayoutStore = { v: 1, layouts: [], bindings: [] };
+  /** `lastUsed` last written for layouts that can be in both areas; it orders their copies. */
+  private readonly stamps = new Map<string, number>();
   /** Tabs our own commands are pinning into a window, or (null) closing or unpinning; see reconcile's `pending`. */
   private readonly pending = new Map<
     number,
@@ -255,37 +258,40 @@ export class PinManager {
     this.savedPrivate = priv;
     // storage.local never holds incognito layouts.
     for (const x of saved.layouts) if (!x.incognito) this.layouts.set(x.id, x);
-    // A session copy left by a failed cleanup is older than the saved normal one of a normal window.
-    const normal = new Set(
-      saved.bindings.filter((b) => this.incognitoOf(b.windowId) === false).map((b) => b.layoutId),
-    );
-    // A normal copy in storage.session was written after a local write failed, so it is newer.
-    for (const x of priv.layouts)
-      if (!x.incognito || !(normal.has(x.id) && this.layouts.has(x.id))) this.layouts.set(x.id, x);
-    if (priv.layouts.some((x) => !x.incognito)) {
-      this.markDirty(false);
-      this.markDirty(true);
+    // A layout can be in both areas after a failed write; the later save wins (see persist).
+    const newer = new Set<string>();
+    for (const x of priv.layouts) {
+      const other = this.layouts.get(x.id);
+      this.stamps.set(x.id, Math.max(x.lastUsed, other?.lastUsed ?? 0));
+      if (other || !x.incognito) {
+        this.markDirty(false);
+        this.markDirty(true);
+      }
+      if (other && other.lastUsed >= x.lastUsed) continue;
+      newer.add(x.id);
+      this.layouts.set(x.id, x);
     }
 
     if (a[ALIVE_KEY] === true) {
       const taken = new Set<string>();
-      for (const b of [...saved.bindings, ...priv.bindings]) {
+      for (const b of [
+        ...priv.bindings.filter((x) => newer.has(x.layoutId)),
+        ...saved.bindings.filter((x) => !newer.has(x.layoutId)),
+      ]) {
         // A layout bound to two windows would have reconcile hand items back and forth.
-        if (
-          this.layouts.has(b.layoutId) &&
-          !this.bindings.has(b.windowId) &&
-          !taken.has(b.layoutId)
-        ) {
-          this.bindings.set(b.windowId, b.layoutId);
-          taken.add(b.layoutId);
-        }
+        const x = this.layouts.get(b.layoutId);
+        if (!x || taken.has(x.id)) continue;
+        if (!this.bindings.has(b.windowId)) {
+          this.bindings.set(b.windowId, x.id);
+          taken.add(x.id);
+        } else if (isEmptyLayout(x)) this.layouts.delete(x.id);
       }
       this.resumeLate(lt[LATE_KEY], timeouts[LATE_TIMEOUTS_KEY]);
       // A partial list cannot distinguish a missing competitor from a closed one.
-      const live = new Set(this.deps.windows().map((w) => w.id));
-      if (live.size > 0) {
-        for (const w of this.bindings.keys()) {
-          if (live.has(w) || this.lateTimedOut.has(w)) continue;
+      for (const w of [...this.bindings.keys()]) {
+        if (this.lateUntil > 0 && this.lateBlocker(w)) {
+          if (this.deps.store.snapshot(w).tabs.length === 0) this.lateUnseen.add(w);
+        } else if (this.gone(w)) {
           this.unbind(w, false);
           this.restartMatched.delete(w);
         }
@@ -458,13 +464,22 @@ export class PinManager {
     };
   }
 
+  /** No window entry and no tabs. An empty window list means the query failed, so nothing is gone. */
+  private gone(windowId: number): boolean {
+    const windows = this.deps.windows();
+    return (
+      windows.length > 0 &&
+      !windows.some((w) => w.id === windowId) &&
+      this.deps.store.snapshot(windowId).tabs.length === 0
+    );
+  }
+
   private inLateRestore(): boolean {
     if (this.lateUntil === 0) return false;
     if (this.now() < this.lateUntil) return true;
     this.lateUntil = 0;
-    // Timeouts were kept bound while they could still be live; closed ones become setups now.
-    const live = new Set(this.deps.windows().map((w) => w.id));
-    if (live.size > 0) for (const w of this.lateTimedOut) if (!live.has(w)) this.unbind(w, false);
+    for (const w of this.lateUnseen) if (this.gone(w)) this.unbind(w, false);
+    this.lateUnseen.clear();
     this.lateCandidates.clear();
     this.restartMatched.clear();
     this.lateDone.clear();
@@ -486,7 +501,8 @@ export class PinManager {
         if (typeof id !== 'string') continue;
         if (this.setupLayout(id)) this.lateCandidates.add(id);
         // A late binding saved while its LATE update was rejected still pairs dormant pins.
-        else
+        // A setup used during the grace period may have been opened by hand, so it never does.
+        else if ((this.layouts.get(id)?.lastUsed ?? 0) < until - LATE_RESTORE_MS)
           for (const [w, b] of this.bindings)
             if (b === id && this.incognitoOf(w) !== true) this.restartMatched.add(w);
       }
@@ -504,8 +520,11 @@ export class PinManager {
       }
     }
     // A rejected marker write can leave an older one behind that still looks current, so any
-    // plain or placeholder binding may be a timeout too.
-    for (const w of this.bindings.keys()) if (this.lateBlocker(w)) this.lateTimedOut.add(w);
+    // plain binding may be a timeout too. An empty placeholder can settle again instead.
+    for (const w of this.bindings.keys()) {
+      const l = this.boundLayout(w);
+      if (l && !isEmptyLayout(l) && this.lateBlocker(w)) this.lateTimedOut.add(w);
+    }
   }
 
   private lateBlocker(windowId: number): boolean {
@@ -578,23 +597,28 @@ export class PinManager {
   }
 
   private matchWaitingLate(): Map<number, Match> {
+    // The window list can lag behind the tabs, so windows known from elsewhere count too.
+    const known = [
+      ...this.deps.windows().map((w) => w.id),
+      ...this.lateWaiting.keys(),
+      ...this.lateUnseen,
+      ...this.lateTimedOut,
+    ];
     const open = new Map(
-      this.deps
-        .windows()
-        .flatMap(({ id, incognito }) =>
-          this.closed.has(id) || incognito ? [] : [[id, this.matchWindow(id)] as const],
-        ),
+      known
+        .filter((id) => !this.closed.has(id) && this.incognitoOf(id) === false)
+        .map((id) => [id, this.matchWindow(id)] as const),
     );
     // Every eligible window competes, even one whose first flush is still queued.
     const windows = [...open.values()].filter(({ windowId: id }) =>
       this.lateEligible(id, this.deps.store.snapshot(id).tabs),
     );
-    for (const id of this.lateTimedOut) {
+    for (const id of new Set([...this.lateTimedOut, ...this.lateUnseen])) {
       if (!this.lateBlocker(id)) continue;
       const w = open.get(id);
       // A missing window, tab snapshot, or URL can hide competing evidence.
       if (!w?.urls.length || w.urls.includes('')) return new Map();
-      windows.push(w);
+      if (this.lateTimedOut.has(id)) windows.push(w);
     }
     const matches = matchLayouts(this.lateCandidateLayouts(), windows, [...open.values()]);
     for (const windowId of this.lateTimedOut) matches.delete(windowId);
@@ -645,17 +669,9 @@ export class PinManager {
     });
     if (due.length === 0) return [];
     const matches = this.matchWaitingLate();
-    const listed = new Set(this.deps.windows().map((w) => w.id));
     const bound: number[] = [];
     for (const id of due) {
       const m = matches.get(id);
-      const waiting = this.lateWaiting.get(id);
-      // Scoring only sees listed windows, so an unlisted one waits for the list instead.
-      if (!m && !listed.has(id) && waiting) {
-        waiting.since = this.now();
-        this.armLateTimer();
-        continue;
-      }
       this.lateWaiting.delete(id);
       if (m) {
         this.lateDone.add(id);
@@ -1300,6 +1316,7 @@ export class PinManager {
     // The window's tabs and the lookup must describe the same store state, so both are
     // read in this one synchronous step.
     const tabs = store.snapshot(windowId).tabs;
+    if (tabs.length) this.lateUnseen.delete(windowId);
     // Bindings made here are changes even when reconcile below finds nothing to do.
     let late = false;
     if (this.inLateRestore()) {
@@ -1596,6 +1613,14 @@ export class PinManager {
     this.lateDirty = false;
     const timeouts = { until: this.lateUntil, windows: [...this.lateTimedOut] };
     const timeoutKey = JSON.stringify(timeouts);
+    // Each save outdates any copy an earlier one left in the other area.
+    for (const l of this.layouts.values()) {
+      const last = this.stamps.get(l.id);
+      if (!l.incognito && last === undefined) continue;
+      const lastUsed = Math.max(l.lastUsed, (last ?? 0) + 1);
+      this.stamps.set(l.id, lastUsed);
+      this.layouts.set(l.id, { ...l, lastUsed });
+    }
     const data = { local: this.storeFor(false), session: this.storeFor(true) };
     this.writes = this.writes.then(async () => {
       let failed = false;
@@ -1616,26 +1641,6 @@ export class PinManager {
         if (await save(() => this.deps.storage.session.set(set)))
           this.savedLateTimeouts = timeoutKey;
       }
-      /** A layout that turned normal stays here, as its current copy, until the local write has it. */
-      const withFallback = (behind: boolean): LayoutStore => {
-        const had = new Set(this.savedPrivate.layouts.map((l) => l.id));
-        const kept = behind ? data.local.layouts.filter((l) => had.has(l.id)) : [];
-        const ids = new Set(kept.map((l) => l.id));
-        return {
-          v: 1,
-          layouts: [...data.session.layouts, ...kept],
-          bindings: [
-            ...data.session.bindings,
-            ...data.local.bindings.filter((b) => ids.has(b.layoutId)),
-          ],
-        };
-      };
-      // A stored fallback is refreshed first, so a failed cleanup below never leaves an older one.
-      if (local && this.savedPrivate.layouts.some((l) => !l.incognito)) {
-        const stored = withFallback(true);
-        if (await save(() => this.deps.storage.session.set({ [INCOGNITO_LAYOUTS_KEY]: stored })))
-          this.savedPrivate = stored;
-      }
       if (local) {
         const set = { [LAYOUTS_KEY]: data.local };
         this.localBehind = !(await save(() => this.deps.storage.local.set(set)));
@@ -1645,7 +1650,18 @@ export class PinManager {
       const vouch = (alive || late !== null) && !this.localBehind;
       let vouched = false;
       if (session || vouch) {
-        const stored = withFallback(this.localBehind);
+        // A layout that turned normal stays here, as its current copy, until the local write has it.
+        const had = new Set(this.savedPrivate.layouts.map((l) => l.id));
+        const kept = this.localBehind ? data.local.layouts.filter((l) => had.has(l.id)) : [];
+        const ids = new Set(kept.map((l) => l.id));
+        const stored: LayoutStore = {
+          v: 1,
+          layouts: [...data.session.layouts, ...kept],
+          bindings: [
+            ...data.session.bindings,
+            ...data.local.bindings.filter((b) => ids.has(b.layoutId)),
+          ],
+        };
         const set = {
           [INCOGNITO_LAYOUTS_KEY]: stored,
           ...(alive && vouch ? { [ALIVE_KEY]: true } : {}),
@@ -1659,7 +1675,6 @@ export class PinManager {
       if (alive && !vouched) this.aliveDue = true;
       if (late && !vouched) this.lateDirty = true;
       if (failed || this.localBehind) this.retryPersist();
-      else this.retryDelay = PERSIST_DELAY_MS;
     });
   }
 
@@ -1672,8 +1687,7 @@ export class PinManager {
         // A pending save includes everything that failed.
         if (this.persistTimer === null) this.persist();
       });
-    }, this.retryDelay);
-    this.retryDelay = Math.min(this.retryDelay * 2, PERSIST_RETRY_MAX_MS);
+    }, PERSIST_RETRY_MS);
   }
 
   /**

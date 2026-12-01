@@ -98,17 +98,22 @@ export function matchLayouts(
   const copiedCandidates: typeof candidates = [];
   const distinctiveWindows = new Set<number>();
   const distinctiveLayouts = new Set<string>();
-  const pinnedUrls = open.map((w) => ({
-    ...w,
-    set: new Set(w.pinned.map((t) => normalise(t.url))),
-  }));
+  /** URLs pinned in two or more open windows, by privacy. */
+  const common = new Map(
+    [true, false].map((incognito) => {
+      const seen = new Set<string>();
+      const twice = new Set<string>();
+      for (const o of open) {
+        if (o.incognito !== incognito) continue;
+        for (const url of new Set(o.pinned.map((t) => normalise(t.url))))
+          (seen.has(url) ? twice : seen).add(url);
+      }
+      return [incognito, twice] as const;
+    }),
+  );
   for (const w of windows) {
-    const others = pinnedUrls.filter(
-      (o) => o.windowId !== w.windowId && o.incognito === w.incognito,
-    );
-    const copied = new Set(
-      w.pinned.map((t) => normalise(t.url)).filter((url) => others.some((o) => o.set.has(url))),
-    );
+    const shared = common.get(w.incognito) ?? new Set<string>();
+    const copied = new Set(w.pinned.map((t) => normalise(t.url)).filter((url) => shared.has(url)));
     const distinctivePins = new Set(
       w.pinned.filter((t) => !copied.has(normalise(t.url))).map((t) => t.id),
     );
@@ -120,12 +125,14 @@ export function matchLayouts(
       const bind = pair(flat.get(layout.id) ?? [], w.pinned);
       const saved = own(layout.tabUrls);
       const live = own(w.urls?.slice(0, MAX_ITEMS));
-      const overlap = [...live].filter((url) => saved.has(url)).length;
+      const both = [...live].filter((url) => saved.has(url));
+      // Ranked without common pins, so a window that pins one scores like one that has it open.
+      const overlap = both.filter((url) => !shared.has(url)).length;
       const c = { windowId: w.windowId, layout, bind, overlap };
       const majority =
         layout.name &&
         (copied.size === 0 || overlap >= 2) &&
-        overlap > Math.max(saved.size, live.size) / 2;
+        both.length > Math.max(saved.size, live.size) / 2;
       if (majority && copied.size > 0) copiedCandidates.push(c);
       if (bind.size > 0 && bind.size >= need) {
         candidates.push(c);

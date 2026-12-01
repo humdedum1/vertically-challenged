@@ -427,3 +427,67 @@ it('does not break a tie by counting a repeated pinned URL only for the pinless 
   const m = matchLayouts([saved], [first, other], [first, other, witness]);
   expect([...m.keys()]).not.toContain(2);
 });
+
+describe('PR 48 round 5: URLs that are pinned in other windows', () => {
+  const shared = 'https://shared.test/';
+  const docs = ['https://docs.test/a', 'https://docs.test/b'];
+  const other = 'https://docs.test/other';
+  const witnesses = [9, 10].map((id) => ({ ...win(id, tabs(shared)), urls: [shared] }));
+  const saved = (...pins: string[]) =>
+    layout(
+      'Work',
+      pins.map((url) => item(url)),
+      { name: 'Work', tabUrls: [shared, ...docs] },
+    );
+  const ids = (l: WindowLayout, ws: Parameters<typeof matchLayouts>[1]) => [
+    ...matchLayouts([l], ws, [...ws, ...witnesses]).keys(),
+  ];
+
+  it.each([0, 1])('counts them as ordinary evidence between two pinless rivals (order %i)', (o) => {
+    const strong = { ...win(7, []), urls: [shared, ...docs] };
+    const weak = { ...win(8, []), urls: [other, ...docs] };
+    expect(ids(saved(), o ? [weak, strong] : [strong, weak])).toEqual([7]);
+  });
+
+  it('counts them as ordinary evidence between two windows with equal pins of their own', () => {
+    const pin = 'https://pin.test/';
+    const strong = { ...win(7, tabs('https://pin.test/one')), urls: [pin, shared, ...docs] };
+    const weak = { ...win(8, tabs('https://pin.test/two')), urls: [pin, other, ...docs] };
+    expect(ids(saved(pin), [weak, strong])).toEqual([7]);
+  });
+
+  it.each([false, true])(
+    'never ranks a window that pins them below one that only has them open (pinned rival: %s)',
+    (pinnedRival) => {
+      const pin = 'https://pin.test/';
+      const copier = { ...win(7, tabs(shared)), urls: [shared, ...docs] };
+      const rival = {
+        ...win(8, tabs(...(pinnedRival ? [pin] : []))),
+        urls: [shared, ...docs, ...(pinnedRival ? [pin] : [])],
+      };
+      expect(ids(saved(shared), [copier, rival])).not.toContain(8);
+      // A third ordinary match is decisive whichever window has it.
+      const more = 'https://docs.test/c';
+      const wide = { ...saved(shared), tabUrls: [shared, ...docs, more] };
+      const stronger = { ...copier, urls: [...copier.urls, more] };
+      expect(ids(wide, [stronger, rival])).toEqual([7]);
+    },
+  );
+
+  it('lets more ordinary evidence beat a copied URL between equally pinned windows', () => {
+    const pin = 'https://pin.test/';
+    const more = 'https://docs.test/c';
+    const wide = { ...saved(shared, pin), tabUrls: [shared, ...docs, more] };
+    const first = { ...win(6, tabs(pin)), urls: [pin, shared, ...docs] };
+    const stronger = { ...win(7, tabs(shared)), urls: [shared, ...docs, more] };
+    expect(ids(wide, [first, stronger])).toEqual([7]);
+  });
+
+  it('keeps counting a matching URL a window has open although others pin it', () => {
+    const copied = 'https://copied.test/';
+    const l = layout('Work', [], { name: 'Work', tabUrls: [copied, shared, docs[0] as string] });
+    const w = { ...win(7, tabs(copied)), urls: [copied, shared, docs[0] as string] };
+    const also = { ...win(8, tabs(copied)), urls: [copied] };
+    expect(ids(l, [w, also])).toEqual([7]);
+  });
+});

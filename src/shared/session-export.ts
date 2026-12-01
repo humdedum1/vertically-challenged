@@ -12,10 +12,11 @@ const mdText = (s: string): string =>
 const mdUrl = (u: string): string =>
   u.replace(/[()\s]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
 
-/** javascript: links would become clickable bookmarklets in the exported file. */
+/** executable-scheme links would become clickable script payloads in the exported file. */
 const exportable = (t: { url: string }): boolean => {
   try {
-    return new URL(t.url).protocol !== 'javascript:'; // parsed: leading whitespace can't hide it
+    const protocol = new URL(t.url).protocol; // parsed: leading whitespace can't hide it
+    return !['javascript:', 'data:', 'vbscript:'].includes(protocol);
   } catch {
     return true;
   }

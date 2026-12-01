@@ -7,12 +7,15 @@ const entities: Record<string, string> = {
   quot: '"',
   apos: "'",
 };
-const qname = '[A-Za-z_][\\w.-]*(?::[A-Za-z_][\\w.-]*)?';
-// XML 1.0 §2.3 Name, for processing-instruction targets.
-const nameStart =
-  ':A-Z_a-z\\xC0-\\xD6\\xD8-\\xF6\\xF8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C\\u200D' +
+// XML 1.0 §2.3 Name characters, without the colon (Namespaces in XML NCName).
+const ncStart =
+  'A-Z_a-z\\xC0-\\xD6\\xD8-\\xF6\\xF8-\\u02FF\\u0370-\\u037D\\u037F-\\u1FFF\\u200C\\u200D' +
   '\\u2070-\\u218F\\u2C00-\\u2FEF\\u3001-\\uD7FF\\uF900-\\uFDCF\\uFDF0-\\uFFFD\\u{10000}-\\u{EFFFF}';
-const xmlName = `[${nameStart}][${nameStart}.0-9\\xB7\\u0300-\\u036F\\u203F\\u2040-]*`;
+const ncRest = `${ncStart}.0-9\\xB7\\u0300-\\u036F\\u203F\\u2040-`;
+const ncName = `[${ncStart}][${ncRest}]*`;
+const qname = `${ncName}(?::${ncName})?`;
+// For processing-instruction targets.
+const xmlName = `[:${ncStart}][:${ncRest}]*`;
 const attribute = `\\s+(${qname})\\s*=\\s*(?:"([^"<]*)"|'([^'<]*)')`;
 
 function decode(value: string): string {
@@ -52,7 +55,7 @@ function document(xml: string): Element | undefined {
     } else if (open) {
       const namespaces = new Map(parent.namespaces);
       const seen = new Set<string>();
-      for (const [, key, double, single] of (attrs ?? '').matchAll(new RegExp(attribute, 'g'))) {
+      for (const [, key, double, single] of (attrs ?? '').matchAll(new RegExp(attribute, 'gu'))) {
         if (!key || seen.has(key)) return;
         seen.add(key);
         const value = decode(double ?? single ?? '');
@@ -103,11 +106,12 @@ export function davResources(xml: string) {
     });
     const types = properties.filter(({ name }) => name === 'resourcetype');
     const type = types.length === 1 && !types[0]?.text.trim() ? types[0] : undefined;
-    // No type was reported: never proof of a file, and never a denied type that names something.
+    // No type was reported (or only an href, as dev accepted): never proof of a file, and never a
+    // denied type that names something, nor a response-level status.
     const claims = groups
       .flatMap((props) => props.flatMap((p) => children(p, 'resourcetype')))
       .some((p) => p.children.length > 0 || p.text.trim());
-    const untyped = propstats.length > 0 && types.length === 0 && !claims;
+    const untyped = !children(row, 'status').length && types.length === 0 && !claims;
     const property = (name: string) => {
       const matches = properties.filter((p) => p.name === name);
       return matches.length === 1 ? simpleText(matches[0]) : '';

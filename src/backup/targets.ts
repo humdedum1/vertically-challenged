@@ -169,6 +169,8 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     });
   return {
     async put(name, bytes, signal) {
+      // A ? or # would put the name outside the path, and the PUT could replace another file.
+      if (/[?#]/.test(base)) throw new Error('Enter a WebDAV folder address without ? or #');
       let res = await put(name, bytes, signal);
       if (res.status === 404 || res.status === 409) {
         // The folder may not exist yet; create it (one level) and retry once.

@@ -22,6 +22,9 @@ const BACKUP_CONFIG_VERSION = 1;
 const STATUS_VERSION = 1;
 /** Earlier builds' cleanup warning: the backup itself was saved. */
 const RETENTION_ERROR_PREFIX = 'Retention failed: ';
+/** Dev's raw cleanup errors: only its pruning listed or deleted, after the upload was verified. */
+const DEV_CLEANUP_ERROR =
+  /^(?:(?:WebDAV|S3) (?:listing|delete)|Dropbox request) failed \(HTTP \d+\)$/;
 
 export type Interval = 'off' | 'daily' | 'weekly';
 export type TargetKind = 'downloads' | 'webdav' | 'oxicloud' | 's3' | 'dropbox';
@@ -208,20 +211,25 @@ export function targetKey(c: BackupConfig): string {
 
 /**
  * The stored status as v1. A record from before versions keeps its last-success fields. Fields of
- * earlier builds' cleanup (`own`, `cleanup`, a retention warning) are dropped: nothing is deleted
- * now, and the backup they followed was saved. A record of another version never suppresses a backup.
+ * earlier builds' cleanup (`own`, `cleanup`, a retention warning, dev's raw cleanup error) are
+ * dropped: nothing is deleted now, and the backup they followed was saved. A pending cleanup or a
+ * dev cleanup error also drops the hash, so the next run makes and checks a copy. A record of
+ * another version never suppresses a backup.
  */
 export function parseStatus(raw: unknown): BackupStatus {
   const r = obj(raw);
   const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
   const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
   const known = r.version === undefined || r.version === STATUS_VERSION;
+  const error = str(r.error);
+  const devCleanup = r.version === undefined && !!error && DEV_CLEANUP_ERROR.test(error);
   const out: BackupStatus = {
     version: STATUS_VERSION,
     at: num(r.at),
     name: str(r.name),
-    hash: known ? str(r.hash) : undefined,
-    error: str(r.error)?.startsWith(RETENTION_ERROR_PREFIX) ? undefined : str(r.error),
+    // An interrupted cleanup or a dev cleanup error: the next run uploads and verifies a fresh copy.
+    hash: known && r.cleanup === undefined && !devCleanup ? str(r.hash) : undefined,
+    error: error?.startsWith(RETENTION_ERROR_PREFIX) || devCleanup ? undefined : error,
     skipped: typeof r.skipped === 'boolean' ? r.skipped : undefined,
     checkedAt: num(r.checkedAt),
     to: str(r.to),

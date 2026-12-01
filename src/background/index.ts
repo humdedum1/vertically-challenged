@@ -587,7 +587,6 @@ export function startBackground(): void {
       const d = (await browser.storage.local.get(DEVICE_KEY))[DEVICE_KEY] as
         | { id?: string; name?: string }
         | undefined;
-      // Readable name first, then the stable id that retention groups by.
       return [d?.name, d?.id].filter(Boolean).join('-');
     },
     collect: async () => {

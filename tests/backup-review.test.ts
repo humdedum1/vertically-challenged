@@ -237,8 +237,10 @@ describe('stored config and status', () => {
 
   it('drops what earlier builds of cleanup wrote: pending state, own lists, retention warnings', () => {
     const kept = { version: 1, at: 1, checkedAt: 1, name: 'n.vcb', hash: 'h', to: 'x' };
-    expect(parseStatus({ ...kept, cleanup: 'pending' })).toEqual(kept);
-    expect(parseStatus({ ...kept, cleanup: false })).toEqual(kept);
+    // An interrupted cleanup also drops the hash: the next run uploads and verifies a fresh copy.
+    const { hash: _, ...unhashed } = kept;
+    expect(parseStatus({ ...kept, cleanup: 'pending' })).toEqual(unhashed);
+    expect(parseStatus({ ...kept, cleanup: false })).toEqual(unhashed);
     expect(parseStatus({ ...kept, own: { to: 'x', names: ['n.vcb'] } })).toEqual(kept);
     expect(parseStatus({ ...kept, error: 'Retention failed: 2 copies were kept' })).toEqual(kept);
     // A real failure whose text merely contains the prefix stays.
@@ -261,14 +263,17 @@ describe('stored config and status', () => {
     expect(backupHealth(daily, parseStatus(data[STATUS_KEY]), first.at ?? 0)).toBe('ok');
     input.day = 2;
     const same = await runBackup(deps);
-    expect(same).toMatchObject({ skipped: true, name: first.name });
+    const pending = 'cleanup' in leftover;
+    // A pending cleanup may have been interrupted after its copy went missing: upload again.
+    if (pending) expect(same.skipped).toBeUndefined();
+    else expect(same).toMatchObject({ skipped: true, name: first.name });
     expect(same).not.toHaveProperty('error');
     expect(data[STATUS_KEY]).not.toHaveProperty('cleanup');
     input.css = 'changed';
     input.day = 3;
     const next = await runBackup(deps);
     expect(next.skipped).toBeUndefined();
-    expect(files.size).toBe(2);
+    expect(files.size).toBe(pending ? 3 : 2);
     expect(backupHealth(daily, parseStatus(data[STATUS_KEY]), date(3).getTime())).toBe('ok');
     expect(backupHealth(daily, parseStatus(data[STATUS_KEY]), later)).toBe('stale');
   });

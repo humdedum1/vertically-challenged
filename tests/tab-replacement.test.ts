@@ -432,6 +432,66 @@ async function reviewFixture({
 
 const advance = (ms = 300) => vi.advanceTimersByTimeAsync(ms);
 
+it('a replacement event during startup must not bind a weakly matching setup', async () => {
+  const savedId = 'l0000000001';
+  const shared = { ...tab(11, 1), url: 'https://shared.test/' };
+  const unrelated = { ...tab(12, 2), url: 'https://unrelated.test/' };
+  const replacement = { ...tab(20), url: 'https://replacement.test/' };
+  const saved: LayoutStore = {
+    v: 1,
+    bindings: [],
+    layouts: [
+      {
+        id: savedId,
+        incognito: false,
+        lastUsed: 0,
+        name: 'Independent setup',
+        essentials: [],
+        collapsed: [],
+        pinned: [
+          {
+            kind: 'item',
+            id: itemId(11),
+            tabId: null,
+            homeUrl: shared.url,
+            lastUrl: shared.url,
+            title: 'Shared',
+          },
+        ],
+      },
+    ],
+  };
+  api.storage.local.get.mockImplementation(async (key) =>
+    key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: saved } : {},
+  );
+  api.storage.session.get.mockResolvedValue({});
+  const startup = Promise.withResolvers<ReturnType<typeof tab>[]>();
+  const live = [replacement, shared, unrelated];
+  api.tabs.query.mockReset().mockReturnValueOnce(startup.promise).mockResolvedValue(live);
+  api.tabGroups.query.mockReset().mockResolvedValue([]);
+  api.tabs.get.mockResolvedValueOnce(replacement);
+  startBackground();
+  await advance(0);
+  expect(api.tabs.query).toHaveBeenCalledWith({});
+  const replaced = api.tabs.onReplaced.addListener.mock.calls[0]?.[0];
+  if (!replaced) throw new Error('Replacement listener not registered');
+  replaced(20, 10);
+  await advance(0);
+  startup.resolve(live);
+  await advance(7000);
+  const disk = api.storage.local.set.mock.calls
+    .map(([value]) => value[LAYOUTS_KEY])
+    .filter(Boolean)
+    .at(-1) as LayoutStore;
+  expect(disk).toBeDefined();
+  const original = disk.layouts.find((l) => l.id === savedId);
+  expect.soft(disk.bindings).not.toContainEqual({ layoutId: savedId, windowId: 1 });
+  expect.soft(original?.name).toBe('Independent setup');
+  expect
+    .soft(original && flattenItems(original))
+    .toEqual([expect.objectContaining({ id: itemId(11), tabId: null, homeUrl: shared.url })]);
+});
+
 it('queries the known window after a rejected replacement lookup without a rescue event', async () => {
   const w = await reviewFixture();
   api.tabs.query.mockClear().mockResolvedValue([tab(20), tab(11, 1), tab(12, 2)]);

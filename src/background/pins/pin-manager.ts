@@ -504,6 +504,8 @@ export class PinManager {
       windowId,
       incognito: this.incognitoOf(windowId) ?? true,
       urls: eligible.map((t) => t.url),
+      allUrls: tabs.map((t) => t.url),
+      pinnedCount: tabs.filter((t) => t.pinned).length,
       pinned: eligible
         .filter((t) => t.pinned)
         .map((t) => ({ id: t.id, url: t.url, title: t.title })),

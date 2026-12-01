@@ -81,6 +81,8 @@ export function matchLayouts(
     urls?: readonly string[];
     /** All of the window's pinned tabs, when `pinned` leaves some out as evidence. */
     pinnedCount?: number;
+    /** All of the window's URLs, when `urls` leaves some out as evidence. */
+    allUrls?: readonly string[];
   }[],
 ): Map<number, Match> {
   const flat = new Map(layouts.map((l) => [l.id, flattenItems(l)]));
@@ -97,8 +99,10 @@ export function matchLayouts(
       if (layout.incognito !== w.incognito) continue;
       const bind = pair(flat.get(layout.id) ?? [], w.pinned);
       const saved = new Set(layout.tabUrls?.map(normalise));
-      const live = new Set(w.urls?.slice(0, MAX_ITEMS).map(normalise));
-      const overlap = [...live].filter((url) => saved.has(url)).length;
+      // Left-out tabs still count toward the bar, never as evidence.
+      const live = new Set((w.allUrls ?? w.urls)?.slice(0, MAX_ITEMS).map(normalise));
+      const evidence = new Set(w.urls?.map(normalise));
+      const overlap = [...live].filter((url) => evidence.has(url) && saved.has(url)).length;
       const c = { windowId: w.windowId, layout, bind, overlap };
       if (bind.size > 0 && bind.size >= need) candidates.push(c);
       else if (layout.name && overlap > Math.max(saved.size, live.size) / 2) urlCandidates.push(c);

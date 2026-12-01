@@ -151,6 +151,61 @@ function setup(opts: {
 /** Lets queued work (load, flushes) and the 250 ms persist debounce run. */
 const settle = () => vi.advanceTimersByTimeAsync(2000);
 
+it.each([
+  ['cold start', 'pinned tabs'],
+  ['late restore', 'pinned tabs'],
+  ['cold start', 'saved URLs'],
+  ['late restore', 'saved URLs'],
+])(
+  'a held replacement does not lower the restart match threshold during %s using %s',
+  async (when, evidence) => {
+    const pinnedEvidence = evidence === 'pinned tabs';
+    const a = pinned(11, 1, 'https://shared.test/', { pinned: pinnedEvidence });
+    const b = pinned(12, 1, 'https://unrelated.test/', { pinned: pinnedEvidence });
+    const c = pinned(13, 1, 'https://also-shared.test/', { pinned: false });
+    const replacement = pinned(20, 1, 'https://replacement.test/', { pinned: pinnedEvidence });
+    const saved = layout(1, [item('s', a.url)], {
+      name: 'Independent setup',
+      ...(pinnedEvidence ? {} : { tabUrls: [a.url, c.url] }),
+    });
+    const tabs = pinnedEvidence ? [a, b, replacement] : [a, b, c, replacement];
+    const late = when === 'late restore';
+    const until = Date.now() + 25_000;
+    const t = setup({
+      windows: { 1: late ? [] : tabs },
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+      session: {
+        ...(late
+          ? { [ALIVE_KEY]: true, [LATE_KEY]: { until, candidates: [saved.id], matched: [] } }
+          : {}),
+        'vc:held': {
+          order: [],
+          replacements: [
+            {
+              tabId: replacement.id,
+              windowId: 1,
+              incognito: false,
+              sourceTabId: 10,
+              until,
+            },
+          ],
+        },
+      },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    if (late) {
+      t.resync(1, tabs);
+      await pins.afterFlush([1]);
+    }
+    await settle();
+    const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    expect(disk.bindings).not.toContainEqual({ layoutId: saved.id, windowId: 1 });
+    expect(pins.setups().map((s) => s.id)).toContain(saved.id);
+    expect(pins.layoutOf(1).name).toBeNull();
+  },
+);
+
 beforeEach(() => {
   vi.useFakeTimers();
 });

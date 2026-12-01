@@ -1636,7 +1636,16 @@ describe('late startup restore across worker wakes and settle retries', () => {
       await vi.advanceTimersByTimeAsync(300);
       const local = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
       expect(local.layouts.map(({ name }) => name)).toContain('My rename');
-      expect(local.bindings).toContainEqual({ windowId: 7, layoutId: pins.layoutOf(7).id });
+      expect(local.layouts.map(({ id }) => id)).toContain(pins.layoutOf(7).id);
+      // Saved, a wake would see a plain window instead of a timed-out competitor.
+      expect(local.bindings.map(({ windowId }) => windowId)).not.toContain(7);
+      vi.mocked(t.session.set).mockRestore();
+      await pins.mutate(2, (l) => ({ ...l, name: 'Second rename' }));
+      await vi.advanceTimersByTimeAsync(300);
+      expect((t.local.data.get(LAYOUTS_KEY) as LayoutStore).bindings).toContainEqual({
+        windowId: 7,
+        layoutId: pins.layoutOf(7).id,
+      });
     },
   );
 
@@ -2217,4 +2226,148 @@ describe('late restore while the window list lags and across wakes', () => {
       }).toEqual({ bound: saved.id, staples: ['staple'] });
     },
   );
+});
+
+describe('round 5 review cases', () => {
+  const epoch = 1_000_000;
+  const win = (...keys: number[]) => keys.map((id) => ({ id, focused: false, incognito: false }));
+  const shared = 'https://shared.test/';
+  const urls = ['a', 'b', 'c', 'd'].map((path) => `https://pages.test/${path}`);
+  const tabs = (id: number, evidence: string[]) => [
+    pinned(id * 10, id, shared),
+    ...evidence.map((url, i) => tab(id * 10 + i + 1, { windowId: id, url })),
+  ];
+  const disk = (t: ReturnType<typeof setup>) => t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+
+  it.each([
+    [1, 0],
+    [2, 2],
+  ])(
+    'keeps identical ordinary evidence dormant at startup (%i matches and %i extras)',
+    async (matches, extras) => {
+      vi.setSystemTime(epoch);
+      const docs = urls.slice(0, matches);
+      const saved = layout(1, [], { name: 'Work', tabUrls: [shared, ...docs] });
+      const witness = layout(2, [item('existing', shared, 90)], { name: 'Existing' });
+      const evidence = [...docs, ...urls.slice(matches, matches + extras)];
+      const t = setup({
+        windows: {
+          7: tabs(7, evidence),
+          8: tabs(8, evidence).map((tab) => ({ ...tab, pinned: false })),
+          9: [pinned(90, 9, shared)],
+        },
+        local: { [LAYOUTS_KEY]: stored([saved, witness], [{ windowId: 9, layoutId: witness.id }]) },
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await pins.afterFlush([7, 8, 9]);
+      await settle();
+      expect({
+        names: [pins.layoutOf(7).name, pins.layoutOf(8).name, pins.layoutOf(9).name],
+        storedWindow: disk(t).bindings.find(({ layoutId }) => layoutId === saved.id)?.windowId,
+      }).toEqual({ names: [null, null, 'Existing'], storedWindow: undefined });
+    },
+  );
+
+  it.each([0, 2])(
+    'does not assign the same evidence after a rejected timeout update and a wake (%i extra copied pins)',
+    async (count) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.setSystemTime(epoch);
+      const saved = layout(1, [], { name: 'Work', tabUrls: urls.slice(0, 3) });
+      const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([saved]) } });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await vi.advanceTimersByTimeAsync(500);
+      const evidence = (id: number) => [
+        ...tabs(id, urls.slice(0, 3)),
+        ...Array.from({ length: count }, (_, i) =>
+          pinned(id * 100 + i, id, `https://copied.test/${i}`),
+        ),
+      ];
+      t.resync(7, evidence(7));
+      t.resync(8, evidence(8));
+      t.setWindows(win(2, 7, 8));
+      await pins.afterFlush([7, 8]);
+      const write = t.session.set;
+      const marker = t.session.data.get('vc:late-timeouts') as
+        | { until: number; windows: number[] }
+        | undefined;
+      if (marker) expect(marker.windows).toEqual([]);
+      let rejections = 0;
+      vi.spyOn(t.session, 'set').mockImplementation(async (items) => {
+        if (marker && 'vc:late-timeouts' in items && rejections === 0) {
+          expect(items['vc:late-timeouts']).toEqual({ until: marker.until, windows: [7] });
+          rejections += 1;
+          throw new Error('marker update rejected');
+        }
+        return write(items);
+      });
+      vi.setSystemTime(Date.now() + 6000);
+      await pins.afterFlush([7]);
+      await vi.advanceTimersByTimeAsync(300);
+      const before = disk(t).bindings;
+      if (marker) {
+        expect(rejections).toBe(1);
+        expect(t.session.data.get('vc:late-timeouts')).toEqual(marker);
+      }
+      expect(before.some(({ layoutId }) => layoutId === saved.id)).toBe(false);
+      const at = Date.now();
+      vi.clearAllTimers();
+      vi.setSystemTime(at);
+      const current = setup({ windows: { 2: [], 7: evidence(7), 8: evidence(8) } });
+      const wake = new PinManager({ ...current.deps, storage: t.deps.storage });
+      await wake.loaded;
+      await wake.afterFlush([7, 8]);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect({
+        names: [wake.layoutOf(7).name, wake.layoutOf(8).name],
+        dormant: wake.setups().some(({ id }) => id === saved.id),
+        storedWindow: disk(t).bindings.find(({ layoutId }) => layoutId === saved.id)?.windowId,
+      }).toEqual({ names: [null, null], dormant: true, storedWindow: undefined });
+    },
+  );
+
+  it('returns a missed-close setup at grace expiry without another tab event', async () => {
+    vi.setSystemTime(epoch);
+    const old = layout(1, [item('kept', shared, 70)]);
+    const t = setup({
+      windows: { 2: [] },
+      local: { [LAYOUTS_KEY]: stored([old], [{ windowId: 7, layoutId: old.id }]) },
+      session: {
+        [ALIVE_KEY]: true,
+        [LATE_KEY]: { until: epoch + 4000, candidates: [], matched: [] },
+        'vc:late-timeouts': { until: epoch + 4000, windows: [7] },
+      },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(4500);
+    expect(pins.setups().map(({ id }) => id)).toContain(old.id);
+  });
+
+  it('preserves an unrelated saved layout when only the timeout-key read rejects', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const saved = layout(1, [item('staple', shared, 70)], { name: 'Saved' });
+    const t = setup({
+      windows: { 7: tabs(7, []) },
+      local: { [LAYOUTS_KEY]: stored([saved], [{ windowId: 7, layoutId: saved.id }]) },
+      session: { [ALIVE_KEY]: true },
+    });
+    const read = t.session.get;
+    vi.spyOn(t.session, 'get').mockImplementation(async (key) => {
+      if (key === 'vc:late-timeouts') throw new Error('timeout read');
+      return read(key);
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(500);
+    const loadedId = pins.layoutOf(7).id;
+    await pins.mutate(7, (l) => ({ ...l, name: 'Saved rename' }));
+    await vi.advanceTimersByTimeAsync(500);
+    expect({
+      loadedId,
+      nameOnDisk: disk(t).layouts.find((l) => l.id === saved.id)?.name,
+    }).toEqual({ loadedId: saved.id, nameOnDisk: 'Saved rename' });
+  });
 });

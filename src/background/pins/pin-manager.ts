@@ -169,6 +169,8 @@ export class PinManager {
   /** Timed-out windows a wake found no sign of; unbound if that lasts until the grace ends. */
   private readonly lateUnseen = new Set<number>();
   private savedLateTimeouts = '';
+  /** Timed-out windows a wake already knows of, from the saved marker or a saved binding. */
+  private durableTimeouts = new Set<number>();
   /** Late windows already matched (or found unmatched); they are reconciled normally. */
   private readonly lateDone = new Set<number>();
   private lateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -224,7 +226,8 @@ export class PinManager {
       session.get(ALIVE_KEY),
       session.get(MOVING_KEY),
       session.get(LATE_KEY),
-      session.get(LATE_TIMEOUTS_KEY),
+      // Unreadable, it counts as missing: resumeLate then treats plain bindings as timeouts.
+      session.get(LATE_TIMEOUTS_KEY).catch(() => ({})),
     ]);
   }
 
@@ -273,6 +276,13 @@ export class PinManager {
         }
         this.unbind(w, false);
         this.restartMatched.delete(w);
+      }
+      // Nothing else expires the grace if no window arrives.
+      if (this.lateUnseen.size > 0) {
+        setTimeout(
+          () => void this.exclusive(() => this.inLateRestore()),
+          Math.max(0, this.lateUntil - this.now()),
+        );
       }
       const moving = mv[MOVING_KEY];
       if (Array.isArray(moving)) {
@@ -498,6 +508,7 @@ export class PinManager {
       }
       this.markDirty(true);
     }
+    this.durableTimeouts = new Set(this.lateTimedOut);
   }
 
   private lateBlocker(windowId: number): boolean {
@@ -1585,8 +1596,19 @@ export class PinManager {
           try {
             await this.deps.storage.session.set({ [LATE_TIMEOUTS_KEY]: timeouts });
             this.savedLateTimeouts = timeoutKey;
+            this.durableTimeouts = new Set(timeouts.windows);
           } catch (err) {
             console.warn('[vc] saving late-restore timeouts failed', err);
+            // A wake would not see these windows timed out, so their bindings wait for the marker
+            // and the window competes again instead; its layout is still saved, as a setup.
+            const unknown = timeouts.windows.filter((w) => !this.durableTimeouts.has(w));
+            if (local && unknown.length) {
+              data.local = {
+                ...data.local,
+                bindings: data.local.bindings.filter((b) => !unknown.includes(b.windowId)),
+              };
+              this.dirty.local = true;
+            }
           }
         }
         if (local) await this.deps.storage.local.set({ [LAYOUTS_KEY]: data.local });

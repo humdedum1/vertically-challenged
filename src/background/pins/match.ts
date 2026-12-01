@@ -98,6 +98,8 @@ export function matchLayouts(
   }[] = [];
   const urlCandidates: typeof candidates = [];
   const copiedCandidates: typeof candidates = [];
+  // Windows that qualify only with their copied pins counted: rivals that never win.
+  const copiedRivals: typeof candidates = [];
   const distinctiveWindows = new Set<number>();
   const distinctiveLayouts = new Set<string>();
   const pinnedUrls = open.map((w) => ({
@@ -130,6 +132,12 @@ export function matchLayouts(
         (copied.size === 0 || overlap >= 2) &&
         overlap > Math.max(saved.size, live.size) / 2;
       if (majority && copied.size > 0) copiedCandidates.push(c);
+      else if (layout.name && copied.size > 0) {
+        const all = new Set(layout.tabUrls?.map(normalise));
+        const open = new Set(w.urls?.slice(0, MAX_ITEMS).map(normalise));
+        const hits = [...open].filter((url) => all.has(url)).length;
+        if (hits > Math.max(all.size, open.size) / 2) copiedRivals.push(c);
+      }
       if (bind.size > 0 && bind.size >= need) {
         candidates.push(c);
         if ([...bind.values()].some((id) => distinctivePins.has(id))) {
@@ -155,7 +163,7 @@ export function matchLayouts(
     c.matched.filter((url) => !other.copied.has(url)).length -
     other.matched.filter((url) => !c.copied.has(url)).length;
   // Both URL passes weigh the same contenders, so neither reserves a setup the other ties or beats.
-  const urlRivals = [...copiedCandidates, ...urlCandidates];
+  const urlRivals = [...copiedCandidates, ...urlCandidates, ...copiedRivals];
   // Identical evidence cannot identify a window safely; never choose a name by id or recency.
   const rivalled = (c: (typeof candidates)[number]) =>
     urlRivals.some(

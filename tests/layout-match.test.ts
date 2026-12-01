@@ -491,3 +491,30 @@ describe('PR 48 round 5: URLs that are pinned in other windows', () => {
     expect(ids(l, [w, also])).toEqual([7]);
   });
 });
+
+it.each([
+  [1, 0],
+  [2, 2],
+])('leaves identical ordinary evidence ambiguous (%i matches and %i extras)', (matches, extras) => {
+  const urls = (label: string, count: number) =>
+    Array.from({ length: count }, (_, i) => `https://fixture.test/${label}-${i}`);
+  const shared = 'https://shared.test/';
+  const docs = urls('match', matches);
+  const live = [shared, ...docs, ...urls('extra', extras)];
+  const saved = { ...emptyLayout(false), name: 'Work', tabUrls: [shared, ...docs] };
+  const copier = {
+    windowId: 7,
+    incognito: false,
+    urls: live,
+    pinned: [{ id: 70, url: shared, title: 'Shared' }],
+  };
+  const pinless = { windowId: 8, incognito: false, urls: live, pinned: [] };
+  const witness = {
+    ...copier,
+    windowId: 9,
+    urls: [shared],
+    pinned: [{ id: 90, url: shared, title: 'Shared' }],
+  };
+  const actual = matchLayouts([saved], [copier, pinless], [copier, pinless, witness]);
+  expect([...actual.keys()]).toEqual([]);
+});

@@ -39,4 +39,5 @@ skills-lock.json
 
 # Local Impeccable state; shared config stays visible
 .impeccable/config.local.json
-.impeccable/live/sessions/
+.impeccable/live/*
+!.impeccable/live/config.json

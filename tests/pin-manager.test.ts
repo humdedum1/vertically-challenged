@@ -2290,13 +2290,11 @@ describe('round 5 review cases', () => {
       t.setWindows(win(2, 7, 8));
       await pins.afterFlush([7, 8]);
       const write = t.session.set;
-      const marker = t.session.data.get('vc:late-timeouts') as
-        | { until: number; windows: number[] }
-        | undefined;
-      if (marker) expect(marker.windows).toEqual([]);
+      const marker = t.session.data.get('vc:late-timeouts') as { until: number; windows: number[] };
+      expect(marker).toEqual({ until: expect.any(Number), windows: [] });
       let rejections = 0;
       vi.spyOn(t.session, 'set').mockImplementation(async (items) => {
-        if (marker && 'vc:late-timeouts' in items && rejections === 0) {
+        if ('vc:late-timeouts' in items && rejections === 0) {
           expect(items['vc:late-timeouts']).toEqual({ until: marker.until, windows: [7] });
           rejections += 1;
           throw new Error('marker update rejected');
@@ -2307,10 +2305,8 @@ describe('round 5 review cases', () => {
       await pins.afterFlush([7]);
       await vi.advanceTimersByTimeAsync(300);
       const before = disk(t).bindings;
-      if (marker) {
-        expect(rejections).toBe(1);
-        expect(t.session.data.get('vc:late-timeouts')).toEqual(marker);
-      }
+      expect(rejections).toBe(1);
+      expect(t.session.data.get('vc:late-timeouts')).toEqual(marker);
       expect(before.some(({ layoutId }) => layoutId === saved.id)).toBe(false);
       const at = Date.now();
       vi.clearAllTimers();
@@ -2371,3 +2367,44 @@ describe('round 5 review cases', () => {
     }).toEqual({ loadedId: saved.id, nameOnDisk: 'Saved rename' });
   });
 });
+
+it.each([false, true])(
+  'never hands a setup to a window that ties a timed-out window (distinctive pin %s)',
+  async (pin) => {
+    vi.setSystemTime(1_000_000);
+    const shared = 'https://shared.test/';
+    const distinct = 'https://distinct.test/';
+    const docs = ['https://docs.test/a', 'https://docs.test/b'];
+    const wanted = layout(1, [], { name: 'Wanted', tabUrls: docs });
+    const other = layout(2, [item('distinct', distinct)]);
+    const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([wanted, other]) } });
+    const win = (...ids: number[]) => ids.map((id) => ({ id, focused: false, incognito: false }));
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(500);
+    // Window 7 matches nothing at its deadline, so it times out.
+    t.setWindows(win(2, 7));
+    t.resync(7, [pinned(70, 7, shared), tab(71, { windowId: 7, url: docs[0] })]);
+    await pins.afterFlush([7]);
+    vi.setSystemTime(Date.now() + 6000);
+    await pins.afterFlush([7]);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(pins.layoutOf(7).name).toBe(null);
+    // Then a distinctive pin arrives in 7, and window 8 shows the same ordinary evidence.
+    t.resync(7, [
+      pinned(70, 7, shared),
+      ...(pin ? [pinned(72, 7, distinct)] : []),
+      ...docs.map((url, i) => tab(73 + i, { windowId: 7, url })),
+    ]);
+    await pins.afterFlush([7]);
+    t.setWindows(win(2, 7, 8));
+    t.resync(8, [
+      pinned(80, 8, shared),
+      ...docs.map((url, i) => tab(81 + i, { windowId: 8, url })),
+    ]);
+    await pins.afterFlush([8]);
+    await vi.advanceTimersByTimeAsync(8000);
+    expect([7, 8].map((w) => pins.layoutOf(w).name)).toEqual([null, null]);
+    expect(pins.setups().map(({ id }) => id)).toContain(wanted.id);
+  },
+);

@@ -80,12 +80,14 @@ interface MatchWindow {
  * strict majority overlaps. Ambiguous named windows stay unmatched.
  * Pinned tabs that another of the `open` windows also has cannot tell windows apart, so
  * saved URLs are compared without them. Two or more matching URLs can take priority
- * unless qualifying pinned evidence distinguishes the window or the layout.
+ * unless that assignment's own pinned evidence, or the layout's, is distinctive.
+ * `blockers` compete and keep the setups they would win, but never receive one.
  */
 export function matchLayouts(
   layouts: readonly WindowLayout[],
   windows: readonly MatchWindow[],
   open: readonly MatchWindow[] = windows,
+  blockers: ReadonlySet<number> = new Set(),
 ): Map<number, Match> {
   const flat = new Map(layouts.map((l) => [l.id, flattenItems(l)]));
   const candidates: {
@@ -95,12 +97,12 @@ export function matchLayouts(
     copied: ReadonlySet<string>;
     matched: readonly string[];
     overlap: number;
+    distinctive: boolean;
   }[] = [];
   const urlCandidates: typeof candidates = [];
   const copiedCandidates: typeof candidates = [];
   // Windows that qualify only with their copied pins counted: rivals that never win.
   const copiedRivals: typeof candidates = [];
-  const distinctiveWindows = new Set<number>();
   const distinctiveLayouts = new Set<string>();
   const pinnedUrls = open.map((w) => ({
     ...w,
@@ -126,7 +128,9 @@ export function matchLayouts(
       const live = own(w.urls?.slice(0, MAX_ITEMS));
       const matched = [...live].filter((url) => saved.has(url));
       const overlap = matched.length;
-      const c = { windowId: w.windowId, layout, bind, copied, matched, overlap };
+      // Per assignment: another setup's distinctive pin says nothing about this one.
+      const distinctive = [...bind.values()].some((id) => distinctivePins.has(id));
+      const c = { windowId: w.windowId, layout, bind, copied, matched, overlap, distinctive };
       const majority =
         layout.name &&
         (copied.size === 0 || overlap >= 2) &&
@@ -140,10 +144,7 @@ export function matchLayouts(
       }
       if (bind.size > 0 && bind.size >= need) {
         candidates.push(c);
-        if ([...bind.values()].some((id) => distinctivePins.has(id))) {
-          distinctiveWindows.add(w.windowId);
-          distinctiveLayouts.add(layout.id);
-        }
+        if (distinctive) distinctiveLayouts.add(layout.id);
       } else if (majority) urlCandidates.push(c);
     }
   }
@@ -159,6 +160,10 @@ export function matchLayouts(
   const taken = new Set<string>();
   // Compared without either window's copied pins, so a window that pins a URL scores like one
   // that only has it open.
+  const assign = (c: (typeof candidates)[number]) => {
+    if (!blockers.has(c.windowId)) out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
+    taken.add(c.layout.id);
+  };
   const lead = (c: (typeof candidates)[number], other: (typeof candidates)[number]) =>
     c.matched.filter((url) => !other.copied.has(url)).length -
     other.matched.filter((url) => !c.copied.has(url)).length;
@@ -174,14 +179,13 @@ export function matchLayouts(
         lead(c, other) <= 0,
     );
   const copiedOnly = (c: (typeof candidates)[number]) =>
-    !distinctiveWindows.has(c.windowId) && !distinctiveLayouts.has(c.layout.id);
+    !c.distinctive && !distinctiveLayouts.has(c.layout.id);
   const matchUrls = (from: typeof candidates) => {
     const available = from.filter((c) => !out.has(c.windowId) && !taken.has(c.layout.id));
     available.sort((a, b) => b.overlap - a.overlap);
     for (const c of available) {
       if (out.has(c.windowId) || taken.has(c.layout.id) || rivalled(c)) continue;
-      out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
-      taken.add(c.layout.id);
+      assign(c);
     }
   };
   const copiedFirst = copiedCandidates.filter(copiedOnly);
@@ -205,8 +209,7 @@ export function matchLayouts(
       )
     )
       continue;
-    out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
-    taken.add(c.layout.id);
+    assign(c);
   }
   // A rival that took a distinctive setup no longer ties the copied URL match it blocked.
   matchUrls([...copiedFirst, ...urlCandidates]);

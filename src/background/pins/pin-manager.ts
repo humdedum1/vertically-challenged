@@ -603,9 +603,12 @@ export class PinManager {
       if (!w?.urls.length || w.urls.includes('')) return new Map();
       windows.push(w);
     }
-    const matches = matchLayouts(this.lateCandidateLayouts(), windows, [...open.values()]);
-    for (const windowId of this.lateTimedOut) matches.delete(windowId);
-    return matches;
+    return matchLayouts(
+      this.lateCandidateLayouts(),
+      windows,
+      [...open.values()],
+      this.lateTimedOut,
+    );
   }
 
   /** Scores all waiting windows together, then reconciles the windows that are due. */

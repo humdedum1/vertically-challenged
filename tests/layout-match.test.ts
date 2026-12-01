@@ -518,3 +518,24 @@ it.each([
   const actual = matchLayouts([saved], [copier, pinless], [copier, pinless, witness]);
   expect([...actual.keys()]).toEqual([]);
 });
+
+it('does not let another setup with a distinctive pin hand a named window to copied pins', () => {
+  const [p, q, r, d] = [
+    'https://p.test/',
+    'https://q.test/',
+    'https://r.test/',
+    'https://d.test/',
+  ] as const;
+  const docs = ['https://docs.test/a', 'https://docs.test/b'];
+  const work = layout('Work', [], { name: 'Work', tabUrls: docs });
+  const copies = layout('Copies', [item(p), item(q), item(r)]);
+  const other = layout('Other', [item(p), item(d)]);
+  const w1 = { ...win(1, tabs(p, q, r, d)), urls: [p, q, r, d, ...docs] };
+  const w2 = { ...win(2, tabs(p, q, r)), urls: [p, q, r] };
+  for (const layouts of [
+    [work, copies],
+    [work, copies, other],
+  ]) {
+    expect(matchLayouts(layouts, [w1], [w1, w2]).get(1)?.layoutId).toBe('Work');
+  }
+});

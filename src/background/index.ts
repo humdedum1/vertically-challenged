@@ -216,7 +216,14 @@ export function startBackground(): void {
   /** Set by the "focus search" shortcut when the panel isn't connected yet. */
   const pendingFocus = new Set<number>();
 
-  async function queryWindow(windowId: number): Promise<TabInfo[]> {
+  /** Window ids are never reused; reading a closed window may fail for good. */
+  const closedWindows = new Set<number>();
+  /** Timed re-reads of windows whose last query failed; `waiting` while a timer runs. */
+  const queryRetries = new Map<number, { tries: number; waiting: boolean }>();
+  const MAX_QUERY_RETRIES = 4;
+
+  /** The window's tabs, or null when they couldn't be read. */
+  async function queryWindow(windowId: number): Promise<TabInfo[] | null> {
     try {
       const tabs = await browser.tabs.query({ windowId });
       return tabs
@@ -224,9 +231,25 @@ export function startBackground(): void {
         .map(toTabInfo)
         .filter((t): t is TabInfo => t !== null);
     } catch {
-      // Window closed between the event and the query.
-      return [];
+      // Window closed between the event and the query, or a read that has to be repeated.
+      return closedWindows.has(windowId) ? [] : null;
     }
+  }
+
+  /** Any later flush reads the window too; the timers only cover a quiet browser. */
+  function retryQuery(windowId: number): void {
+    pending.resync.add(windowId);
+    const retry = queryRetries.get(windowId) ?? { tries: 0, waiting: false };
+    queryRetries.set(windowId, retry);
+    if (retry.waiting || retry.tries >= MAX_QUERY_RETRIES) return;
+    retry.waiting = true;
+    setTimeout(
+      () => {
+        retry.waiting = false;
+        batcher.schedule();
+      },
+      250 * 2 ** retry.tries++,
+    );
   }
 
   async function queryGroups(windowId: number): Promise<GroupInfo[]> {
@@ -300,7 +323,18 @@ export function startBackground(): void {
     queryingChanges = changes;
     try {
       await Promise.all([
-        ...[...changes.resync].map(async (w) => resynced.set(w, await queryWindow(w))),
+        ...[...changes.resync].map(async (w) => {
+          const tabs = await queryWindow(w);
+          if (tabs) {
+            resynced.set(w, tabs);
+            queryRetries.delete(w);
+            return;
+          }
+          // Not a sign that its tabs are gone. The next read still has to know these events.
+          retryQuery(w);
+          for (const id of changes.arrivals) pending.arrivals.add(id);
+          for (const id of changes.removed) pending.removed.add(id);
+        }),
         ...[...changes.groupWindows].map(async (w) => groups.set(w, await queryGroups(w))),
       ]);
     } finally {
@@ -323,13 +357,16 @@ export function startBackground(): void {
     }
     const tailOrders = new Map<number, Set<number>>();
     for (const [chain, expected] of replacementChecks) {
-      if (!resynced.has(expected.windowId)) continue;
       let order = tailOrders.get(expected.windowId);
       if (!order) {
         order = new Set(store.order(expected.windowId));
         tailOrders.set(expected.windowId, order);
       }
-      if (order.has(expected.id)) finishReplacement(chain, expected);
+      if (resynced.has(expected.windowId) && order.has(expected.id))
+        finishReplacement(chain, expected);
+      // Unread, or not listed yet: the window's next resync decides, until the chain expires.
+      else if (currentTail(chain, expected.id) && !pendingReplacementChecks.has(chain))
+        pendingReplacementChecks.set(chain, expected);
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
     await pins.afterFlush(
@@ -734,6 +771,7 @@ export function startBackground(): void {
     onChange: () => publisher.schedule(),
   });
   browser.windows.onRemoved.addListener((id) => {
+    closedWindows.add(id);
     pins.onWindowRemoved(id);
     display.windowRemoved(id);
   });

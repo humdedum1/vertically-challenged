@@ -926,3 +926,263 @@ it('keeps processing pin order while an unrelated unpinned tab is replaced', asy
   await advance(1);
   expect(api.tabs.move).toHaveBeenCalled();
 });
+
+const threeRows = [
+  ['i10', 10],
+  ['i11', 11],
+  ['i12', 12],
+];
+
+it('keeps saved rows when a window query fails without any replacement', async () => {
+  const w = await reviewFixture();
+  w.attach([tab(10), tab(11, 1), tab(12, 2)]);
+  api.tabs.query.mockRejectedValueOnce(new Error('query failed'));
+  await advance(30);
+  expect.soft(w.rows()).toEqual(threeRows);
+  await advance(REPLACEMENT_TIMEOUT_MS);
+  expect(w.rows()).toEqual(threeRows);
+  // The retry, not another event, delivered the attached tab.
+  expect(
+    w
+      .messages()
+      .some((m) => m.type === 'patch' && m.patch.upserts?.some((t: { id: number }) => t.id === 99)),
+  ).toBe(true);
+});
+
+it('retries a failed window query until the pending replacement check can run', async () => {
+  const w = await reviewFixture();
+  api.tabs.get.mockResolvedValueOnce(tab(20));
+  api.tabs.query
+    .mockResolvedValue([tab(20), tab(11, 1), tab(12, 2)])
+    .mockRejectedValueOnce(new Error('query failed'))
+    .mockRejectedValueOnce(new Error('query failed'));
+  w.replace(20, 10);
+  await advance(REPLACEMENT_TIMEOUT_MS + 300);
+  expect(w.rows()).toEqual([
+    ['i10', 20],
+    ['i11', 11],
+    ['i12', 12],
+  ]);
+});
+
+it('keeps the replacement check when the retry still reads the pre-replacement window', async () => {
+  const w = await reviewFixture();
+  api.tabs.get.mockResolvedValueOnce(tab(20));
+  // Then every read lists the replaced id until the attach below.
+  api.tabs.query.mockRejectedValueOnce(new Error('query failed'));
+  w.replace(20, 10);
+  await advance();
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance(REPLACEMENT_TIMEOUT_MS + 300);
+  expect(w.rows()).toEqual([
+    ['i10', 20],
+    ['i11', 11],
+    ['i12', 12],
+  ]);
+});
+
+it('bounds query retries and reads the window again on the next event', async () => {
+  const w = await reviewFixture();
+  const good = [tab(10), tab(11, 1), tab(12, 2)];
+  w.attach(good);
+  api.tabs.query.mockClear().mockRejectedValue(new Error('query failed'));
+  await advance(60_000);
+  expect(api.tabs.query.mock.calls.length).toBeGreaterThan(1);
+  expect(api.tabs.query.mock.calls.length).toBeLessThanOrEqual(6);
+  expect(w.rows()).toEqual(threeRows);
+
+  api.tabs.query.mockResolvedValue([tab(11), tab(10, 1), tab(12, 2)]);
+  w.emit(api.tabGroups.onUpdated, { windowId: 1 });
+  await advance();
+  expect(w.rows()).toEqual([
+    ['i11', 11],
+    ['i10', 10],
+    ['i12', 12],
+  ]);
+});
+
+it('does not let an event burst use up the timed query retries', async () => {
+  const w = await reviewFixture();
+  w.attach([tab(10), tab(11, 1), tab(12, 2)]);
+  api.tabs.query.mockClear();
+  for (let i = 0; i < 8; i++) api.tabs.query.mockRejectedValueOnce(new Error('query failed'));
+  for (let i = 0; i < 8; i++) {
+    w.emit(api.tabGroups.onUpdated, { windowId: 1 });
+    await advance(20);
+  }
+  expect(api.tabs.query).toHaveBeenCalledTimes(8);
+  await advance(1000);
+  expect(api.tabs.query.mock.calls.length).toBeGreaterThan(8);
+  expect(w.rows()).toEqual(threeRows);
+});
+
+it('still treats a successful empty query as an empty window', async () => {
+  const w = await reviewFixture();
+  api.tabs.query.mockClear().mockResolvedValue([]);
+  w.emit(api.tabs.onAttached, 99, { newWindowId: 1 });
+  await advance(REPLACEMENT_TIMEOUT_MS);
+  expect(w.rows()).toEqual(threeRows.map(([id]) => [id, null]));
+  expect(api.tabs.query).toHaveBeenCalledTimes(1);
+});
+
+it('treats a failed query as empty once its window is known to be closed', async () => {
+  const w = await reviewFixture();
+  api.tabs.query.mockClear().mockRejectedValue(new Error('No window with id 1'));
+  for (const [listener] of api.windows.onRemoved.addListener.mock.calls) listener(1);
+  w.emit(api.tabs.onAttached, 99, { newWindowId: 1 });
+  await advance(60_000);
+  expect(api.tabs.query).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a native arrival’s provenance across a failed query', async () => {
+  const w = await reviewFixture();
+  // The query is the first to show 20 pinned, but Chrome attached it natively.
+  api.tabs.query
+    .mockResolvedValue([tab(20), tab(11, 1), tab(12, 2)])
+    .mockRejectedValueOnce(new Error('query failed'));
+  w.emit(api.tabs.onAttached, 20, { newWindowId: 1 });
+  await advance();
+  await advance();
+  const native = w.rows().find((r) => r[1] === 20)?.[0];
+  expect(native).toEqual(expect.any(String));
+  api.tabs.get.mockResolvedValueOnce(tab(20));
+  w.replace(20, 10);
+  await advance();
+  expect(w.rows()).toContainEqual(['i10', null]);
+  expect(w.rows()).toContainEqual([native, 20]);
+});
+
+const pin99 = { ...tab(99, 3), url: 'https://attached.test/' };
+
+it.each(['during the hold', 'after release'])(
+  'keeps a tab pinned into position during a hold when Chrome pins it %s',
+  async (arrival) => {
+    Object.assign(api.tabs, { update: vi.fn(async () => {}) });
+    const w = await reviewFixture();
+    const final = Promise.withResolvers<ReturnType<typeof tab>>();
+    api.tabs.get.mockReturnValueOnce(final.promise);
+    w.replace(20, 10);
+    w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+    await advance();
+    await w.send({
+      type: 'pinTabs',
+      tabIds: [99],
+      windowId: 1,
+      dest: { zone: 'pinned', folderId, index: 0 },
+    });
+    const arrive = async () => {
+      api.tabs.query.mockResolvedValue([tab(20), tab(11, 1), tab(12, 2), pin99]);
+      w.emit(api.tabs.onUpdated, 99, { pinned: true }, pin99);
+      await advance();
+    };
+    if (arrival === 'during the hold') await arrive();
+    expect(api.tabs.move).not.toHaveBeenCalled();
+    final.resolve(tab(20));
+    await advance();
+    if (arrival === 'after release') await arrive();
+    expect(w.rows()).toEqual([
+      [expect.any(String), 99],
+      ['i10', 20],
+      ['i11', 11],
+      ['i12', 12],
+    ]);
+    const strip = [20, 11, 12, 99];
+    for (const [id, { index }] of api.tabs.move.mock.calls as unknown as [
+      number,
+      { index: number },
+    ][]) {
+      strip.splice(strip.indexOf(id), 1);
+      strip.splice(index, 0, id);
+    }
+    expect(strip).toEqual([99, 20, 11, 12]);
+  },
+);
+
+it('keeps a saved row’s position when it is reopened during a hold', async () => {
+  Object.assign(api.tabs, { create: vi.fn(async () => ({ id: 99 })) });
+  const w = await reviewFixture({ dormantUrl: pin99.url });
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(90),
+    dest: { zone: 'pinned', folderId, index: 1 },
+  });
+  const final = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(final.promise);
+  w.replace(20, 10);
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  await w.send({ type: 'pinOpen', windowId: 1, itemId: itemId(90) });
+  w.emit(api.tabs.onCreated, pin99);
+  api.tabs.query.mockResolvedValue([tab(20), tab(11, 1), tab(12, 2), pin99]);
+  w.emit(api.tabs.onAttached, 98, { newWindowId: 1 });
+  await advance();
+  final.resolve(tab(20));
+  await advance();
+  expect(w.rows()).toEqual([
+    ['i10', 20],
+    ['i90', 99],
+    ['i11', 11],
+    ['i12', 12],
+  ]);
+});
+
+it('follows Chrome order after a panel pin that only appends during a hold', async () => {
+  Object.assign(api.tabs, { update: vi.fn(async () => {}) });
+  const w = await reviewFixture();
+  const final = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(final.promise);
+  w.replace(20, 10);
+  w.attach([tab(20), tab(12, 1), tab(11, 2)]);
+  await advance();
+  await w.send({
+    type: 'pinTabs',
+    tabIds: [99],
+    windowId: 1,
+    dest: { zone: 'pinned', folderId: null, index: 1 },
+  });
+  api.tabs.query.mockResolvedValue([tab(20), tab(12, 1), tab(11, 2), pin99]);
+  w.emit(api.tabs.onUpdated, 99, { pinned: true }, pin99);
+  await advance();
+  final.resolve(tab(20));
+  await advance();
+  expect(w.rows()).toEqual([
+    ['i10', 20],
+    ['i12', 12],
+    ['i11', 11],
+    [expect.any(String), 99],
+  ]);
+  expect(api.tabs.move).not.toHaveBeenCalled();
+});
+
+it('accepts a native reorder after a pin placed during a hold arrives where it belongs', async () => {
+  Object.assign(api.tabs, { update: vi.fn(async () => {}) });
+  const w = await reviewFixture();
+  const final = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(final.promise);
+  w.replace(20, 10);
+  w.attach([tab(20), tab(11, 1), tab(12, 2)]);
+  await advance();
+  await w.send({
+    type: 'pinTabs',
+    tabIds: [99],
+    windowId: 1,
+    dest: { zone: 'pinned', folderId, index: 0 },
+  });
+  final.resolve(tab(20));
+  await advance();
+  const arrived = [{ ...pin99, index: 0 }, tab(20, 1), tab(11, 2), tab(12, 3)];
+  api.tabs.query.mockResolvedValue(arrived);
+  w.emit(api.tabs.onUpdated, 99, { pinned: true }, arrived[0]);
+  await advance();
+  api.tabs.query.mockResolvedValue([arrived[0], tab(20, 1), tab(12, 2), tab(11, 3)]);
+  w.emit(api.tabs.onMoved, 12, { windowId: 1, fromIndex: 3, toIndex: 2 });
+  await advance();
+  expect(w.rows()).toEqual([
+    [expect.any(String), 99],
+    ['i10', 20],
+    ['i12', 12],
+    ['i11', 11],
+  ]);
+});

@@ -210,6 +210,8 @@ export class PinManager {
     number,
     { scope: PinScope; layoutId: string; itemId: string; until: number }
   >();
+  /** Pinned tabs first seen by a window query, until a row adopts them; tab id → expiry. */
+  private readonly queryPins = new Map<number, number>();
   private readonly heldOrder = new Map<number, { layoutId: string; incognito: boolean }>();
 
   constructor(private readonly deps: PinManagerDeps) {
@@ -724,16 +726,24 @@ export class PinManager {
   afterFlush(windowIds: Iterable<number>, queryOnly?: (tabId: number) => boolean): Promise<void> {
     const ids = [...new Set(windowIds)];
     const seq = ++this.seq;
+    const now = this.now();
+    for (const [id, until] of this.queryPins) if (now >= until) this.queryPins.delete(id);
+    // Before queueing: an earlier queued pass already reconciles the store this flush wrote.
+    for (const w of queryOnly ? ids : []) {
+      for (const t of this.deps.store.snapshot(w).tabs)
+        if (t.pinned && queryOnly?.(t.id)) this.queryPins.set(t.id, now + REPLACEMENT_TIMEOUT_MS);
+    }
     return this.exclusive(() => {
       const now = this.now();
       for (const [id, adoption] of this.queryAdoptions) {
         if (now >= adoption.until) this.queryAdoptions.delete(id);
       }
-      this.publish(this.pass(ids, seq, null, queryOnly));
+      this.publish(this.pass(ids, seq, null));
     });
   }
 
   keepAdoptedPin(tabId: number): void {
+    this.queryPins.delete(tabId);
     this.queryAdoptions.delete(tabId);
   }
 
@@ -951,11 +961,15 @@ export class PinManager {
       if (loss) activeRows.add(loss.itemId);
     }
     const afterItems = flattenItems(after)
-      .filter((item) => activeRows.has(item.id))
+      .filter((item) => activeRows.has(item.id) || item.tabId !== null)
       .map((i) => i.id);
-    const beforeItems = flattenItems(before)
-      .map((item) => item.id)
-      .filter((id) => afterItems.includes(id));
+    // Chrome adds new pins last, so a new live row anywhere else is the panel's order.
+    const beforeItems = [
+      ...flattenItems(before)
+        .map((item) => item.id)
+        .filter((id) => activeRows.has(id)),
+      ...afterItems.filter((id) => !activeRows.has(id)),
+    ].filter((id) => afterItems.includes(id));
     if (beforeItems.some((id, index) => id !== afterItems[index]))
       this.heldOrder.set(windowId, { layoutId: before.id, incognito: before.incognito });
   }
@@ -1320,12 +1334,7 @@ export class PinManager {
    * One reconcile pass. Returns the windows whose layout changed. `own` is a window whose
    * layout was just edited: the edit is the intent, so its Chrome order is not adopted.
    */
-  private pass(
-    ids: readonly number[],
-    seq: number,
-    own: number | null,
-    queryOnly?: (tabId: number) => boolean,
-  ): Set<number> {
+  private pass(ids: readonly number[], seq: number, own: number | null): Set<number> {
     if (this.pendingMatch) {
       if (!this.tryMatch()) return new Set();
       // Nothing was reconciled while matching waited.
@@ -1339,7 +1348,7 @@ export class PinManager {
       const n = (passes.get(w) ?? 0) + 1;
       if (n > MAX_PASSES) continue;
       passes.set(w, n);
-      const r = this.reconcileOne(w, w === own, seq, queryOnly);
+      const r = this.reconcileOne(w, w === own, seq);
       if (r) {
         if (r.changed) changed.add(w);
         // Fallback for transfers the pre-pass missed.
@@ -1359,12 +1368,7 @@ export class PinManager {
    * that first sees our moves still doesn't adopt them; new moves wait until no batch is
    * outstanding, because planning against a half-applied order would repeat them.
    */
-  private reconcileOne(
-    windowId: number,
-    own: boolean,
-    seq: number,
-    queryOnly?: (tabId: number) => boolean,
-  ): ReconcileResult | null {
+  private reconcileOne(windowId: number, own: boolean, seq: number): ReconcileResult | null {
     const moving = (this.inFlight.get(windowId) ?? 0) > 0;
     this.ackSettled(windowId, seq);
     if (this.closed.has(windowId)) return null;
@@ -1436,7 +1440,7 @@ export class PinManager {
       this.layouts.set(layout.id, r.layout);
     }
     for (const item of r.adopted) {
-      if (item.tabId === null || !queryOnly?.(item.tabId)) continue;
+      if (item.tabId === null || !this.queryPins.delete(item.tabId)) continue;
       if (sameScope(this.releasedReplacements.get(item.tabId), scope)) continue;
       this.queryAdoptions.set(item.tabId, {
         scope,
@@ -1449,7 +1453,9 @@ export class PinManager {
     if (!holdOrder) {
       if (r.moves.length === 0) this.retries.delete(windowId);
       else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
-      if (edited && !stale && !moving && !settling) this.heldOrder.delete(windowId);
+      // Once nothing is arriving, this pass placed the last pin; Chrome's order counts again.
+      const arriving = [...this.pending.values()].some((p) => p.windowId === windowId);
+      if (edited && !stale && !moving && !arriving) this.heldOrder.delete(windowId);
     }
     if (resumed) void this.writeMoving();
     return flipped || late || urlsChanged ? { ...r, changed: true } : r;

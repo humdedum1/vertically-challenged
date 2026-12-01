@@ -1407,6 +1407,65 @@ describe('PinManager when Chrome replaces a tab id', () => {
     expect(rows(pins.layoutOf(2))).toEqual(targetRows);
     expect(targetRows).toContainEqual([expect.any(String), 20]);
   });
+
+  it.each(['nothing', 'edit', 'same-window openItem', 'other-window openItem', 'native arrival'])(
+    'keeps query provenance when the pass queued before its flush is %s',
+    async (earlier) => {
+      const saved = layout(1, [
+        item('i10', duplicateUrl, 10),
+        item('i11', duplicateUrl, 11),
+        item('idorm', 'https://c.com/'),
+      ]);
+      const other = layout(2, [item('ix', 'https://x.com/', 30), item('iy', 'https://y.com/')]);
+      const t = setup({
+        windows: {
+          1: [duplicateTab(10), duplicateTab(11)],
+          2: [pinned(30, 2, 'https://x.com/')],
+        },
+        local: {
+          [LAYOUTS_KEY]: stored(
+            [saved, other],
+            [
+              { windowId: 1, layoutId: ID(1) },
+              { windowId: 2, layoutId: ID(2) },
+            ],
+          ),
+        },
+        session: { [ALIVE_KEY]: true },
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      const gate = Promise.withResolvers<{ id: number }>();
+      t.deps.tabsApi.create = () => gate.promise;
+      const same = earlier === 'same-window openItem';
+      const opening = pins.openItem(same ? 1 : 2, same ? 'idorm' : 'iy');
+      await vi.advanceTimersByTimeAsync(0);
+      const edits: Promise<void>[] = [];
+      const edit = () => edits.push(pins.mutate(1, (l) => ({ ...l, name: 'Renamed' })));
+      if (earlier === 'edit' || earlier === 'native arrival') edit();
+      t.resync(1, [duplicateTab(20), duplicateTab(11)]);
+      const flushed = pins.afterFlush([1], (id) => id === 20);
+      if (earlier === 'native arrival') pins.keepAdoptedPin(20);
+      gate.resolve({ id: 999 });
+      await Promise.all([opening, flushed, ...edits]);
+      pins.onReplaced(duplicateTab(20), 10);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const result = rows(pins.layoutOf(1));
+      if (earlier === 'native arrival') {
+        // The user's own pin keeps its row; the unverified original stays dormant.
+        expect(result).toContainEqual(['i10', null]);
+        expect(result).toContainEqual([expect.any(String), 20]);
+      } else {
+        expect(result.slice(0, 2)).toEqual([
+          ['i10', 20],
+          ['i11', 11],
+        ]);
+      }
+      expect(result.filter(([, id]) => id === 20)).toHaveLength(1);
+    },
+  );
 });
 
 describe('PinManager final review fixes', () => {

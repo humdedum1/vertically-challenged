@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { matchLayouts } from '../src/background/pins/match';
-import type { PinItem, WindowLayout } from '../src/shared/layout';
+import { emptyLayout, type PinItem, type WindowLayout } from '../src/shared/layout';
 
 let n = 0;
 const item = (url: string, over: Partial<PinItem> = {}): PinItem => ({
@@ -356,4 +356,28 @@ describe('pinned tabs copied into every window', () => {
       ids(matchLayouts(layouts, [open(1, home, true)], [open(1, home, true), open(2, work)])),
     ).toEqual({});
   });
+});
+
+it.each([false, true])('compares URL evidence across copied pins and no pins (tie=%s)', (tie) => {
+  const url = (path: string) => `https://fixture.test/${path}`;
+  const shared = url('shared');
+  const docs = ['a', 'b', 'c'].map(url);
+  const fingerprint = tie ? docs.slice(0, 2) : [shared, ...docs];
+  const saved = { ...emptyLayout(false), name: 'Work', tabUrls: fingerprint };
+  const windows = [
+    {
+      windowId: 1,
+      incognito: false,
+      pinned: [{ id: 10, url: shared, title: 'Shared' }],
+      urls: [shared, ...docs.slice(0, 2)],
+    },
+    { windowId: 2, incognito: false, pinned: [], urls: fingerprint },
+    {
+      windowId: 3,
+      incognito: false,
+      pinned: [{ id: 30, url: shared, title: 'Shared' }],
+      urls: [shared],
+    },
+  ];
+  expect([...matchLayouts([saved], windows).keys()]).toEqual(tie ? [] : [2]);
 });

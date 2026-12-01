@@ -146,6 +146,8 @@ export function matchLayouts(
 
   const out = new Map<number, Match>();
   const taken = new Set<string>();
+  // Both URL passes weigh the same contenders, so neither reserves a setup the other ties or beats.
+  const urlRivals = [...copiedCandidates, ...urlCandidates];
   const matchUrls = (from: typeof candidates) => {
     const available = from.filter((c) => !out.has(c.windowId) && !taken.has(c.layout.id));
     available.sort((a, b) => b.overlap - a.overlap);
@@ -153,9 +155,9 @@ export function matchLayouts(
       if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
       // Identical evidence cannot identify a window safely; never choose a name by id or recency.
       if (
-        available.some(
+        urlRivals.some(
           (other) =>
-            other !== c &&
+            (other.windowId !== c.windowId || other.layout.id !== c.layout.id) &&
             !out.has(other.windowId) &&
             !taken.has(other.layout.id) &&
             other.overlap >= c.overlap &&

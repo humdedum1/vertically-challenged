@@ -255,7 +255,12 @@ export class PinManager {
     this.savedPrivate = priv;
     // Each area only ever holds its own kind; anything else is ignored.
     for (const x of saved.layouts) if (!x.incognito) this.layouts.set(x.id, x);
-    for (const x of priv.layouts) if (x.incognito) this.layouts.set(x.id, x);
+    // A session copy left by a failed cleanup is older than the saved normal one of a normal window.
+    const normal = new Set(
+      saved.bindings.filter((b) => this.incognitoOf(b.windowId) === false).map((b) => b.layoutId),
+    );
+    for (const x of priv.layouts)
+      if (x.incognito && !(normal.has(x.id) && this.layouts.has(x.id))) this.layouts.set(x.id, x);
 
     if (a[ALIVE_KEY] === true) {
       const taken = new Set<string>();
@@ -469,8 +474,14 @@ export class PinManager {
     if (typeof until !== 'number' || !Number.isFinite(until) || until <= this.now()) return;
     this.lateUntil = until;
     if (Array.isArray(candidates)) {
-      for (const id of candidates)
-        if (typeof id === 'string' && this.setupLayout(id)) this.lateCandidates.add(id);
+      for (const id of candidates) {
+        if (typeof id !== 'string') continue;
+        if (this.setupLayout(id)) this.lateCandidates.add(id);
+        // A late binding saved while its LATE update was rejected still pairs dormant pins.
+        else
+          for (const [w, b] of this.bindings)
+            if (b === id && this.incognitoOf(w) !== true) this.restartMatched.add(w);
+      }
     }
     if (Array.isArray(matched)) {
       for (const w of matched)
@@ -1559,19 +1570,19 @@ export class PinManager {
     this.dirty = { local: false, session: false };
     const alive = this.aliveDue;
     this.aliveDue = false;
-    const late = this.lateDirty
-      ? {
-          until: this.lateUntil,
-          candidates: [...this.lateCandidates],
-          matched: [...this.restartMatched],
-        }
-      : null;
+    const lateNow = {
+      until: this.lateUntil,
+      candidates: [...this.lateCandidates],
+      matched: [...this.restartMatched],
+    };
+    let late = this.lateDirty ? lateNow : null;
     this.lateDirty = false;
     const timeouts = { until: this.lateUntil, windows: [...this.lateTimedOut] };
     const timeoutKey = JSON.stringify(timeouts);
     const data = { local: this.storeFor(false), session: this.storeFor(true) };
     this.writes = this.writes.then(async () => {
       let failed = false;
+      let markerLost = false;
       const save = async (write: () => Promise<void>): Promise<boolean> => {
         try {
           await write();
@@ -1588,6 +1599,11 @@ export class PinManager {
         const set = { [LATE_TIMEOUTS_KEY]: timeouts };
         if (await save(() => this.deps.storage.session.set(set)))
           this.savedLateTimeouts = timeoutKey;
+        // Without the marker a wake cannot see every competitor, so it gets no candidates.
+        else {
+          late = { ...lateNow, candidates: [] };
+          markerLost = true;
+        }
       }
       if (local) {
         const set = { [LAYOUTS_KEY]: data.local };
@@ -1620,7 +1636,8 @@ export class PinManager {
         vouched = ok && vouch;
       }
       if (alive && !vouched) this.aliveDue = true;
-      if (late && !vouched) this.lateDirty = true;
+      // Rewrite the real candidates once the marker saves.
+      if ((late && !vouched) || markerLost) this.lateDirty = true;
       if (failed || this.localBehind) this.retryPersist();
       else this.retryDelay = PERSIST_DELAY_MS;
     });

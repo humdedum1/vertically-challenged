@@ -2333,3 +2333,120 @@ describe('unread windows', () => {
     expect(t.moves).toEqual([]);
   });
 });
+
+it.each([false, true])(
+  'Q3: accepts a native drag once a fresh read confirms the latest panel order (wake: %s)',
+  async (wake) => {
+    const [a, b, c] = [10, 11, 12].map((id) => pinned(id, 1, `https://t${id}.test/`)) as [
+      TabInfo,
+      TabInfo,
+      TabInfo,
+    ];
+    const tabs = [a, b, c];
+    const saved = layout(
+      1,
+      tabs.map((t) => item(`i${t.id}`, t.url, t.id)),
+    );
+    let chromeBusy = true;
+    const t = setup({
+      windows: { 1: tabs },
+      local: { [LAYOUTS_KEY]: stored([saved], [{ layoutId: ID(1), windowId: 1 }]) },
+      session: { [ALIVE_KEY]: true },
+      move: async (id, index) => {
+        if (chromeBusy) throw new Error('Tabs cannot be edited right now');
+        const native = t.store.snapshot(1).tabs.filter((tab) => tab.id !== id);
+        native.splice(index, 0, t.store.get(id) as TabInfo);
+        t.resync(1, native);
+      },
+    });
+    const unread = new Set<number>();
+    t.deps.unread = () => unread;
+    let pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const swap = (l: WindowLayout) => {
+      const [x, y, ...rest] = l.pinned;
+      return x && y ? { ...l, pinned: [y, x, ...rest] } : l;
+    };
+    await pins.mutate(1, swap);
+    await vi.advanceTimersByTimeAsync(10);
+    const attempted = t.moves.length;
+    expect(attempted).toBeGreaterThan(0);
+    unread.add(1);
+    await pins.mutate(1, swap);
+    unread.clear();
+    await pins.afterFlush([1]);
+    expect(flattenItems(pins.layoutOf(1)).map((i) => i.tabId)).toEqual([10, 11, 12]);
+    expect(t.store.order(1)).toEqual([10, 11, 12]);
+    const afterDrag = [a, c, b];
+    if (wake) {
+      await vi.advanceTimersByTimeAsync(300);
+      vi.clearAllTimers();
+      const revived = setup({
+        windows: { 1: afterDrag },
+        local: Object.fromEntries(t.local.data),
+        session: Object.fromEntries(t.session.data),
+      });
+      pins = new PinManager(revived.deps);
+      await pins.loaded;
+      await vi.advanceTimersByTimeAsync(10);
+      expect(flattenItems(pins.layoutOf(1)).map((i) => i.tabId)).toEqual([10, 12, 11]);
+      expect(revived.store.order(1)).toEqual([10, 12, 11]);
+      expect(revived.moves).toEqual([]);
+      return;
+    }
+    chromeBusy = false;
+    t.resync(1, afterDrag);
+    await pins.afterFlush([1]);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(flattenItems(pins.layoutOf(1)).map((i) => i.tabId)).toEqual([10, 12, 11]);
+    expect(t.store.order(1)).toEqual([10, 12, 11]);
+    expect(t.moves).toHaveLength(attempted);
+  },
+);
+
+it('K1: publishes the moving marker before clearing a saved held order', async () => {
+  const a = pinned(10, 1, 'https://a.test/');
+  const b = pinned(11, 1, 'https://b.test/');
+  const c = pinned(12, 1, 'https://c.test/');
+  const replacement = pinned(20, 1, a.url);
+  const heldKey = 'vc:held';
+  const order = [{ windowId: 1, layoutId: ID(1), incognito: false }];
+  const held = {
+    order,
+    replacements: [
+      { tabId: 20, windowId: 1, incognito: false, sourceTabId: 10, until: Date.now() + 1000 },
+    ],
+  };
+  const t = setup({
+    windows: { 1: [replacement, b, c] },
+    local: {
+      [LAYOUTS_KEY]: stored(
+        [layout(1, [item('a', a.url), item('c', c.url, 12), item('b', b.url, 11)])],
+        [{ layoutId: ID(1), windowId: 1 }],
+      ),
+    },
+    session: { [ALIVE_KEY]: true, [heldKey]: held },
+  });
+  const allowMoving = Promise.withResolvers<void>();
+  const set = t.session.set;
+  const commits: string[] = [];
+  t.session.set = async (write) => {
+    if (JSON.stringify(write[MOVING_KEY]) === '[1]') {
+      await allowMoving.promise;
+      commits.push('moving');
+    }
+    if (JSON.stringify(write[heldKey]) === '{"order":[],"replacements":[]}')
+      commits.push('held-clear');
+    await set(write);
+  };
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(t.session.data.get(heldKey)).toEqual(held);
+  expect(t.moves).toEqual([]);
+  allowMoving.resolve();
+  await settle();
+  expect(commits).toEqual(['moving', 'held-clear']);
+  expect(t.store.order(1)).toEqual([12, 11, 20]);
+});

@@ -1565,7 +1565,10 @@ export class PinManager {
       else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
       // Once nothing is arriving, this pass placed the last pin; Chrome's order counts again.
       const arriving = [...this.pending.values()].some((p) => p.windowId === windowId);
-      if (edited && !stale && !moving && !arriving) this.heldOrder.delete(windowId);
+      // Checked after ackSettled and issueMoves: a confirmed order whose old batch was just
+      // acknowledged is released, while a new batch keeps it until that batch settles (K1).
+      if (edited && !stale && !this.inFlight.has(windowId) && !arriving)
+        this.heldOrder.delete(windowId);
     }
     if (resumed) void this.writeMoving();
     return flipped || late || urlsChanged ? { ...r, changed: true } : r;

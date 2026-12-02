@@ -8,6 +8,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { Browser, Builder, By, Key } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
 import { Command, Name } from 'selenium-webdriver/lib/command.js';
@@ -21,13 +22,62 @@ assert(BIN, 'Set FIREFOX_BIN to a Firefox >= 140 binary');
 const ID = 'vertically-challenged@humdedum1.github.io';
 const UUID = '11111111-2222-4333-8444-555555555555';
 const PANEL = `moz-extension://${UUID}/sidepanel.html`;
+const OXI_HOST = 'vc-fixture';
+const OXI_FILE = 'vc-backup-20260101-000000-smoke.vcb';
+const OXI_CSS = '.firefox-restore {}';
+let changedDrive = false;
+const oxiRequests = [];
+const oxiPayload = gzipSync(
+  JSON.stringify({
+    format: 'vc-full-backup',
+    version: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    appVersion: '1.3.0',
+    sessions: [],
+    customCss: OXI_CSS,
+    backup: {
+      format: 'vertically-challenged',
+      kind: 'backup',
+      version: 1,
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      settings: { version: 1 },
+      themes: [],
+      layouts: [],
+    },
+  }),
+);
 
 // A 1x1 PNG: Firefox reports data: icons as the tab's favIconUrl.
 const ICON =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 const site = http
-  .createServer((_q, r) => {
+  .createServer((q, r) => {
+    const url = new URL(q.url, `http://${q.headers.host}`);
+    if (url.hostname === OXI_HOST) {
+      const at = url.pathname;
+      oxiRequests.push(`${q.method} ${at}`);
+      const collection = '<resourcetype><collection/></resourcetype>';
+      const row = (href, props) =>
+        `<response><href>${href}</href><propstat><prop>${props}</prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
+      if (q.method === 'PROPFIND') {
+        const rows = {
+          '/webdav/@drive/': row(
+            at,
+            `${collection}<getetag>${changedDrive ? '"changed"' : '"root"'}</getetag>`,
+          ),
+          '/webdav/': row(at, `${collection}<displayname>Personal</displayname>`),
+          '/webdav/Backups': row(at, collection) + row(`${at}/${OXI_FILE}`, '<resourcetype/>'),
+        }[at];
+        if (rows)
+          return r
+            .writeHead(207, { 'Content-Type': 'application/xml' })
+            .end(`<multistatus xmlns="DAV:">${rows}</multistatus>`);
+      }
+      if (q.method === 'GET' && at === `/webdav/Backups/${OXI_FILE}`)
+        return r.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(oxiPayload);
+      return r.writeHead(404).end();
+    }
     r.setHeader('content-type', 'text/html');
     r.end(
       `<!doctype html><title>Fixture page</title><link rel="icon" href="${ICON}"><body>fixture</body>`,
@@ -41,6 +91,14 @@ opts.setPreference('dom.w3c_touch_events.enabled', 1);
 // Let the event page go idle after 3 s instead of 30 s.
 opts.setPreference('extensions.background.idle.timeout', 3000);
 opts.setPreference('extensions.webextensions.uuids', JSON.stringify({ [ID]: UUID }));
+// Use a loopback proxy for the standard-port OxiCloud origin required by Firefox.
+opts.setPreference('network.proxy.type', 2);
+opts.setPreference(
+  'network.proxy.autoconfig_url',
+  `data:application/x-ns-proxy-autoconfig,${encodeURIComponent(
+    `function FindProxyForURL(url, host) { return host === '${OXI_HOST}' ? 'PROXY 127.0.0.1:${port}' : 'DIRECT'; }`,
+  )}`,
+);
 const driver = await new Builder().forBrowser(Browser.FIREFOX).setFirefoxOptions(opts).build();
 const results = [];
 async function check(name, fn) {
@@ -650,6 +708,7 @@ try {
       }
     },
   );
+
   await check('popup mode: the keyboard shortcut opens the in-page popup', async () => {
     await driver.get(PANEL);
     await setDisplayMode('popup');
@@ -1207,6 +1266,92 @@ try {
       }, original);
     }
   });
+  await check(
+    'sidebar mode: OxiCloud checks the personal drive again and restores only after it is verified',
+    async () => {
+      await driver.get(PANEL);
+      const setGrant = async (method) => {
+        const result =
+          await inChrome(`const { ExtensionPermissions } = ChromeUtils.importESModule('resource://gre/modules/ExtensionPermissions.sys.mjs');
+        await ExtensionPermissions.${method}(ext.id, { permissions: [], origins: ['http://${OXI_HOST}/*'] }, ext);
+        return true;`);
+        assert.equal(result, true, JSON.stringify(result));
+      };
+      const css = await inPanel(
+        async () => (await browser.storage.local.get('customCss')).customCss ?? null,
+      );
+      const clickText = (tag, label) =>
+        driver.findElement(By.xpath(`//${tag}[normalize-space(.)="${label}"]`)).click();
+      await setGrant('add');
+      try {
+        assert.equal(
+          await inPanel(async (host) => {
+            await browser.storage.local.set({
+              'vc:backup:config': {
+                target: 'oxicloud',
+                oxicloud: {
+                  server: `http://${host}`,
+                  user: 'fixture',
+                  password: 'fixture',
+                  folder: 'Backups',
+                },
+              },
+            });
+            return browser.permissions.contains({ origins: [`http://${host}/*`] });
+          }, OXI_HOST),
+          true,
+        );
+        await driver.findElement(By.css('#vc-tab-settings')).click();
+        await driver
+          .findElement(By.xpath('//summary[contains(normalize-space(.), "Data")]'))
+          .click();
+        await clickText('button', 'Restore from server…');
+        const listed = await waitFor(() =>
+          driver.findElements(By.css('ul.remote button')).then((results) => results[0]),
+        );
+        changedDrive = true;
+        await listed.click();
+        await waitFor(() =>
+          driver.executeScript(
+            'return [...document.querySelectorAll(\'[role="alert"]\')].some((node) => node.textContent.includes("drive layout"));',
+          ),
+        );
+        assert.deepEqual(oxiRequests, [
+          'PROPFIND /webdav/@drive/',
+          'PROPFIND /webdav/',
+          'PROPFIND /webdav/Backups',
+          'PROPFIND /webdav/@drive/',
+        ]);
+        changedDrive = false;
+        await listed.click();
+        await (
+          await waitFor(() =>
+            driver.findElements(By.css('.confirm button')).then((results) => results[0]),
+          )
+        ).click();
+        await waitFor(() =>
+          inPanel(
+            async (expected) =>
+              (await browser.storage.local.get('customCss')).customCss === expected,
+            OXI_CSS,
+          ),
+        );
+        assert.deepEqual(oxiRequests.slice(4), [
+          'PROPFIND /webdav/@drive/',
+          'PROPFIND /webdav/',
+          `GET /webdav/Backups/${OXI_FILE}`,
+        ]);
+      } finally {
+        changedDrive = false;
+        await setGrant('remove');
+        await inPanel(async (previous) => {
+          await browser.storage.local.remove('vc:backup:config');
+          if (previous === null) await browser.storage.local.remove('customCss');
+          else await browser.storage.local.set({ customCss: previous });
+        }, css);
+      }
+    },
+  );
 } finally {
   await driver.quit();
   site.close();

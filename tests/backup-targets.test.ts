@@ -1,3 +1,4 @@
+import './xml-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseConfig } from '../src/background/backup/scheduler';
 import { makeTarget } from '../src/backup/make-target';

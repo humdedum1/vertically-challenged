@@ -97,7 +97,7 @@ describe('restore access', () => {
 
   it('still checks every OxiCloud request when access is revoked mid-read', async () => {
     request.mockReset().mockImplementation(async () => {
-      contains.mockResolvedValueOnce(true);
+      contains.mockResolvedValueOnce(true).mockResolvedValueOnce(true);
       return true;
     });
     await expect(listRemoteBackups(oxi)).rejects.toThrow('origin permission is missing');

@@ -758,7 +758,8 @@ export function startBackground(): void {
       return true;
     }
     if (raw?.type === 'runBackup') {
-      void runBackup(backupDeps, true).then((s) => {
+      const clicked = raw.config === undefined ? undefined : parseConfig(raw.config);
+      void runBackup(backupDeps, true, clicked).then((s) => {
         respond(s);
         void refreshBackupBadge();
       });

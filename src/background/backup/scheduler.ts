@@ -342,35 +342,50 @@ const lanes = new WeakMap<
  * Runs one backup. `force` ignores the unchanged-content skip (Back up now). Scheduled and forced
  * runs take turns, so the status always describes the bytes at its recorded name.
  */
-export function runBackup(deps: SchedulerDeps, force = false): Promise<BackupStatus> {
+export function runBackup(
+  deps: SchedulerDeps,
+  force = false,
+  clicked?: BackupConfig,
+): Promise<BackupStatus> {
   let lane = lanes.get(deps.storage);
   if (!lane) {
     lane = { queue: createWriteQueue(), used: new Set() };
     lanes.set(deps.storage, lane);
   }
   const { queue, used } = lane;
-  return queue(() => runOne(deps, force, used));
+  const manual = force
+    ? clicked
+      ? Promise.resolve(clicked)
+      : loadConfig(deps.storage)
+    : undefined;
+  // A storage error belongs to this run even if it arrives while another run holds the queue.
+  void manual?.catch(() => {});
+  return queue(() => runOne(deps, used, manual));
+}
+
+async function loadConfig(storage: StorageLike): Promise<BackupConfig> {
+  return parseConfig((await storage.get(CONFIG_KEY))[CONFIG_KEY]);
 }
 
 async function runOne(
   deps: SchedulerDeps,
-  force: boolean,
   used: Set<string>,
+  manual?: Promise<BackupConfig>,
 ): Promise<BackupStatus> {
   const now = (deps.now ?? (() => new Date()))();
   const stored = await deps.storage.get(STATUS_KEY);
   const prev = parseStatus(stored[STATUS_KEY]);
   let status: BackupStatus;
   try {
-    const cfg = parseConfig((await deps.storage.get(CONFIG_KEY))[CONFIG_KEY]);
+    const cfg = await (manual ?? loadConfig(deps.storage));
     // An alarm queued before the schedule was switched off must not run (Back up now still does).
-    if (!force && cfg.interval === 'off') return prev;
+    if (!manual && cfg.interval === 'off') return prev;
     if (FIREFOX && cfg.target === 'oxicloud') requiredAccess(cfg);
     const parts = await deps.collect();
     // Hash with a fixed clock so only real content changes count as a change.
     const hash = await sha256(JSON.stringify(buildFullBackup(parts, deps.version, new Date(0))));
     const to = targetKey(cfg);
-    if (!force && hash === prev.hash && prev.to === to && !prev.error) {
+    if (!manual && hash === prev.hash && prev.to === to && !prev.error) {
       status = { ...prev, skipped: true, checkedAt: now.getTime() };
     } else {
       const bytes = await encode(buildFullBackup(parts, deps.version, now), cfg.passphrase);

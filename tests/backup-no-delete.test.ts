@@ -1,3 +1,4 @@
+import './xml-dom';
 // Item 73 (PR #47): the extension never deletes a remote backup by itself. Every remote target,
 // at old keep counts, with many old copies, leftover upload evidence from an earlier version and a
 // leftover cleanup-pending status, sends no DELETE (and no Dropbox delete call).

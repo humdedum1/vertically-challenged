@@ -20,7 +20,7 @@ const attribute = `\\s+(${qname})\\s*=\\s*(?:"([^"<]*)"|'([^'<]*)')`;
 // XML 1.0 §2.2 Char, for both literal text and character references.
 const invalidChar = /[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
 
-function decode(value: string, strictChars: boolean): string {
+function decode(value: string, strictChars = false): string {
   return value.replace(/&([^;]*);|&/g, (_, entity: string | undefined) => {
     if (entity && Object.hasOwn(entities, entity)) return entities[entity] ?? '';
     if (entity && /^#(?:\d+|x[\da-fA-F]+)$/.test(entity)) {
@@ -35,11 +35,7 @@ function decode(value: string, strictChars: boolean): string {
 }
 
 // The MV3 worker has no DOMParser. Element names are kept in the listing's namespace.
-function document(
-  xml: string,
-  { namespace, strictChars = false }: { namespace?: string; strictChars?: boolean },
-): Element | undefined {
-  if (strictChars && invalidChar.test(xml)) return;
+function davDocument(xml: string): Element | undefined {
   const root: Element = { name: '', children: [], text: '' };
   const frames = [{ tag: '', node: root, namespaces: new Map<string, string>() }];
   const token = new RegExp(
@@ -74,7 +70,7 @@ function document(
       for (const [, key, double, single] of (attrs ?? '').matchAll(new RegExp(attribute, 'gu'))) {
         if (!key || seen.has(key)) return;
         seen.add(key);
-        const value = decode(double ?? single ?? '', strictChars);
+        const value = decode(double ?? single ?? '');
         if (key === 'xmlns') namespaces.set('', value);
         else if (key.startsWith('xmlns:')) namespaces.set(key.slice(6), value);
       }
@@ -82,14 +78,13 @@ function document(
       const prefix = parts.length === 2 ? (parts[0] ?? '') : '';
       if (prefix && !namespaces.has(prefix)) return;
       const uri = namespaces.get(prefix) ?? '';
-      namespace ??= uri;
-      const name = uri === namespace ? (parts.at(-1) ?? '') : '';
+      const name = uri === 'DAV:' ? (parts.at(-1) ?? '') : '';
       const node: Element = { name, children: [], text: '' };
       parent.node.children.push(node);
       if (!empty) frames.push({ tag: open, node, namespaces });
     } else if (content) {
       if (content.includes(']]>')) return;
-      parent.node.text += decode(content, strictChars);
+      parent.node.text += decode(content);
     }
   }
   return frames.length === 1 && root.children.length === 1 && !root.text.trim()
@@ -104,7 +99,7 @@ const simpleText = (node: Element | undefined) => (node && !node.children.length
 export function davResources(xml: string) {
   let doc: Element | undefined;
   try {
-    doc = document(xml, { namespace: 'DAV:' });
+    doc = davDocument(xml);
   } catch {
     return [];
   }
@@ -145,23 +140,114 @@ export function davResources(xml: string) {
   });
 }
 
-export function s3ListPage(xml: string) {
-  let doc: Element | undefined;
-  try {
-    doc = document(xml, { strictChars: true });
-  } catch {
-    return;
+const s3Namespace = 'http://s3.amazonaws.com/doc/2006-03-01/';
+const s3Unreadable = () => new Error('the S3 server returned a listing that could not be read');
+const xmlSpace = (value: string) => value.replace(/^[\t\n\r ]+|[\t\n\r ]+$/g, '');
+
+function decodeS3Xml(bytes: Uint8Array, contentType: string | null): string {
+  const bom = (bytes[0] ?? 0) * 256 + (bytes[1] ?? 0);
+  const encoding = bom === 0xfeff ? 'utf-16be' : bom === 0xfffe ? 'utf-16le' : 'utf-8';
+  const agrees = (label: string) =>
+    label.toLowerCase() === encoding || (encoding !== 'utf-8' && label.toLowerCase() === 'utf-16');
+  const xml = new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  const declaration = /^<\?xml[\t\n\r ][^?]*?\?>/.exec(xml)?.[0];
+  const declared = declaration?.match(
+    /[\t\n\r ]encoding[\t\n\r ]*=[\t\n\r ]*(['"])([^'"]*)\1/,
+  )?.[2];
+  if (declared !== undefined && !agrees(declared)) throw s3Unreadable();
+
+  const params = /;[\t ]*([^=;\s,]+)[\t ]*=[\t ]*(?:"((?:\\.|[^"\\])*)"|([^;\s",]+))[\t ]*/y;
+  let index = contentType?.indexOf(';') ?? -1;
+  let charset = false;
+  while (contentType && index >= 0 && index < contentType.length) {
+    params.lastIndex = index;
+    const match = params.exec(contentType);
+    if (!match) throw s3Unreadable();
+    index = params.lastIndex;
+    if (match[1]?.toLowerCase() !== 'charset') continue;
+    const label = match[2]?.replace(/\\(.)/g, '$1') ?? match[3] ?? '';
+    if (charset || !agrees(label)) throw s3Unreadable();
+    charset = true;
   }
-  if (doc?.name !== 'ListBucketResult' || doc.text.trim()) return;
-  const field = (node: Element, name: string) => {
-    const matches = children(node, name);
-    return matches.length === 1 ? simpleText(matches[0]) : '';
-  };
-  return {
-    truncated: field(doc, 'IsTruncated').trim(),
-    next: field(doc, 'NextContinuationToken'),
-    keys: children(doc, 'Contents')
-      .flatMap((content) => children(content, 'Key').map(simpleText))
-      .filter(Boolean),
-  };
+  return xml;
+}
+
+function s3Root(root: globalThis.Element | null): root is globalThis.Element {
+  return (
+    root?.localName === 'ListBucketResult' &&
+    (root.namespaceURI === null || root.namespaceURI === s3Namespace)
+  );
+}
+
+function legacyS3Keys(xml: string, parser: DOMParser): string[] {
+  // Older servers could return bare Key tags even in a malformed listing. Only a recognizable
+  // first page can offer these candidates, and they never establish completion or pagination.
+  const opening = /^[\t\n\r ]*(<ListBucketResult(?=[\t\n\r >])[^<>]*?)>/.exec(xml)?.[1];
+  if (
+    !opening ||
+    !s3Root(parser.parseFromString(`${opening}/>`, 'application/xml').documentElement)
+  )
+    return [];
+  return Array.from(xml.matchAll(/<Key>([^<]+)<\/Key>/g), ([, raw = '']) => {
+    try {
+      return invalidChar.test(raw) ? '' : decode(raw, true);
+    } catch {
+      return '';
+    }
+  }).filter(Boolean);
+}
+
+export function s3ListPage(bytes: Uint8Array, contentType: string | null, first: boolean) {
+  let xml: string;
+  try {
+    xml = decodeS3Xml(bytes, contentType);
+  } catch {
+    throw s3Unreadable();
+  }
+  const markup = /<!--.*?-->|<\?.*?\?>|<!\[CDATA\[.*?\]\]>|<!DOCTYPE/gs;
+  for (const [token] of xml.matchAll(markup)) {
+    if (token === '<!DOCTYPE') throw s3Unreadable();
+  }
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(xml, 'application/xml');
+  const root = doc.documentElement;
+  if (
+    !s3Root(root) ||
+    doc.getElementsByTagNameNS(
+      'http://www.mozilla.org/newlayout/xml/parsererror.xml',
+      'parsererror',
+    ).length
+  ) {
+    const keys = first ? legacyS3Keys(xml.replace(markup, ' '), parser) : [];
+    if (keys.length) return { keys };
+    throw s3Unreadable();
+  }
+  const own = (node: globalThis.Element, name: string) =>
+    Array.from(node.children).filter(
+      (child) => child.namespaceURI === root.namespaceURI && child.localName === name,
+    );
+  const field = (nodes: globalThis.Element[]) =>
+    nodes.length === 1 && !nodes[0]?.children.length ? (nodes[0]?.textContent ?? '') : '';
+  const rows = own(root, 'Contents');
+  const keys = rows.map((row) => field(own(row, 'Key'))).filter(Boolean);
+  const legacy = first
+    ? own(root, 'Key')
+        .map((key) => field([key]))
+        .filter(Boolean)
+    : [];
+  const counts = own(root, 'KeyCount');
+  const count = xmlSpace(field(counts));
+  const truncated = xmlSpace(field(own(root, 'IsTruncated')));
+  const tokens = own(root, 'NextContinuationToken');
+  if (
+    legacy.length ||
+    keys.length !== rows.length ||
+    Array.from(root.childNodes).some(
+      (node) => (node.nodeType === 3 || node.nodeType === 4) && xmlSpace(node.nodeValue ?? ''),
+    ) ||
+    (counts.length && (!/^\d+$/.test(count) || Number(count) !== keys.length)) ||
+    (truncated === 'false' && tokens.length)
+  )
+    return { keys: [...keys, ...legacy] };
+  return { keys, truncated, next: field(tokens) };
 }

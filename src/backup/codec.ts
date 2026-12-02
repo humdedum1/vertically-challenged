@@ -7,6 +7,7 @@ const PBKDF2_ITERATIONS = 600_000;
 const SALT = 16;
 const IV = 12;
 const TAG = 16;
+const MIN_GZIP_BYTES = 20;
 /** Largest accepted file and decompressed size; a hostile file can't exhaust memory. */
 export const MAX_BACKUP_BYTES = 50_000_000;
 export const MAX_BACKUP_JSON = 200_000_000;
@@ -17,24 +18,51 @@ export class BackupError extends Error {}
 export class BackupPassphraseRequired extends BackupError {}
 
 /** A response body, refused as soon as it passes the backup size limit (a server can't fill memory). */
-export async function readBody(res: Response): Promise<Uint8Array> {
+export async function readBody(
+  res: Response,
+  limit = MAX_BACKUP_BYTES,
+  signal?: AbortSignal,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (signal?.aborted) {
+    void res.body?.cancel().catch(() => {});
+    signal.throwIfAborted();
+  }
   const declared = Number(res.headers.get('content-length'));
-  if (declared > MAX_BACKUP_BYTES) throw new BackupError('File is too large to be a backup');
+  const tooLarge = () =>
+    new BackupError(
+      limit === MAX_BACKUP_BYTES
+        ? 'File is too large to be a backup'
+        : 'Server response is too large',
+    );
+  if (declared > limit) {
+    void res.body?.cancel().catch(() => {});
+    throw tooLarge();
+  }
   const reader = res.body?.getReader();
-  if (!reader) return new Uint8Array(await res.arrayBuffer());
+  if (!reader) return new Uint8Array();
   const parts: Uint8Array[] = [];
   let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > MAX_BACKUP_BYTES) {
-      await reader.cancel();
-      throw new BackupError('File is too large to be a backup');
+  const cancel = () => void reader.cancel().catch(() => {});
+  signal?.addEventListener('abort', cancel, { once: true });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) break;
+      size += value.length;
+      if (size > limit) {
+        cancel();
+        throw tooLarge();
+      }
+      parts.push(value);
     }
-    parts.push(value);
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    reader.releaseLock();
   }
-  return new Uint8Array(await new Blob(parts as BlobPart[]).arrayBuffer());
+  const bytes = new Uint8Array(await new Blob(parts as BlobPart[]).arrayBuffer());
+  signal?.throwIfAborted();
+  return bytes;
 }
 
 async function pipe(bytes: Uint8Array, t: CompressionStream | DecompressionStream, cap: number) {
@@ -108,7 +136,8 @@ export async function decode(bytes: Uint8Array, passphrase = ''): Promise<unknow
   if (bytes.length > MAX_BACKUP_BYTES) throw new BackupError('File is too large to be a backup');
   let gz = bytes;
   if (isEncrypted(bytes)) {
-    if (bytes.length <= HEADER + TAG) throw new BackupError('Not a valid backup file');
+    if (bytes.length < HEADER + TAG + MIN_GZIP_BYTES)
+      throw new BackupError('Not a valid backup file');
     const iterations = new DataView(bytes.buffer, bytes.byteOffset).getUint32(MAGIC.length);
     // The key is derived before anything can be verified, so a crafted header could pick the
     // cost: allow at most twice ours (every backup so far used PBKDF2_ITERATIONS; raise both together).

@@ -1,13 +1,63 @@
 // Restore-from-server picker against a loopback S3 and WebDAV server, at 360 px (PR #47 round 12).
 
 import http from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { check, extensionDir, finish, launch, sleep } from './harness.mjs';
 
 const first = 'vc-backup-20260101-000000-device.vcb';
 const second = 'vc-backup-20260102-000000-device.vcb';
 // Listed only on S3 page two, so the overlap case proves that page was fetched.
 const third = 'vc-backup-20260103-000000-device.vcb';
+const many = Array.from(
+  { length: 11 },
+  (_, i) => `vc-backup-202601${String(i + 1).padStart(2, '0')}-000000-device.vcb`,
+);
 let mode = 'repeated';
+let stalled;
+const davCalls = [];
+const css = '.remote-fixture {}';
+const payload = gzipSync(
+  JSON.stringify({
+    format: 'vc-full-backup',
+    version: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    appVersion: '1.3.0',
+    sessions: [],
+    customCss: css,
+    backup: {
+      format: 'vertically-challenged',
+      kind: 'backup',
+      version: 1,
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      settings: { version: 1 },
+      themes: [],
+      layouts: [],
+    },
+  }),
+);
+const cors = (res) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, PROPFIND, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+};
+const outside = http.createServer((req, res) => {
+  cors(res);
+  if (req.method === 'OPTIONS') return res.writeHead(204).end();
+  davCalls.push(`foreign ${req.method} ${Boolean(req.headers.authorization)}`);
+  res.writeHead(req.method === 'PROPFIND' ? 207 : 200);
+  res.end(req.method === 'PROPFIND' ? davListing : payload);
+});
+const davListing =
+  '<multistatus xmlns="DAV:"><response><href>/canonical/</href></response>' +
+  `<response><href>/canonical/${first}</href></response></multistatus>`;
+const tiny = Buffer.alloc(53);
+tiny.write('VCBE');
+tiny.writeUInt32BE(600_000, 4);
+const prefixed =
+  '<?xml version="1.0" encoding="UTF-16"?><?test ok?><!-- comment -->' +
+  '<s:ListBucketResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">' +
+  `<s:IsTruncated>false</s:IsTruncated><s:Contents><s:Key>files/${third}</s:Key></s:Contents>` +
+  '</s:ListBucketResult>';
 const xml = (keys, token) =>
   `<ListBucketResult><IsTruncated>${token ? 'true' : 'false'}</IsTruncated>` +
   (token ? `<NextContinuationToken>${token}</NextContinuationToken>` : '') +
@@ -15,18 +65,61 @@ const xml = (keys, token) =>
   '</ListBucketResult>';
 const srv = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, PROPFIND, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', '*');
+  cors(res);
   if (req.method === 'OPTIONS') return res.writeHead(204).end();
+  if (mode === 'more' && u.pathname === `/s3/bucket/files/${first}`)
+    return req.method === 'GET' ? res.end(payload) : res.writeHead(405).end();
   const page2 = u.searchParams.has('continuation-token');
   if (u.pathname.startsWith('/s3/') && u.searchParams.get('list-type') === '2') {
     if (mode === 'repeated') return res.end(xml([first], 'again'));
     if (mode === 'overlap')
       return res.end(page2 ? xml([second, third]) : xml([first, second], 'p2'));
+    if (mode === 'complete') return res.end(xml([]));
+    if (mode === 'more') return res.end(page2 ? xml([first]) : xml(many.slice(1), 'p2'));
+    if (mode === 'failed') return res.writeHead(503).end();
+    if (['utf16le', 'utf16be', 'bad-comment', 'bad-utf8'].includes(mode)) {
+      if (!page2) return res.end(xml([first], 'p2'));
+      if (mode === 'bad-comment')
+        return res.end(
+          xml([third]).replace('<IsTruncated>', '<!-- bad -- comment --><IsTruncated>'),
+        );
+      if (mode === 'bad-utf8') {
+        const broken = Buffer.from(xml([third]));
+        broken[broken.indexOf('files/')] = 0xff;
+        return res.end(broken);
+      }
+      const utf16 = Buffer.from(`\uFEFF${prefixed}`, 'utf16le');
+      return res
+        .writeHead(200, { 'Content-Type': 'application/xml; charset=UTF-16' })
+        .end(mode === 'utf16le' ? utf16 : utf16.swap16());
+    }
     // Page 1 holds no backup and page 2 fails or is cut off: an empty but incomplete list.
     if (!page2) return res.end(xml(['notes.txt'], 'p2'));
     return mode === 'malformed' ? res.end('<ListBucketResult><IsTrunc') : res.writeHead(503).end();
+  }
+  if (mode.startsWith('dav:')) {
+    davCalls.push(`${req.method} ${u.pathname}`);
+    const foreign = `http://127.0.0.1:${outside.address().port}/canonical/`;
+    if (req.method === 'PROPFIND' && u.pathname === '/alias')
+      return res
+        .writeHead(307, { Location: mode === 'dav:foreign-list' ? foreign : '/canonical/' })
+        .end();
+    if (req.method === 'PROPFIND')
+      return res.writeHead(207, { 'Content-Type': 'application/xml' }).end(davListing);
+    if (u.pathname === `/canonical/${first}`) {
+      if (mode === 'dav:canonical') return res.end(payload);
+      if (mode === 'dav:html') return res.end('<html>Sign in</html>');
+      if (mode === 'dav:tiny') return res.end(tiny);
+      if (mode === 'dav:partial') return res.writeHead(206).end(payload);
+      if (mode === 'dav:foreign-file')
+        return res.writeHead(302, { Location: foreign + first }).end();
+      if (mode === 'dav:stalled') {
+        stalled = res;
+        return res.writeHead(200).write(payload.subarray(0, 8));
+      }
+    }
+    if (u.pathname === `/alias/${first}` && mode !== 'dav:canonical') return res.end(payload);
+    return res.writeHead(404).end();
   }
   if (u.pathname === '/alias' && req.method === 'PROPFIND') {
     const r = (href, type, status = 200) =>
@@ -39,6 +132,7 @@ const srv = http.createServer((req, res) => {
   }
   res.writeHead(404).end();
 });
+await new Promise((r) => outside.listen(0, '127.0.0.1', r));
 await new Promise((r) => srv.listen(0, '127.0.0.1', r));
 const ORIGIN = `http://127.0.0.1:${srv.address().port}`;
 const base = { version: 1, interval: 'daily', passphrase: '', keep: 7 };
@@ -70,9 +164,14 @@ try {
     await page.addInitScript(() => {
       chrome.permissions.contains = async () => true;
       chrome.permissions.request = async () => true;
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = (ms) => timeout(ms === 30_000 ? 300 : ms);
     });
     await page.goto(`chrome-extension://${extId}/sidepanel.html`);
-    await page.evaluate((c) => chrome.storage.local.set({ 'vc:backup:config': c }), cfg);
+    await page.evaluate(
+      (c) => chrome.storage.local.set({ 'vc:backup:config': c, customCss: '' }),
+      cfg,
+    );
     await page.getByRole('tab', { name: 'Settings', exact: true }).click();
     await page.locator('summary').filter({ hasText: 'Data' }).click();
     const button = page.getByRole('button', { name: 'Restore from server…' });
@@ -121,6 +220,8 @@ try {
         .scrollIntoViewIfNeeded({ timeout: 5000 })
         .catch(() => {});
       check(await inView(page, note), 'incomplete-list warning is on screen with the results');
+      if (process.env.VC_BACKUP_SCREENSHOT)
+        await page.screenshot({ path: process.env.VC_BACKUP_SCREENSHOT });
     }
     await page.close();
   }
@@ -162,8 +263,112 @@ try {
     );
     await page.close();
   }
+
+  for (const m of ['utf16le', 'utf16be', 'bad-comment', 'bad-utf8', 'complete', 'failed']) {
+    mode = m;
+    const { page } = await list(s3);
+    const rows = await page.locator('ul.remote li span').allTextContents();
+    const notes = await page.getByRole('list', { name: 'Server listing notes' }).count();
+    const expected = m.startsWith('utf16') ? [third, first] : m.startsWith('bad') ? [first] : [];
+    check(
+      JSON.stringify(rows) === JSON.stringify(expected),
+      `S3 ${m} lists only usable rows`,
+      JSON.stringify(rows),
+    );
+    check(notes === Number(m.startsWith('bad')), `S3 ${m} signals incomplete listings`);
+    if (m === 'complete')
+      check(
+        (await page.getByText('No backups found on the server yet.').count()) === 1,
+        'complete empty listing is identified',
+      );
+    if (m === 'failed')
+      check(
+        (await page.getByText('S3 listing failed (HTTP 503)').count()) === 1,
+        'unreadable first page shows the request error',
+      );
+    await page.close();
+  }
+
+  mode = 'more';
+  const { page: more } = await list(s3);
+  await more.getByRole('button', { name: 'Show more backups' }).click();
+  const oldest = more.locator('ul.remote li').filter({ hasText: first });
+  await oldest.getByRole('button', { name: 'Restore', exact: true }).click();
+  check(
+    await more
+      .locator('.confirm button', { hasText: 'Restore' })
+      .waitFor({ timeout: 3_000 })
+      .then(
+        () => true,
+        () => false,
+      ),
+    'S3 can open a retained page-two backup beyond the first ten displayed',
+  );
+  await more.close();
+
+  for (const m of [
+    'canonical',
+    'html',
+    'tiny',
+    'partial',
+    'foreign-file',
+    'stalled',
+    'foreign-list',
+  ]) {
+    mode = `dav:${m}`;
+    davCalls.length = 0;
+    const { page, button } = await list(alias);
+    if (m === 'foreign-list') {
+      check(
+        (await page.locator('ul.remote li').count()) === 0,
+        'redirected foreign PROPFIND cannot offer backups',
+      );
+      check(
+        (await page.getByText(/WebDAV listing/).count()) > 0,
+        'rejected foreign listing explains the error',
+      );
+    } else {
+      await page.getByRole('button', { name: 'Restore', exact: true }).click();
+      const confirm = page.locator('.confirm button', { hasText: 'Restore' });
+      const ready = await confirm.waitFor({ timeout: 3000 }).then(
+        () => true,
+        () => false,
+      );
+      check(ready, `WebDAV ${m} finds a usable backup`, davCalls.join(', '));
+      if (ready) {
+        await confirm.click();
+        await page.waitForFunction(
+          async (expected) => (await chrome.storage.local.get('customCss')).customCss === expected,
+          css,
+        );
+        check(await button.isEnabled(), `WebDAV ${m} releases the picker`);
+      }
+      const paths = davCalls.filter((call) => call.startsWith('GET'));
+      const expected = [
+        `GET /canonical/${first}`,
+        ...(m === 'canonical' ? [] : [`GET /alias/${first}`]),
+      ];
+      check(
+        JSON.stringify(paths) === JSON.stringify(expected),
+        `WebDAV ${m} reads the expected URLs`,
+        davCalls.join(', '),
+      );
+    }
+    if (m.startsWith('foreign-'))
+      check(
+        davCalls.includes(`foreign ${m === 'foreign-file' ? 'GET' : 'PROPFIND'} false`),
+        'foreign redirect does not carry credentials',
+      );
+    check(
+      davCalls.every((call) => /^(?:GET|PROPFIND|foreign )/.test(call)),
+      'listing and restore issue no remote writes',
+    );
+    await page.close();
+  }
 } finally {
+  stalled?.destroy();
   srv.close();
+  outside.close();
   await close();
 }
 finish();

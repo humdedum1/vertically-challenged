@@ -1,3 +1,4 @@
+import './xml-dom';
 // PR #47 review round 11 (item 73): slow or failed later S3 pages, S3 XML decoding, and a
 // WebDAV alias that answers with its canonical folder's hrefs without a redirect.
 import { afterEach, expect, it, vi } from 'vitest';

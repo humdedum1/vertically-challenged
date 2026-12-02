@@ -11,14 +11,16 @@ import {
   runBackup,
   STATUS_KEY,
 } from '../src/background/backup/scheduler';
-import { encode } from '../src/backup/codec';
+import { decode, encode } from '../src/backup/codec';
 import { BACKUP_FILE, backupName } from '../src/backup/retention';
 import { buildFullBackup } from '../src/backup/snapshot';
 import { webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
 import { listRemoteBackups, openRemoteBackup } from '../src/sidepanel/panels/settings/full-backup';
 
-vi.mock('wxt/browser', () => ({ browser: { permissions: { request: async () => true } } }));
+vi.mock('wxt/browser', () => ({
+  browser: { permissions: { contains: async () => true, request: async () => true } },
+}));
 vi.mock('../src/sidepanel/theme-registry.svelte', () => ({ isCustomId: () => false }));
 
 const origin = 'https://archive.invalid';
@@ -77,6 +79,38 @@ const memory = () => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('the run queue', () => {
+  it('uses the destination, login and passphrase saved when a forced run was dispatched', async () => {
+    const reached = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const uploads: { config: ReturnType<typeof parseConfig>; bytes: Uint8Array }[] = [];
+    const { data, deps } = setup((config) => ({
+      put: async (_name, bytes) => {
+        uploads.push({ config: config as ReturnType<typeof parseConfig>, bytes });
+        reached.resolve();
+        await finish.promise;
+      },
+    }));
+    const a = runBackup(deps, true);
+    await reached.promise;
+    const b = { ...dav, url: `${origin}/b`, password: 'login-b' };
+    data[CONFIG_KEY] = { ...cfg, webdav: b, passphrase: 'phrase-b' };
+    const queued = runBackup(deps, true);
+    data[CONFIG_KEY] = {
+      ...cfg,
+      webdav: { ...b, url: `${origin}/c`, password: 'login-c' },
+      passphrase: 'phrase-c',
+    };
+    finish.resolve();
+    await a;
+    const result = await queued;
+    expect(uploads.map(({ config }) => config.webdav)).toEqual([dav, b]);
+    expect(result.to).toBe(`enc:webdav:${b.url}`);
+    expect(data[STATUS_KEY]).toEqual(result);
+    await expect(decode(uploads[1]?.bytes ?? new Uint8Array(), 'phrase-b')).resolves.toMatchObject({
+      customCss: 'original',
+    });
+  });
+
   it('a queued alarm does not upload after its schedule is switched off', async () => {
     const reached = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
@@ -184,7 +218,8 @@ describe('restore through a redirected WebDAV folder', () => {
           ok: false,
           needsPassphrase: true,
         });
-        expect(calls).toEqual(['PROPFIND /alias', `GET /canonical/${name}`]);
+        expect(calls).toEqual(['PROPFIND /alias', `GET /canonical/${name}`, `GET /alias/${name}`]);
+        calls.pop();
         calls.pop();
       }
       const result = await openRemoteBackup(config, name, passphrase ?? '');

@@ -51,7 +51,7 @@ $effect(() => {
 });
 
 /** Runs on a click, because permission requests need a user gesture. */
-async function save(next: BackupConfig, manual = false): Promise<void> {
+async function save(next: BackupConfig, manual = false): Promise<BackupConfig | undefined> {
   error = '';
   saved = false;
   try {
@@ -61,6 +61,7 @@ async function save(next: BackupConfig, manual = false): Promise<void> {
       throw new Error('Permission was not granted, so nothing was saved');
     await browser.storage.local.set({ [CONFIG_KEY]: config });
     saved = true;
+    return config;
   } catch (err) {
     error = err instanceof Error ? err.message : 'Couldn’t save the backup settings';
   }
@@ -103,9 +104,9 @@ async function runNow(): Promise<void> {
   error = '';
   try {
     // Ask from this click even when scheduling is off, then run with the saved form.
-    await save(cfg, true);
-    if (error) return;
-    const r: BackupStatus = await browser.runtime.sendMessage({ type: 'runBackup' });
+    const config = await save(cfg, true);
+    if (!config) return;
+    const r: BackupStatus = await browser.runtime.sendMessage({ type: 'runBackup', config });
     if (r?.error) error = r.error;
   } catch (err) {
     error = err instanceof Error ? err.message : 'Backup failed';

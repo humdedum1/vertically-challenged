@@ -90,6 +90,7 @@ async function openFull(file: File): Promise<void> {
 }
 
 let remoteNames = $state<string[] | null>(null);
+let remoteShown = $state(10);
 /** Why `remoteNames` may be incomplete, shown beside the picker so it is seen. */
 let remoteNotes = $state<string[]>([]);
 let remoteBusy = $state(false);
@@ -109,6 +110,7 @@ async function showRemote(): Promise<void> {
       (w) => notes.push(w),
     );
     if (cfg !== saved) throw new Error('The backup settings changed; list the backups again');
+    remoteShown = 10;
     remoteNames = names;
     remoteNotes = notes;
   } catch (err) {
@@ -337,10 +339,13 @@ function reset(): void {
         {/if}
         {#if remoteNames.length}
           <ul class="remote" aria-label="Backups on the server">
-            {#each remoteNames.slice(0, 10) as n (n)}
+            {#each remoteNames.slice(0, remoteShown) as n (n)}
               <li><span>{n}</span><Button disabled={remoteBusy || applying} onclick={() => openRemote(n)}>Restore</Button></li>
             {/each}
           </ul>
+          {#if remoteNames.length > remoteShown}
+            <Button disabled={remoteBusy || applying} onclick={() => (remoteShown += 10)}>Show more backups</Button>
+          {/if}
         {:else}
           <p class="hint" role="status">
             {remoteNotes.length ? 'No backups found in the part of the list the server returned.' : 'No backups found on the server yet.'}

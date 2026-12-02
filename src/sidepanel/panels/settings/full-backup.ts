@@ -77,10 +77,7 @@ export async function openFullBackup(file: File, passphrase: string): Promise<Op
 }
 
 /** Call from a click with the saved config: synchronous up to the access request. */
-async function remoteTarget(
-  cfg: BackupConfig,
-  unchanged: () => boolean,
-): Promise<BackupTarget & Required<Pick<BackupTarget, 'list' | 'get'>>> {
+async function remoteTarget(cfg: BackupConfig, unchanged: () => boolean) {
   const t = makeTarget(cfg, () => ({ put: async () => {} }));
   if (cfg.target === 'downloads' || !t.list || !t.get)
     throw new Error('Choose and save a server under Automatic backups first');
@@ -88,15 +85,23 @@ async function remoteTarget(
   const origin = cfg.target === 'webdav' && originPattern(cfg.webdav.url);
   const access = origin ? { origins: [origin] } : requiredAccess(cfg);
   // The framed Firefox popup has no permissions API; each request still checks or needs the grant.
-  if (browser.permissions) {
-    const granted = await (async () => browser.permissions.request(access as never))().catch(
+  const permissions = browser.permissions;
+  let granted: boolean | undefined;
+  if (permissions) {
+    granted = await (async () => permissions.request(access as never))().catch(
       // An unsupported pattern (a Firefox port) isn't a denial; OxiCloud alone requires the grant.
-      () => cfg.target !== 'oxicloud',
+      () => (cfg.target === 'oxicloud' ? false : undefined),
     );
-    if (!granted) throw new Error('Permission was not granted, so nothing was read');
+    if (granted === false) throw new Error('Permission was not granted, so nothing was read');
   }
-  if (!unchanged()) throw new Error('The backup settings changed; list the backups again');
-  return t as BackupTarget & Required<Pick<BackupTarget, 'list' | 'get'>>;
+  const check = async () => {
+    if (!unchanged()) throw new Error('The backup settings changed; list the backups again');
+    if (granted && !(await permissions.contains(access as never).catch(() => false)))
+      throw new Error('Permission was revoked; grant access and try again');
+    if (!unchanged()) throw new Error('The backup settings changed; list the backups again');
+  };
+  await check();
+  return { t: t as BackupTarget & Required<Pick<BackupTarget, 'list' | 'get'>>, check };
 }
 
 /** The target behind the shown listing: opening reads from the folder that listing resolved. */
@@ -109,10 +114,14 @@ export async function listRemoteBackups(
   unchanged = () => true,
   warn?: (message: string) => void,
 ): Promise<string[]> {
-  const t = await remoteTarget(cfg, unchanged);
+  const { t, check } = await remoteTarget(cfg, unchanged);
+  const notes: string[] = [];
+  const names = await t.list((message) => notes.push(message));
+  await check();
   listed = { cfg, t };
+  for (const message of notes) warn?.(message);
   // The picker keys its rows by name, so a name a server lists twice must appear once.
-  return [...new Set(await t.list(warn))]
+  return [...new Set(names)]
     .filter((n) => BACKUP_FILE.test(n))
     .sort()
     .reverse();
@@ -125,15 +134,15 @@ export async function openRemoteBackup(
   unchanged = () => true,
 ): Promise<Opened> {
   if (!BACKUP_FILE.test(name)) return { ok: false, error: 'Not a backup file name' };
-  const fresh = await remoteTarget(cfg, unchanged);
+  const { t: fresh, check } = await remoteTarget(cfg, unchanged);
   // Same saved config object as the listing (a changed config is a new object): reuse its target
   // for the folder a WebDAV listing resolved. Others get a fresh one: a Dropbox token may have
   // expired, and OxiCloud must check its drive layout again before reading.
   const t = listed?.cfg === cfg && cfg.target === 'webdav' ? (listed.t as typeof fresh) : fresh;
   const open = (bytes: Uint8Array) => openFullBackupBytes(bytes, passphrase);
-  return t.open
-    ? t.open(name, open, (result) => result.ok || result.needsPassphrase === true)
-    : open(await t.get(name));
+  const result = t.open ? await t.open(name, open, check) : await open(await t.get(name));
+  await check();
+  return result;
 }
 
 /** Additive parts only; settings and themes are applied by the caller (they own that state). */

@@ -1,3 +1,4 @@
+import './xml-dom';
 // PR #47 review round 12 (item 73): S3 names listed twice, and a WebDAV alias whose canonical
 // collection href has no trailing slash.
 import { afterEach, expect, it, vi } from 'vitest';

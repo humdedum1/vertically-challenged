@@ -5,7 +5,9 @@ import { buildFullBackup } from '../src/backup/snapshot';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
 import { listRemoteBackups, openRemoteBackup } from '../src/sidepanel/panels/settings/full-backup';
 
-vi.mock('wxt/browser', () => ({ browser: { permissions: { request: async () => true } } }));
+vi.mock('wxt/browser', () => ({
+  browser: { permissions: { contains: async () => true, request: async () => true } },
+}));
 vi.mock('../src/sidepanel/theme-registry.svelte', () => ({ isCustomId: () => false }));
 afterEach(() => vi.unstubAllGlobals());
 

@@ -1,3 +1,4 @@
+import './xml-dom';
 // PR #47 review round 13 (item 73): a slashless WebDAV alias whose canonical folder type is
 // withheld, and an S3 continuation answered with an unreadable HTTP 200 body.
 import { expect, it } from 'vitest';

@@ -1,3 +1,4 @@
+import './xml-dom';
 // PR #47 review round 10 (item 73): WebDAV prolog comments before a bare DOCTYPE, OxiCloud
 // restore after a drive layout change, and S3 listings past the first 1,000 keys.
 import { afterEach, expect, it, vi } from 'vitest';

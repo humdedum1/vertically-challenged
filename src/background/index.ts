@@ -216,7 +216,7 @@ export function startBackground(): void {
   /** Set by the "focus search" shortcut when the panel isn't connected yet. */
   const pendingFocus = new Set<number>();
 
-  async function queryWindow(windowId: number): Promise<TabInfo[]> {
+  async function queryWindow(windowId: number): Promise<TabInfo[] | undefined> {
     try {
       const tabs = await browser.tabs.query({ windowId });
       return tabs
@@ -225,7 +225,7 @@ export function startBackground(): void {
         .filter((t): t is TabInfo => t !== null);
     } catch {
       // Window closed between the event and the query.
-      return [];
+      return undefined;
     }
   }
 
@@ -276,6 +276,7 @@ export function startBackground(): void {
    * Until `ready` every window counts as being queried.
    */
   let querying: Set<number> | 'all' = 'all';
+  const nativeArrivals = new Set<number>();
   void ready.then(() => {
     if (querying === 'all') querying = new Set();
   });
@@ -286,23 +287,49 @@ export function startBackground(): void {
     pending = new ChangeSet();
     if (changes.isEmpty) return;
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
+    const reads = new Map<number, TabInfo[]>();
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
     querying = new Set(changes.resync);
     try {
       await Promise.all([
-        ...[...changes.resync].map(async (w) => resynced.set(w, await queryWindow(w))),
+        ...[...changes.resync].map(async (w) => {
+          const tabs = await queryWindow(w);
+          if (tabs !== undefined) reads.set(w, tabs);
+        }),
         ...[...changes.groupWindows].map(async (w) => groups.set(w, await queryGroups(w))),
       ]);
     } finally {
       querying = new Set();
+    }
+    const current = (w: number) =>
+      !pending.resync.has(w) &&
+      !pending.unlogged.has(w) &&
+      !pending.ops.some((op) => op.windowId === w);
+    const queryOnly = new Set<number>();
+    const replacementWindows = new Set<number>();
+    for (const w of changes.resync) {
+      const tabs = reads.get(w);
+      const replacing = pins.isReplacing(w);
+      if (replacing && (!tabs || !current(w))) continue;
+      if (replacing) replacementWindows.add(w);
+      const accepted = (tabs ?? []).filter((t) => !pins.hasReplacementDeparture(t));
+      for (const t of accepted) {
+        if (!nativeArrivals.has(t.id) && t.pinned && !store.get(t.id)) queryOnly.add(t.id);
+      }
+      resynced.set(w, accepted);
     }
     const patches = store.apply(changes, resynced, groups);
     for (const patch of patches) {
       broadcast(patch.windowId, { type: 'patch', patch });
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
-    await pins.afterFlush(patches.map((p) => p.windowId));
+    await pins.afterFlush(
+      [...patches.map((p) => p.windowId), ...replacementWindows],
+      reads,
+      queryOnly,
+      current,
+    );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   });
 
@@ -339,6 +366,13 @@ export function startBackground(): void {
   function markResync(windowId: number): void {
     pending.resync.add(windowId);
     batcher.schedule();
+  }
+
+  function noteNativeArrival(tabId: number): void {
+    pins.keepAdoptedPin(tabId);
+    if (nativeArrivals.has(tabId)) return;
+    nativeArrivals.add(tabId);
+    setTimeout(() => nativeArrivals.delete(tabId), 5000);
   }
 
   /**
@@ -384,8 +418,10 @@ export function startBackground(): void {
 
   browser.tabs.onCreated.addListener((tab) => {
     const info = toTabInfo(tab);
-    if (info) logOp({ kind: 'create', windowId: tab.windowId, tab: info, index: tab.index });
-    else markResync(tab.windowId);
+    if (info) {
+      noteNativeArrival(info.id);
+      logOp({ kind: 'create', windowId: tab.windowId, tab: info, index: tab.index });
+    } else markResync(tab.windowId);
     void placeChildTab(tab).catch((err: unknown) =>
       console.debug('[vc] child tab placement failed', err),
     );
@@ -420,6 +456,7 @@ export function startBackground(): void {
       );
     const info = toTabInfo(tab);
     if (!info) return;
+    if (changeInfo.pinned !== undefined) noteNativeArrival(info.id);
     if (changeInfo.favIconUrl) noteIcons([info]);
     pending.upserts.set(info.id, info);
     // Pinning reorders the tab strip; group changes may too.
@@ -430,6 +467,7 @@ export function startBackground(): void {
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
     pins.onTabRemoved(tabId, windowId);
     if (isWindowClosing) pins.onWindowClosing(windowId);
+    pins.keepAdoptedPin(tabId, null);
     suspender.onRemoved(tabId);
     void detachedReady.then(async () => {
       if (detachedTabs.delete(tabId)) await saveDetached();
@@ -451,17 +489,30 @@ export function startBackground(): void {
   // The new window is queried rather than given the tab's last known state: Chrome
   // changes a tab on the way (a pinned tab moved by the API arrives unpinned) and reports
   // that against the old window, before the detach.
-  browser.tabs.onAttached.addListener((_id, { newWindowId }) => markResync(newWindowId));
-  browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) =>
-    logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition }),
-  );
+  browser.tabs.onAttached.addListener((id, { newWindowId }) => {
+    noteNativeArrival(id);
+    markResync(newWindowId);
+  });
+  browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) => {
+    pins.keepAdoptedPin(tabId, oldWindowId);
+    logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition });
+  });
   browser.tabs.onReplaced.addListener((added, removed) => {
     // Discards and prerender/instant swaps replace the tab id in place.
-    pins.onReplaced(added, removed);
+    const swap = pins.onReplaced(added, removed);
     pending.removed.add(removed);
+    if (swap.windowId !== undefined) markResync(swap.windowId);
+    else batcher.schedule();
     browser.tabs.get(added).then(
-      (t) => markResync(t.windowId),
-      () => {},
+      (t) => {
+        const source = swap.lookup(toTabInfo(t) ?? undefined);
+        if (source !== undefined && source !== t.windowId) markResync(source);
+        markResync(t.windowId);
+      },
+      () => {
+        const source = swap.lookup();
+        if (source !== undefined) markResync(source);
+      },
     );
   });
 

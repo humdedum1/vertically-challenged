@@ -112,6 +112,7 @@ const MAX_MOVE_RETRIES = 3;
 const MAX_PASSES = 4;
 /** How long a tab our command is pinning may take to show up pinned before reconcile stops waiting. */
 const PENDING_TIMEOUT_MS = 5000;
+const REPLACEMENT_TIMEOUT_MS = 5000;
 /**
  * After a cold start Chrome may restore some windows, or some of a window's pinned tabs,
  * after restart matching ran. For this long, such arrivals are still matched against
@@ -140,6 +141,28 @@ interface ClosingPin {
   incognito: boolean;
   removed: boolean;
   done: Promise<void>;
+}
+
+type PinScope = Pick<TabInfo, 'windowId' | 'incognito'>;
+interface Replacement {
+  ids: number[];
+  departures: Map<number, number | null>;
+  scope?: PinScope;
+  layoutId?: string;
+  unchecked: Set<number>;
+  blocked: boolean;
+  until: number;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+interface RecentPin extends PinScope {
+  layoutId: string;
+  itemId: string;
+  until: number;
+}
+
+function sameScope(a: PinScope, b: PinScope): boolean {
+  return a.windowId === b.windowId && a.incognito === b.incognito;
 }
 
 export class PinManager {
@@ -197,6 +220,10 @@ export class PinManager {
   >();
   /** Dormant items whose tab is being created; a second open of the same item is dropped. */
   private readonly opening = new Set<string>();
+  private readonly replacements = new Map<number, Replacement>();
+  private readonly lostPins = new Map<number, RecentPin>();
+  private readonly queryPins = new Map<number, number>();
+  private readonly queryAdoptions = new Map<number, RecentPin>();
 
   constructor(private readonly deps: PinManagerDeps) {
     this.loaded = this.load().catch((err: unknown) => {
@@ -336,6 +363,7 @@ export class PinManager {
     const now = this.now();
     this.lateUntil = now + LATE_RESTORE_MS;
     const open = windows.filter((w) => {
+      if (this.hasReplacingTabs(this.deps.store.snapshot(w.id).tabs)) return false;
       const id = this.bindings.get(w.id);
       const l = id === undefined ? undefined : this.layouts.get(id);
       return !l || isEmptyLayout(l);
@@ -380,7 +408,13 @@ export class PinManager {
     );
     if (!structured.length) return;
     const plain = this.deps.windows().filter((w) => {
-      if (w.incognito || this.closed.has(w.id)) return false;
+      if (
+        w.incognito ||
+        this.closed.has(w.id) ||
+        this.isReplacing(w.id) ||
+        this.hasReplacingTabs(this.deps.store.snapshot(w.id).tabs)
+      )
+        return false;
       const id = this.bindings.get(w.id);
       const l = id === undefined ? undefined : this.layouts.get(id);
       return (
@@ -525,7 +559,7 @@ export class PinManager {
       const windows = ids.flatMap((windowId) => {
         const tabs = this.deps.store.snapshot(windowId).tabs;
         const l = this.boundLayout(windowId);
-        if ((l && !isEmptyLayout(l)) || tabs.length === 0) return [];
+        if ((l && !isEmptyLayout(l)) || tabs.length === 0 || this.hasReplacingTabs(tabs)) return [];
         return [this.lateWindow(windowId, tabs)];
       });
       const matches = matchLayouts(this.lateCandidateLayouts(), windows);
@@ -540,6 +574,7 @@ export class PinManager {
 
   /** resolveLate for one window that has waited LATE_SETTLE_MAX_MS. */
   private matchOneLate(windowId: number, tabs: readonly TabInfo[]): boolean {
+    if (this.hasReplacingTabs(tabs)) return false;
     const m = matchLayouts(this.lateCandidateLayouts(), [this.lateWindow(windowId, tabs)]).get(
       windowId,
     );
@@ -560,9 +595,14 @@ export class PinManager {
     if (!l) return false;
     const items = flattenItems(l);
     const known = new Set(items.map((i) => i.tabId));
-    const fresh = tabs.filter((t) => t.pinned && !known.has(t.id) && !this.pending.has(t.id));
+    const fresh = tabs.filter(
+      (t) =>
+        t.pinned && !known.has(t.id) && !this.pending.has(t.id) && !this.replacements.has(t.id),
+    );
     if (fresh.length === 0) return false;
-    const dormant = items.filter((i) => i.tabId === null || !this.deps.store.get(i.tabId));
+    const dormant = items.filter(
+      (i) => i.tabId === null || (!this.replacements.has(i.tabId) && !this.deps.store.get(i.tabId)),
+    );
     if (dormant.length === 0) return false;
     const bind = pair(
       dormant,
@@ -709,44 +749,227 @@ export class PinManager {
   // --- Events ----------------------------------------------------------------------------
 
   /** Called after each TabStore flush with the windows its patches touched. */
-  afterFlush(windowIds: Iterable<number>): Promise<void> {
+  afterFlush(
+    windowIds: Iterable<number>,
+    reads: ReadonlyMap<number, TabInfo[]> = new Map(),
+    queryOnly: ReadonlySet<number> = new Set(),
+    current: (windowId: number) => boolean = () => true,
+  ): Promise<void> {
     const ids = [...new Set(windowIds)];
     const seq = ++this.seq;
-    return this.exclusive(() => this.publish(this.pass(ids, seq, null)));
-  }
-
-  /**
-   * Chrome can swap a tab for a new id in place (discarding it, prerender swaps). Items,
-   * pending commands and given-up orders follow the new id, so the item keeps its tab
-   * instead of turning dormant next to a second item minted for the "new" tab. Queued, so
-   * it lands before the flush that shows the new id.
-   */
-  onReplaced(added: number, removed: number): void {
-    void this.exclusive(() => {
-      const changed = new Set<number>();
-      for (const [w, id] of this.bindings) {
-        const l = this.layouts.get(id);
-        if (!l || !flattenItems(l).some((i) => i.tabId === removed)) continue;
-        this.layouts.set(
-          id,
-          withTabIds(l, (i) => (i.tabId === removed ? added : i.tabId)),
-        );
-        changed.add(w);
-      }
-      const p = this.pending.get(removed);
-      if (p) {
-        this.pending.delete(removed);
-        this.pending.set(added, p);
-      }
-      for (const [w, order] of this.stale) {
-        if (order.includes(removed))
-          this.stale.set(
-            w,
-            order.map((id) => (id === removed ? added : id)),
-          );
-      }
+    const now = this.now();
+    for (const [id, until] of this.queryPins) if (until <= now) this.queryPins.delete(id);
+    for (const map of [this.lostPins, this.queryAdoptions])
+      for (const [id, row] of map) if (row.until <= now) map.delete(id);
+    // Earlier queued commands can see the updated store before this pass runs.
+    for (const id of queryOnly) this.queryPins.set(id, now + REPLACEMENT_TIMEOUT_MS);
+    return this.exclusive(() => {
+      const verified = this.verifyReplacements(reads, current);
+      const changed = this.pass(ids, seq, null);
+      for (const w of verified) changed.add(w);
       this.publish(changed);
     });
+  }
+
+  onReplaced(added: number, removed: number) {
+    const before = this.replacements.get(removed);
+    const after = this.replacements.get(added);
+    let chain = before ?? after;
+    if (!chain) {
+      const entry: Replacement = {
+        ids: [],
+        departures: new Map(),
+        unchecked: new Set(),
+        blocked: false,
+        until: this.now() + REPLACEMENT_TIMEOUT_MS,
+        timer: setTimeout(
+          () => void this.exclusive(() => this.expireReplacement(entry)),
+          REPLACEMENT_TIMEOUT_MS,
+        ),
+      };
+      chain = entry;
+    }
+    if (after || added === removed || (before && before.ids.at(-1) !== removed)) {
+      chain.blocked = true;
+      if (after) after.blocked = true;
+    }
+    for (const id of [removed, added]) {
+      const loss = this.lostPins.get(id);
+      this.observeReplacement(
+        chain,
+        this.deps.store.get(id) ?? (loss && loss.until > this.now() ? loss : undefined),
+      );
+      if (!this.replacements.has(id)) {
+        this.replacements.set(id, chain);
+        chain.ids.push(id);
+      }
+    }
+    this.replacements.get(removed)?.departures.set(removed, null);
+    chain.unchecked.add(added);
+    return {
+      windowId: chain.scope?.windowId,
+      lookup: (tab?: TabInfo) => {
+        if (this.replacements.get(added) !== chain || chain.until <= this.now()) return;
+        this.observeReplacement(chain, tab);
+        chain.unchecked.delete(added);
+        return chain.scope?.windowId;
+      },
+    };
+  }
+
+  private observeReplacement(chain: Replacement, tab?: PinScope): void {
+    if (!tab) return;
+    if (chain.scope && !sameScope(chain.scope, tab)) chain.blocked = true;
+    else if (!chain.scope) {
+      chain.scope = { windowId: tab.windowId, incognito: tab.incognito };
+      chain.layoutId = this.bindings.get(tab.windowId);
+    }
+  }
+
+  keepAdoptedPin(tabId: number, departed?: number | null): void {
+    this.queryPins.delete(tabId);
+    this.queryAdoptions.delete(tabId);
+    if (departed !== undefined) {
+      this.lostPins.delete(tabId);
+      const chain = this.replacements.get(tabId);
+      if (chain) {
+        chain.blocked = true;
+        if (chain.departures.get(tabId) !== null) chain.departures.set(tabId, departed);
+      }
+    }
+  }
+
+  hasReplacementDeparture(tab: TabInfo): boolean {
+    const departure = this.replacements.get(tab.id)?.departures.get(tab.id);
+    return departure === null || departure === tab.windowId;
+  }
+
+  isReplacing(windowId: number): boolean {
+    return [...this.replacements.values()].some((chain) => chain.scope?.windowId === windowId);
+  }
+
+  private hasReplacingTabs(tabs: readonly TabInfo[]): boolean {
+    return tabs.some((t) => this.replacements.has(t.id));
+  }
+
+  private forgetReplacement(chain: Replacement): void {
+    clearTimeout(chain.timer);
+    for (const id of chain.ids) this.replacements.delete(id);
+  }
+
+  private expireReplacement(chain: Replacement): void {
+    const windows = new Set<number>();
+    if (chain.scope) windows.add(chain.scope.windowId);
+    for (const id of chain.ids) {
+      const t = this.deps.store.get(id);
+      if (t) windows.add(t.windowId);
+    }
+    this.forgetReplacement(chain);
+    this.publish(this.pass([...windows], 0, null));
+  }
+
+  private verifyReplacements(
+    reads: ReadonlyMap<number, TabInfo[]>,
+    current: (windowId: number) => boolean,
+  ): Set<number> {
+    const changed = new Set<number>();
+    if (!this.replacements.size) return changed;
+    const usable = [...reads].filter(([w]) => current(w) && !this.closed.has(w));
+    // Competing window reads must invalidate a claim before either one can bind it.
+    for (const [, tabs] of usable) {
+      for (const tab of tabs) {
+        const chain = this.replacements.get(tab.id);
+        if (chain) this.observeReplacement(chain, tab);
+      }
+    }
+    for (const [windowId, tabs] of usable) {
+      for (const tab of tabs) {
+        const chain = this.replacements.get(tab.id);
+        const live = this.deps.store.get(tab.id);
+        if (
+          !chain ||
+          chain.blocked ||
+          chain.until <= this.now() ||
+          chain.unchecked.size ||
+          chain.ids.at(-1) !== tab.id ||
+          !tab.pinned ||
+          tab.windowId !== windowId ||
+          !live?.pinned ||
+          !sameScope(live, tab) ||
+          chain.ids
+            .slice(0, -1)
+            .some((id) => tabs.some((t) => t.id === id) || this.deps.store.get(id))
+        )
+          continue;
+        if (this.rebindReplacement(tab, chain)) changed.add(windowId);
+        this.forgetReplacement(chain);
+      }
+    }
+    return changed;
+  }
+
+  private rebindReplacement(tab: TabInfo, chain: Replacement): boolean {
+    const { id, windowId, incognito } = tab;
+    const [source] = chain.ids;
+    let layout = this.boundLayout(windowId);
+    if (
+      source === undefined ||
+      !layout ||
+      layout.incognito !== incognito ||
+      (chain.layoutId !== undefined && chain.layoutId !== layout.id)
+    )
+      return false;
+    const items = flattenItems(layout);
+    const rowFor = (tabId: number) => {
+      const loss = this.lostPins.get(tabId);
+      return items.find(
+        (row) =>
+          row.tabId === tabId ||
+          (row.tabId === null &&
+            loss &&
+            row.id === loss.itemId &&
+            loss.layoutId === layout?.id &&
+            loss.until > this.now() &&
+            sameScope(loss, tab)),
+      );
+    };
+    const original = rowFor(source);
+    if (!original) return false;
+    const copies: PinItem[] = [];
+    for (const candidate of chain.ids.slice(1)) {
+      const copy = rowFor(candidate);
+      if (!copy) continue;
+      const adoption = this.queryAdoptions.get(candidate);
+      if (
+        copy === original ||
+        !adoption ||
+        copy.id !== adoption.itemId ||
+        adoption.layoutId !== layout.id ||
+        adoption.until <= this.now() ||
+        !sameScope(adoption, tab)
+      )
+        return false;
+      copies.push(copy);
+    }
+    for (const copy of copies) layout = removeItem(layout, copy.id);
+    this.layouts.set(
+      layout.id,
+      withTabIds(layout, (row) => (row.id === original.id ? id : row.tabId)),
+    );
+    const p = this.pending.get(source);
+    if (p && (p.windowId === windowId || p.windowId === null)) {
+      clearTimeout(p.timer);
+      this.pending.delete(source);
+      this.expect(id, p.windowId);
+    }
+    const order = this.stale.get(windowId);
+    if (order?.includes(source))
+      this.stale.set(
+        windowId,
+        order.map((t) => (t === source ? id : t)),
+      );
+    for (const old of chain.ids) this.lostPins.delete(old);
+    return true;
   }
 
   /** Freeze the last complete layout before shutdown's tab-removal events are flushed. */
@@ -899,6 +1122,7 @@ export class PinManager {
     const l = this.layoutOf(windowId);
     const next = fn(l);
     if (next === l) return;
+    this.keepEditedPins(l, next);
     this.layouts.set(l.id, { ...next, id: l.id });
     // A fresh edit gets a fresh set of attempts at moving Chrome.
     this.stale.delete(windowId);
@@ -907,6 +1131,24 @@ export class PinManager {
     const changed = this.pass([windowId], 0, windowId);
     changed.add(windowId);
     this.publish(changed);
+  }
+
+  private keepEditedPins(before: WindowLayout, after: WindowLayout): void {
+    for (const [tabId, pin] of this.queryAdoptions) {
+      if (pin.layoutId !== before.id) continue;
+      const old = findNode(before, pin.itemId);
+      const next = findNode(after, pin.itemId);
+      if (
+        !old ||
+        !next ||
+        old.zone !== next.zone ||
+        old.parent?.id !== next.parent?.id ||
+        flattenItems(before).findIndex((row) => row.id === pin.itemId) !==
+          flattenItems(after).findIndex((row) => row.id === pin.itemId) ||
+        JSON.stringify(old.node) !== JSON.stringify(next.node)
+      )
+        this.queryAdoptions.delete(tabId);
+    }
   }
 
   // --- Panel commands that need the queue -------------------------------------------------
@@ -1068,6 +1310,8 @@ export class PinManager {
 
       const touched: number[] = [];
       for (const [id, l] of work) {
+        const before = this.layouts.get(id);
+        if (before && before !== l) this.keepEditedPins(before, l);
         this.layouts.set(id, l);
         const w = owner.get(id);
         if (w !== undefined && w !== windowId) touched.push(w);
@@ -1330,15 +1574,49 @@ export class PinManager {
     const resumed = this.resume.delete(windowId);
     const settling = this.settlePending(windowId);
     const pending = new Map([...this.pending].map(([id, p]) => [id, p.windowId]));
+    const replacing = new Set<number>();
+    if (this.replacements.size) {
+      for (const t of tabs) if (t.pinned && this.replacements.has(t.id)) replacing.add(t.id);
+      for (const { tabId } of flattenItems(layout))
+        if (tabId !== null && this.replacements.has(tabId)) replacing.add(tabId);
+      for (const id of this.replacements.keys()) {
+        const loss = this.lostPins.get(id);
+        if (loss?.layoutId === layout.id && loss.windowId === windowId && loss.until > this.now())
+          replacing.add(id);
+      }
+    }
     const r = reconcile(layout, windowId, tabs, store, {
       inFlight: own || staleness !== 'none' || resumed || moving || settling,
       pending,
+      replacing,
     });
-    if (r.changed) this.layouts.set(layout.id, r.layout);
-    if (r.moves.length === 0) this.retries.delete(windowId);
-    else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
+    if (r.changed) {
+      this.rememberPins(windowId, layout, r.layout);
+      this.layouts.set(layout.id, r.layout);
+    }
+    if (!replacing.size) {
+      if (r.moves.length === 0) this.retries.delete(windowId);
+      else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
+    }
     if (resumed) void this.writeMoving();
     return flipped || late || urlsChanged ? { ...r, changed: true } : r;
+  }
+
+  private rememberPins(windowId: number, before: WindowLayout, after: WindowLayout): void {
+    const previous = new Map(flattenItems(before).map((row) => [row.id, row.tabId]));
+    const now = this.now();
+    for (const row of flattenItems(after)) {
+      const old = previous.get(row.id);
+      const pin = { windowId, incognito: after.incognito, layoutId: after.id, itemId: row.id };
+      if (old != null && row.tabId === null && !this.deps.store.get(old)) {
+        this.lostPins.set(old, { ...pin, until: now + REPLACEMENT_TIMEOUT_MS });
+      } else if (old === undefined && row.tabId !== null) {
+        const until = this.queryPins.get(row.tabId);
+        if (until !== undefined && until > now)
+          this.queryAdoptions.set(row.tabId, { ...pin, until });
+        this.queryPins.delete(row.tabId);
+      }
+    }
   }
 
   /**
@@ -1378,7 +1656,12 @@ export class PinManager {
       if (!layout) continue;
       for (const item of flattenItems(layout)) {
         // A tab our command is moving here is not a drag back to where it came from.
-        if (item.tabId === null || this.pending.has(item.tabId)) continue;
+        if (
+          item.tabId === null ||
+          this.pending.has(item.tabId) ||
+          this.replacements.has(item.tabId)
+        )
+          continue;
         const t = this.deps.store.get(item.tabId);
         if (!t?.pinned || t.windowId === windowId || this.closed.has(t.windowId)) continue;
         // A full target can't take it; it stays here, dormant, rather than being lost.

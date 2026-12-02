@@ -1128,13 +1128,14 @@ describe('PinManager when Chrome replaces a tab id', () => {
     await pins.loaded;
     await settle();
 
-    pins.onReplaced(20, 10);
+    const swap = pins.onReplaced(20, 10);
     t.resync(1, [
       pinned(20, 1, 'https://a.com/', { discarded: true }),
       pinned(11, 1, 'https://b.com/'),
       tab(12),
     ]);
-    await pins.afterFlush([1]);
+    swap.lookup(t.store.get(20));
+    await pins.afterFlush([1], new Map([[1, t.store.snapshot(1).tabs]]));
     await settle();
 
     const l = pins.layoutOf(1);

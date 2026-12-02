@@ -45,6 +45,7 @@ export function reconcile(
      * item keeps the binding, and no window adopts the tab as a new item.
      */
     pending?: ReadonlyMap<number, number | null>;
+    replacing?: ReadonlySet<number>;
   },
 ): ReconcileResult {
   const pending = opts.pending ?? new Map<number, number | null>();
@@ -65,7 +66,10 @@ export function reconcile(
   for (const orig of flattenItems(layout)) {
     if (orig.tabId === null) continue;
     const t = tabs.get(orig.tabId);
-    if (pending.get(orig.tabId) === windowId && !(t?.pinned && t.windowId === windowId)) {
+    if (
+      opts.replacing?.has(orig.tabId) ||
+      (pending.get(orig.tabId) === windowId && !(t?.pinned && t.windowId === windowId))
+    ) {
       bound.add(orig.tabId);
       continue;
     }
@@ -96,7 +100,14 @@ export function reconcile(
   // One on a URL the layout can't store stays a stray pinned tab until it navigates.
   const budget = MAX_ITEMS - flattenItems(out).length;
   const fresh: PinItem[] = windowTabs
-    .filter((t) => t.pinned && !bound.has(t.id) && !pending.has(t.id) && isLayoutUrl(t.url))
+    .filter(
+      (t) =>
+        t.pinned &&
+        !bound.has(t.id) &&
+        !pending.has(t.id) &&
+        !opts.replacing?.has(t.id) &&
+        isLayoutUrl(t.url),
+    )
     .slice(0, Math.max(0, budget))
     .map((t) => ({
       kind: 'item',
@@ -110,7 +121,9 @@ export function reconcile(
     out = insertItems(out, fresh, { zone: 'pinned', folderId: null, index: out.pinned.length });
   }
 
-  const pinnedIds = new Set(windowTabs.filter((t) => t.pinned).map((t) => t.id));
+  const pinnedIds = new Set(
+    windowTabs.filter((t) => t.pinned && !opts.replacing?.has(t.id)).map((t) => t.id),
+  );
   const liveItems = (l: WindowLayout) =>
     flattenItems(l).filter((i) => i.tabId !== null && pinnedIds.has(i.tabId));
 
@@ -119,11 +132,13 @@ export function reconcile(
 
   // Rule 4: whatever still differs is put right in Chrome.
   const firstUnpinned = windowTabs.find((t) => !t.pinned);
-  const moves = planMoves(
-    windowTabs.map((t) => t.id),
-    liveItems(out).map((i) => i.tabId as number),
-    firstUnpinned?.id ?? null,
-  );
+  const moves = opts.replacing?.size
+    ? []
+    : planMoves(
+        windowTabs.map((t) => t.id),
+        liveItems(out).map((i) => i.tabId as number),
+        firstUnpinned?.id ?? null,
+      );
 
   const changed = out !== layout || transfers.length > 0;
   return { layout: changed ? out : layout, transfers, moves, changed };

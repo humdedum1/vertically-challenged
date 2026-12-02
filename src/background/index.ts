@@ -371,15 +371,19 @@ export function startBackground(): void {
         order = new Set(store.order(expected.windowId));
         tailOrders.set(expected.windowId, order);
       }
-      if (resynced.has(expected.windowId) && order.has(expected.id))
-        finishReplacement(chain, expected);
-      // Unread, or not listed yet: the window's next resync decides, until the chain expires.
-      else if (currentTail(chain, expected.id) && !pendingReplacementChecks.has(chain))
+      if (
+        resynced.has(expected.windowId) &&
+        order.has(expected.id) &&
+        finishReplacement(chain, expected)
+      )
+        continue;
+      // A later read can still find the tail pinned, until the chain expires.
+      if (currentTail(chain, expected.id) && !pendingReplacementChecks.has(chain))
         pendingReplacementChecks.set(chain, expected);
     }
-    // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
+    // A read can confirm pin order even when the window has no patch.
     await pins.afterFlush(
-      patches.map((p) => p.windowId),
+      [...resynced.keys(), ...patches.map((p) => p.windowId)],
       (id) => queryOnly.has(id) && !pending.arrivals.has(id) && !pending.removed.has(id),
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
@@ -596,7 +600,7 @@ export function startBackground(): void {
   function finishReplacement(
     chain: ReplacementChain,
     expected: ReplacementScope & { id: number },
-  ): void {
+  ): boolean {
     const { id, windowId, incognito } = expected;
     const live = store.get(id);
     const [first, ...rest] = chain.ids;
@@ -606,7 +610,7 @@ export function startBackground(): void {
       live.windowId !== windowId ||
       live.incognito !== incognito
     )
-      return;
+      return false;
     pins.onReplaced(live, first, rest.slice(0, -1), () => {
       const newer = pending.upserts.get(id);
       if (
@@ -625,6 +629,7 @@ export function startBackground(): void {
       if (chain.releaseAdoptions.size === 0) clearTimeout(chain.timer);
       return true;
     });
+    return true;
   }
 
   browser.tabs.onReplaced.addListener((added, removed) => {

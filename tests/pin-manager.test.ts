@@ -2586,6 +2586,89 @@ it('K1: publishes the moving marker before clearing a saved held order', async (
   expect(t.store.order(1)).toEqual([12, 11, 20]);
 });
 
+it.each([false, true])(
+  'keeps a saved panel order across a wake at the moving-to-held handoff (held write committed: %s)',
+  async (committed) => {
+    const a = pinned(10, 1, 'https://a.test/');
+    const b = pinned(11, 1, 'https://b.test/');
+    const c = pinned(12, 1, 'https://c.test/');
+    const next = pinned(20, 1, a.url);
+    const original = layout(1, [item('a', a.url, 10), item('b', b.url, 11), item('c', c.url, 12)]);
+    const t = setup({
+      windows: { 1: [a, b, c] },
+      local: { [LAYOUTS_KEY]: stored([original], [{ windowId: 1, layoutId: original.id }]) },
+      session: { [ALIVE_KEY]: true },
+      move: async () => {
+        throw new Error('Tabs cannot be edited right now');
+      },
+    });
+    vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(0);
+    await pins.mutate(1, (l) => {
+      const [first, second, third] = l.pinned;
+      if (!first || !second || !third) throw new Error('Missing saved pins');
+      return { ...l, pinned: [first, third, second] };
+    });
+    await vi.advanceTimersByTimeAsync(300);
+    const remainingOrder = (layout: WindowLayout) =>
+      flattenItems(layout)
+        .map((i) => i.id)
+        .filter((id) => id === 'b' || id === 'c');
+    expect(t.moves.length).toBeGreaterThan(0);
+    expect(t.session.data.get(MOVING_KEY)).toEqual([1]);
+    const saved = (t.local.data.get(LAYOUTS_KEY) as LayoutStore).layouts[0];
+    if (!saved) throw new Error('Layout was never saved');
+    expect(flattenItems(saved).map((i) => i.id)).toEqual(['a', 'c', 'b']);
+
+    pins.deferReplacementAdoption(
+      20,
+      () => ({ windowId: 1, incognito: false }),
+      () => true,
+      () => 10,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.session.data.get(HELD_KEY)).toMatchObject({
+      order: [],
+      replacements: [{ tabId: 20 }],
+    });
+    const gate = Promise.withResolvers<void>();
+    let pendingHeldOrder = false;
+    const set = t.session.set;
+    t.session.set = async (write) => {
+      if ((write[HELD_KEY] as { order: unknown[] } | undefined)?.order.length) {
+        pendingHeldOrder = true;
+        await gate.promise;
+      }
+      await set(write);
+    };
+    t.resync(1, [next, b, c]);
+    await pins.afterFlush([1]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pendingHeldOrder).toBe(true);
+    if (committed) {
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    const disk = Object.fromEntries(t.session.data);
+    if (!committed) expect.soft(disk[MOVING_KEY]).toEqual([1]);
+    vi.clearAllTimers();
+    const wake = setup({
+      windows: { 1: [next, b, c] },
+      local: Object.fromEntries(t.local.data),
+      session: disk,
+    });
+    const revived = new PinManager(wake.deps);
+    await revived.loaded;
+    await vi.advanceTimersByTimeAsync(6000);
+    expect.soft(remainingOrder(revived.layoutOf(1))).toEqual(['c', 'b']);
+    const persisted = (wake.local.data.get(LAYOUTS_KEY) as LayoutStore).layouts[0];
+    if (!persisted) throw new Error('Layout was never saved after wake');
+    expect.soft(remainingOrder(persisted)).toEqual(['c', 'b']);
+  },
+);
+
 it('retries a held replacement whose session write failed', async () => {
   const t = setup({
     windows: { 1: [pinned(10, 1, 'https://a.test/')] },

@@ -136,7 +136,8 @@ interface Settled {
   windowId: number;
   /** Only an afterFlush called after this point has seen the moves' events. */
   seq: number;
-  timer: ReturnType<typeof setTimeout>;
+  /** Null when the timeout elapsed and the next eligible pass owes a retry. */
+  timer: ReturnType<typeof setTimeout> | null;
 }
 
 interface LostPins {
@@ -862,7 +863,7 @@ export class PinManager {
     const hold = { scope, active, source, until };
     this.replacementAdoptions.set(tabId, hold);
     // Not before load has read what the previous worker held.
-    void this.loaded.then(() => this.writeHeld());
+    void this.loaded.then(() => this.writeOrderState());
     return () => {
       void this.exclusive(() => {
         if (this.replacementAdoptions.get(tabId) !== hold) return;
@@ -1023,6 +1024,47 @@ export class PinManager {
         sources.push(source);
     }
     return sources;
+  }
+
+  private confirmsHeldOrder(
+    layout: WindowLayout,
+    scope: PinScope,
+    tabs: readonly TabInfo[],
+  ): boolean {
+    const positions = new Map(
+      tabs.filter((t) => t.pinned && sameScope(scope, t)).map((t, index) => [t.id, index]),
+    );
+    const tails = new Map<number, number[]>();
+    for (const [id, hold] of this.replacementAdoptions) {
+      if (!hold.active() || !sameScope(hold.scope(), scope)) continue;
+      const source = hold.source();
+      if (source === undefined) continue;
+      const indices = tails.get(source) ?? [];
+      const position = positions.get(id);
+      if (position !== undefined) indices.push(position);
+      tails.set(source, indices);
+    }
+    const losses = this.lost.get(scope.windowId);
+    const lostSources = new Map<string, number>();
+    if (losses?.layoutId === layout.id && losses.incognito === scope.incognito)
+      for (const [id, loss] of losses.tabs) lostSources.set(loss.itemId, id);
+
+    // Use the tail's position to confirm order without binding the source row early.
+    let previous = -1;
+    for (const row of flattenItems(layout)) {
+      const source = row.tabId ?? lostSources.get(row.id);
+      if (source === undefined) continue;
+      let position = positions.get(source);
+      const replacements = tails.get(source);
+      if (replacements) {
+        if (position === undefined && replacements.length === 1) position = replacements[0];
+        else if (position === undefined || replacements.length > 0) return false;
+      }
+      if (position === undefined) continue;
+      if (position <= previous) return false;
+      previous = position;
+    }
+    return true;
   }
 
   private recordPanelEdit(
@@ -1444,7 +1486,8 @@ export class PinManager {
     }
     const unread = this.deps.unread?.();
     const { touched: changed, waiting } = this.transferPinned(unread);
-    const todo = [...new Set([...ids, ...this.skipped, ...changed, ...waiting])];
+    const observed = new Set(ids);
+    const todo = [...new Set([...observed, ...this.skipped, ...changed, ...waiting])];
     const passes = new Map<number, number>();
     for (let w = todo.shift(); w !== undefined; w = todo.shift()) {
       const n = (passes.get(w) ?? 0) + 1;
@@ -1455,7 +1498,7 @@ export class PinManager {
         continue;
       }
       this.skipped.delete(w);
-      const r = this.reconcileOne(w, w === own, seq);
+      const r = this.reconcileOne(w, w === own, observed.has(w) ? seq : 0);
       if (r) {
         if (r.changed) changed.add(w);
         // Fallback for transfers the pre-pass missed.
@@ -1477,7 +1520,7 @@ export class PinManager {
    */
   private reconcileOne(windowId: number, own: boolean, seq: number): ReconcileResult | null {
     const moving = (this.inFlight.get(windowId) ?? 0) > 0;
-    this.ackSettled(windowId, seq);
+    const retry = this.ackSettled(windowId, seq);
     if (this.closed.has(windowId)) return null;
     const { store } = this.deps;
     // The window's tabs and the lookup must describe the same store state, so both are
@@ -1534,10 +1577,9 @@ export class PinManager {
     const order = this.heldOrder.get(windowId);
     const edited = order?.layoutId === layout.id && order.incognito === incognito;
     if (order && !edited) this.heldOrder.delete(windowId);
-    // An order not yet confirmed in Chrome; `own` is left to recordPanelEdit.
-    const unconfirmed = edited || resumed || moving;
+    const ownsOrder = edited || resumed || moving;
     const r = reconcile(layout, windowId, tabs, store, {
-      inFlight: own || unconfirmed || staleness !== 'none' || settling,
+      inFlight: own || ownsOrder || staleness !== 'none' || settling,
       pending,
       holdOrder,
       carried: this.carried,
@@ -1546,6 +1588,17 @@ export class PinManager {
         return !!hold?.active() && sameScope(hold.scope(), tab);
       },
     });
+    const attempts = this.retries.get(windowId) ?? 0;
+    if (retry && attempts >= MAX_MOVE_RETRIES && !r.deferred && !this.inFlight.has(windowId)) {
+      this.retries.delete(windowId);
+      this.stale.set(
+        windowId,
+        tabs.filter((t) => t.pinned).map((t) => t.id),
+      );
+      this.heldOrder.delete(windowId);
+      // A timeout alone is no evidence of a change in which pins exist.
+      return null;
+    }
     if (r.changed) {
       this.layouts.set(layout.id, r.layout);
     }
@@ -1563,20 +1616,32 @@ export class PinManager {
         until: this.now() + REPLACEMENT_TIMEOUT_MS,
       });
     }
-    if (r.changed || this.lost.has(windowId)) this.rememberLosses(windowId, layout, r.layout);
-    // A replacement hold skips this pass's moves; an unconfirmed order must outlast it.
-    if (r.deferred && unconfirmed) this.heldOrder.set(windowId, { layoutId: layout.id, incognito });
-    else if (!holdOrder) {
+    const arriving = [...this.pending.values()].some((p) => p.windowId === windowId);
+    if (r.deferred) {
+      // A hold delays moves. The panel owns the order until a fresh pass confirms it.
+      if (ownsOrder) {
+        if (
+          seq > 0 &&
+          !this.inFlight.has(windowId) &&
+          !arriving &&
+          this.confirmsHeldOrder(layout, scope, tabs)
+        ) {
+          this.heldOrder.delete(windowId);
+          this.retries.delete(windowId);
+        } else {
+          this.heldOrder.set(windowId, { layoutId: layout.id, incognito });
+        }
+      }
+    } else {
       if (r.moves.length === 0) this.retries.delete(windowId);
-      else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
-      // Once nothing is arriving, this pass placed the last pin; Chrome's order counts again.
-      const arriving = [...this.pending.values()].some((p) => p.windowId === windowId);
-      // Checked after ackSettled and issueMoves: a confirmed order whose old batch was just
-      // acknowledged is released, while a new batch keeps it until that batch settles (K1).
-      if (edited && !stale && !this.inFlight.has(windowId) && !arriving)
+      else if (!stale && !this.inFlight.has(windowId)) {
+        if (retry) this.retries.set(windowId, attempts + 1);
+        this.issueMoves(windowId, r.moves);
+      }
+      if (edited && r.moves.length === 0 && !stale && !this.inFlight.has(windowId) && !arriving)
         this.heldOrder.delete(windowId);
     }
-    if (resumed) void this.writeMoving();
+    if (r.changed || this.lost.has(windowId)) this.rememberLosses(windowId, layout, r.layout);
     return flipped || late || urlsChanged ? { ...r, changed: true } : r;
   }
 
@@ -1714,7 +1779,7 @@ export class PinManager {
     this.inFlight.set(windowId, (this.inFlight.get(windowId) ?? 0) + 1);
     void (async () => {
       // Recorded first, so a worker that dies mid-batch knows on wake not to adopt.
-      await this.writeMoving();
+      await this.writeOrderState();
       for (const m of moves) {
         try {
           await this.deps.tabsApi.move(m.tabId, { index: m.index });
@@ -1732,68 +1797,33 @@ export class PinManager {
     })();
   }
 
-  /**
-   * No flush saw the batch (failed moves produce no events). Re-plan with the guard still
-   * on; after MAX_MOVE_RETRIES the batch is dropped and the layout keeps its order.
-   */
+  /** Keep the batch owned until a pass can retry it or hand its order to a hold. */
   private retry(entry: Settled): void {
     if (!this.settled.includes(entry)) return;
-    const w = entry.windowId;
-    const n = (this.retries.get(w) ?? 0) + 1;
-    if (n > MAX_MOVE_RETRIES) {
-      this.retries.delete(w);
-      const pinned = this.deps.store.snapshot(w).tabs.filter((t) => t.pinned);
-      this.stale.set(
-        w,
-        pinned.map((t) => t.id),
-      );
-      this.release(entry);
-      // `stale` still keeps the unchanged order from being adopted; a later native drag counts.
-      if (!this.inFlight.has(w) && this.heldOrder.delete(w)) this.writeHeld();
-      return;
-    }
-    this.retries.set(w, n);
-    // The pass below skips a window waiting for a read; its next one must still not adopt Chrome's order.
-    if (this.waitsForRead(w)) this.resume.add(w);
-    this.release(entry);
-    this.publish(this.pass([w], 0, w));
+    entry.timer = null;
+    this.publish(this.pass([entry.windowId], 0, null));
   }
 
-  /** Releases move batches that settled before this flush was called. */
-  private ackSettled(windowId: number, seq: number): void {
-    for (const e of this.settled.filter((x) => x.windowId === windowId && x.seq < seq)) {
-      this.release(e);
-    }
+  /** A pass can acknowledge a settled batch after a flush or when the retry is due. */
+  private ackSettled(windowId: number, seq: number): boolean {
+    let retry = false;
+    this.settled = this.settled.filter((entry) => {
+      if (entry.windowId !== windowId || (entry.timer !== null && entry.seq >= seq)) return true;
+      if (entry.timer === null) retry = true;
+      else clearTimeout(entry.timer);
+      const remaining = (this.inFlight.get(windowId) ?? 1) - 1;
+      if (remaining > 0) this.inFlight.set(windowId, remaining);
+      else this.inFlight.delete(windowId);
+      return false;
+    });
+    return retry;
   }
 
-  private release(entry: Settled): boolean {
-    const i = this.settled.indexOf(entry);
-    if (i < 0) return false;
-    this.settled.splice(i, 1);
-    clearTimeout(entry.timer);
-    const n = (this.inFlight.get(entry.windowId) ?? 1) - 1;
-    if (n > 0) this.inFlight.set(entry.windowId, n);
-    else {
-      this.inFlight.delete(entry.windowId);
-      void this.writeMoving();
-    }
-    return true;
-  }
-
-  /** Mirrors the windows with moves outstanding into storage.session (see MOVING_KEY). */
-  private writeMoving(): Promise<unknown> {
-    const list = [...new Set([...this.inFlight.keys(), ...this.resume])].sort((a, b) => a - b);
-    const json = JSON.stringify(list);
-    if (this.noPersist || json === this.lastMoving) return this.writes;
-    this.lastMoving = json;
-    this.writes = this.writes
-      .then(() => this.deps.storage.session.set({ [MOVING_KEY]: list }))
-      .catch((err: unknown) => console.warn('[vc] saving move marker failed', err));
-    return this.writes;
-  }
-
-  /** Mirrors the held order and replacements into storage.session (see HELD_KEY). */
-  private writeHeld(): void {
+  /** A handoff between moving and held order must survive a worker restart. */
+  private writeOrderState(): Promise<unknown> {
+    if (this.noPersist) return this.writes;
+    const moving = [...new Set([...this.inFlight.keys(), ...this.resume])].sort((a, b) => a - b);
+    const movingJson = JSON.stringify(moving);
     const replacements: HeldState['replacements'] = [];
     for (const [tabId, hold] of this.replacementAdoptions) {
       const scope = hold.scope();
@@ -1810,16 +1840,17 @@ export class PinManager {
       order: [...this.heldOrder].map(([windowId, o]) => ({ windowId, ...o })),
       replacements,
     };
-    const json = JSON.stringify(held);
-    if (this.noPersist || json === this.lastHeld) return;
-    this.lastHeld = json;
+    const heldJson = JSON.stringify(held);
+    if (movingJson === this.lastMoving && heldJson === this.lastHeld) return this.writes;
+    this.lastMoving = movingJson;
+    this.lastHeld = heldJson;
     this.writes = this.writes
-      .then(() => this.deps.storage.session.set({ [HELD_KEY]: held }))
+      .then(() => this.deps.storage.session.set({ [MOVING_KEY]: moving, [HELD_KEY]: held }))
       .catch((err: unknown) => {
-        // The next publish retries it, unless a newer snapshot is already queued.
-        if (this.lastHeld === json) this.lastHeld = '';
-        console.warn('[vc] saving held pins failed', err);
+        if (this.lastMoving === movingJson && this.lastHeld === heldJson) this.lastHeld = '';
+        console.warn('[vc] saving pin order state failed', err);
       });
+    return this.writes;
   }
 
   // --- Setups ----------------------------------------------------------------------------
@@ -1873,7 +1904,7 @@ export class PinManager {
   // --- Output ----------------------------------------------------------------------------
 
   private publish(changed: ReadonlySet<number>): void {
-    this.writeHeld();
+    void this.writeOrderState();
     for (const w of changed) {
       const l = this.boundLayout(w);
       if (!l) continue;

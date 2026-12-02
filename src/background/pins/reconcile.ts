@@ -31,6 +31,8 @@ export interface ReconcileResult {
   moves: SingleMove[];
   changed: boolean;
   adopted: readonly PinItem[];
+  /** Order adoption and moves waited for a held pin or replacement. */
+  deferred: boolean;
 }
 
 export function reconcile(
@@ -143,7 +145,7 @@ export function reconcile(
       );
 
   const changed = out !== layout || transfers.length > 0;
-  return { layout: changed ? out : layout, transfers, moves, changed, adopted: fresh };
+  return { layout: changed ? out : layout, transfers, moves, changed, adopted: fresh, deferred };
 }
 
 function setFields(l: WindowLayout, id: string, patch: Partial<PinItem>): void {

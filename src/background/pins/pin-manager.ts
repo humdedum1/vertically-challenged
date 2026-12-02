@@ -1534,8 +1534,10 @@ export class PinManager {
     const order = this.heldOrder.get(windowId);
     const edited = order?.layoutId === layout.id && order.incognito === incognito;
     if (order && !edited) this.heldOrder.delete(windowId);
+    // An order not yet confirmed in Chrome; `own` is left to recordPanelEdit.
+    const unconfirmed = edited || resumed || moving;
     const r = reconcile(layout, windowId, tabs, store, {
-      inFlight: own || edited || staleness !== 'none' || resumed || moving || settling,
+      inFlight: own || unconfirmed || staleness !== 'none' || settling,
       pending,
       holdOrder,
       carried: this.carried,
@@ -1562,7 +1564,9 @@ export class PinManager {
       });
     }
     if (r.changed || this.lost.has(windowId)) this.rememberLosses(windowId, layout, r.layout);
-    if (!holdOrder) {
+    // A replacement hold skips this pass's moves; an unconfirmed order must outlast it.
+    if (r.deferred && unconfirmed) this.heldOrder.set(windowId, { layoutId: layout.id, incognito });
+    else if (!holdOrder) {
       if (r.moves.length === 0) this.retries.delete(windowId);
       else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
       // Once nothing is arriving, this pass placed the last pin; Chrome's order counts again.

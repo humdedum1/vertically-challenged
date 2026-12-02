@@ -600,3 +600,23 @@ describe('PR 48 round 7 review cases', () => {
     expect(matchLayouts([work, rival1, rival2], [w1, w2]).get(2)).toBe(undefined);
   });
 });
+
+describe('PR 48 round 8 review cases', () => {
+  it('does not let a tied-strength setup with a distinctive pin hand a window to copied pins', () => {
+    const [p, q, d, e] = [
+      'https://p.test/',
+      'https://q.test/',
+      'https://d.test/',
+      'https://e.test/',
+    ];
+    const docs = ['https://docs.test/a', 'https://docs.test/b'];
+    const work = layout('Work', [], { name: 'Work', tabUrls: docs });
+    const copies = layout('Copies', [item(p), item(q), item(e)], { lastUsed: 10 });
+    const other = layout('Other', [item(p), item(d)]);
+    const w1 = { ...win(1, tabs(p, q, d)), urls: [p, q, d, ...docs] };
+    const w2 = { ...win(2, tabs(p, q)), urls: [p, q] };
+    const w3 = { ...win(3, tabs(e)), urls: [e] };
+    const m = matchLayouts([work, copies, other], [w1, w3], [w1, w2, w3]);
+    expect(m.get(1)?.layoutId).toBe('Work');
+  });
+});

@@ -2433,3 +2433,90 @@ it('still matches a pinless late window whose tabs load after the settle limit',
   await vi.advanceTimersByTimeAsync(2000);
   expect(pins.layoutOf(7).name).toBe('Work');
 });
+
+describe('PR 48 round 8 review cases', () => {
+  const windowInfo = (...ids: number[]) =>
+    ids.map((id) => ({ id, incognito: false, focused: id === 7 }));
+
+  it('reattaches late Staples and keeps a full setup store intact on close', async () => {
+    vi.setSystemTime(1_000_000);
+    const staple = 'https://staple.test/';
+    const [a, b] = ['https://work.test/a', 'https://work.test/b'];
+    const work = layout(1, [], {
+      name: 'Work',
+      essentials: [item('original-staple', staple)],
+      tabUrls: [staple, a, b],
+    });
+    const others = Array.from({ length: MAX_SETUPS - 1 }, (_, i) =>
+      layout(i + 2, [item(`saved-${i}`, `https://other${i}.test/`)]),
+    );
+    const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([work, ...others]) } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(500);
+    t.setWindows(windowInfo(2, 7));
+    t.resync(7, [
+      tab(70, { windowId: 7, url: 'about:blank' }),
+      tab(71, { windowId: 7, url: 'about:blank' }),
+    ]);
+    await pins.afterFlush([7]);
+    await vi.advanceTimersByTimeAsync(7000);
+    t.resync(7, [
+      tab(70, { windowId: 7, url: a }),
+      tab(71, { windowId: 7, url: b }),
+      pinned(72, 7, staple),
+    ]);
+    await pins.afterFlush([7]);
+    await settle();
+    const restored = pins.layoutOf(7);
+    pins.onWindowFocused(7);
+    await vi.advanceTimersByTimeAsync(500);
+    t.setWindows(windowInfo(2));
+    pins.onWindowRemoved(7);
+    t.resync(7, []);
+    await settle();
+    const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    expect({
+      id: restored.id,
+      name: restored.name,
+      staple: restored.essentials[0]?.tabId,
+      missing: [work, ...others].filter(({ id }) => !disk.layouts.some((l) => l.id === id)),
+    }).toEqual({ id: work.id, name: 'Work', staple: 72, missing: [] });
+  });
+
+  it('does not free a timed-out peer’s tie for an assignment that was never bound', async () => {
+    vi.setSystemTime(1_000_000);
+    const [a, b, c, d] = [
+      'https://docs.test/a',
+      'https://docs.test/b',
+      'https://docs.test/c',
+      'https://docs.test/d',
+    ];
+    const wanted = layout(1, [], { name: 'Wanted', tabUrls: [a, b] });
+    const other = layout(2, [], { name: 'Other', tabUrls: [a, b, c, d] });
+    const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored([wanted, other]) } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await vi.advanceTimersByTimeAsync(500);
+    t.setWindows(windowInfo(2, 7));
+    t.resync(7, [tab(70, { windowId: 7, url: 'about:blank' })]);
+    await pins.afterFlush([7]);
+    await vi.advanceTimersByTimeAsync(7000);
+    t.setWindows(windowInfo(2, 7, 8));
+    const tabs = (id: number, urls: string[]) =>
+      urls.map((url, i) => tab(id * 10 + i, { windowId: id, url }));
+    t.resync(8, tabs(8, ['about:blank']));
+    await pins.afterFlush([8]);
+    await vi.advanceTimersByTimeAsync(5650);
+    // Window 7 has fresh evidence and starts settling again; window 8 is at its deadline.
+    t.resync(7, tabs(7, [a, b, c]));
+    t.resync(8, tabs(8, [a, b]));
+    await pins.afterFlush([7, 8]);
+    await vi.advanceTimersByTimeAsync(500);
+    // Window 7's provisional Other evidence disappears before it settles.
+    t.resync(7, tabs(7, [a, b]));
+    await pins.afterFlush([7]);
+    await settle();
+    expect([pins.layoutOf(7).name, pins.layoutOf(8).name]).toEqual([null, null]);
+  });
+});

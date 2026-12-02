@@ -166,6 +166,12 @@ export class PinManager {
   private readonly lateWaiting = new Map<number, { since: number; signature: string }>();
   /** Unmatched timeouts compete for identity without receiving a setup. */
   private readonly lateTimedOut = new Set<number>();
+  /**
+   * Timeouts of windows with no pinned tabs, so nothing of theirs was reconciled. Pins that
+   * arrive later are the browser restoring them. Memory only: after a wake a timeout counts
+   * as pinned, the cautious reading.
+   */
+  private readonly latePinless = new Set<number>();
   /** Timed-out windows a wake found no sign of; unbound if that lasts until the grace ends. */
   private readonly lateUnseen = new Set<number>();
   private savedLateTimeouts = '';
@@ -420,6 +426,7 @@ export class PinManager {
     );
     this.bindings.set(windowId, x.id);
     this.lateTimedOut.delete(windowId);
+    this.latePinless.delete(windowId);
     this.lateCandidates.delete(x.id);
     this.restartMatched.add(windowId);
     this.lateDirty = true;
@@ -474,6 +481,7 @@ export class PinManager {
     this.restartMatched.clear();
     this.lateDone.clear();
     this.lateTimedOut.clear();
+    this.latePinless.clear();
     // Windows still waiting stay queued: resolveLate reconciles them without matching.
     this.lateDirty = true;
     this.markDirty(true);
@@ -530,8 +538,8 @@ export class PinManager {
   private lateEligible(windowId: number, tabs: readonly TabInfo[]): boolean {
     if (
       this.lateDone.has(windowId) ||
-      // A pinless window has nothing reconciled yet, so a timeout does not end its grace.
-      (this.lateTimedOut.has(windowId) && tabs.some((t) => t.pinned)) ||
+      // A pinless timeout reconciled nothing, so it does not end the window's grace.
+      (this.lateTimedOut.has(windowId) && !this.latePinless.has(windowId)) ||
       this.lateCandidates.size === 0 ||
       this.incognitoOf(windowId) !== false
     )
@@ -582,7 +590,8 @@ export class PinManager {
     );
   }
 
-  private matchWaitingLate(): Map<number, Match> {
+  /** Matches for the `due` windows; the others compete but are not committed now. */
+  private matchWaitingLate(due: readonly number[]): Map<number, Match> {
     // The window list can lag behind the tabs, so windows known from elsewhere count too.
     const known = [
       ...this.deps.windows().map((w) => w.id),
@@ -609,7 +618,14 @@ export class PinManager {
       windows.push(w);
       blockers.add(id);
     }
-    return matchLayouts(this.lateCandidateLayouts(), windows, [...open.values()], blockers);
+    const provisional = new Set([...eligible].filter((id) => !due.includes(id)));
+    return matchLayouts(
+      this.lateCandidateLayouts(),
+      windows,
+      [...open.values()],
+      blockers,
+      provisional,
+    );
   }
 
   /** Scores all waiting windows together, then reconciles the windows that are due. */
@@ -624,7 +640,7 @@ export class PinManager {
       else if (!inGrace || quiet || now - since >= LATE_SETTLE_MAX_MS) ids.push(id);
     }
     if (ids.length > 0) {
-      const matches = inGrace ? this.matchWaitingLate() : null;
+      const matches = inGrace ? this.matchWaitingLate(ids) : null;
       const bound: number[] = [];
       for (const id of ids) {
         const m = matches?.get(id);
@@ -655,7 +671,7 @@ export class PinManager {
       return !this.closed.has(id) && this.lateEligible(id, tabs) && !this.holdLate(id, tabs);
     });
     if (due.length === 0) return [];
-    const matches = this.matchWaitingLate();
+    const matches = this.matchWaitingLate(due);
     const bound: number[] = [];
     for (const id of due) {
       const m = matches.get(id);
@@ -666,6 +682,8 @@ export class PinManager {
         bound.push(id);
       } else {
         this.lateTimedOut.add(id);
+        if (this.deps.store.snapshot(id).tabs.some((t) => t.pinned)) this.latePinless.delete(id);
+        else this.latePinless.add(id);
         this.markDirty(true);
       }
     }
@@ -883,6 +901,7 @@ export class PinManager {
     void this.exclusive(() => {
       this.lateWaiting.delete(windowId);
       if (this.lateTimedOut.delete(windowId)) this.markDirty(true);
+      this.latePinless.delete(windowId);
       this.unbind(windowId, true);
       this.publishSetups();
     });

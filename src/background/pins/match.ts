@@ -82,12 +82,15 @@ interface MatchWindow {
  * saved URLs are compared without them. Two or more matching URLs can take priority
  * unless that assignment's own pinned evidence, or the layout's, is distinctive.
  * `blockers` compete and hold back the one setup they would win, but never receive it.
+ * `provisional` windows (not yet due) hold their win the same way, so it releases no tie,
+ * and they keep contending as fully as any unassigned window.
  */
 export function matchLayouts(
   layouts: readonly WindowLayout[],
   windows: readonly MatchWindow[],
   open: readonly MatchWindow[] = windows,
   blockers: ReadonlySet<number> = new Set(),
+  provisional: ReadonlySet<number> = new Set(),
 ): Map<number, Match> {
   const flat = new Map(layouts.map((l) => [l.id, flattenItems(l)]));
   const candidates: {
@@ -156,13 +159,18 @@ export function matchLayouts(
       a.windowId - b.windowId,
   );
 
-  // A window whose strongest pinned match is distinctive keeps pinned priority, as on dev.
+  // A window whose strongest pinned matches are all distinctive keeps pinned priority, as on
+  // dev. A copied-only match at that strength could take the window under that protection.
   const pinnedFirst = new Set<number>();
   const best = new Map<number, number>();
+  const unprotected = new Set<number>();
   for (const c of candidates) {
     if (!best.has(c.windowId)) best.set(c.windowId, c.bind.size);
-    if (c.distinctive && c.bind.size === best.get(c.windowId)) pinnedFirst.add(c.windowId);
+    if (c.bind.size !== best.get(c.windowId)) continue;
+    if (c.distinctive) pinnedFirst.add(c.windowId);
+    else unprotected.add(c.windowId);
   }
+  for (const w of unprotected) pinnedFirst.delete(w);
 
   const out = new Map<number, Match>();
   const taken = new Set<string>();
@@ -177,7 +185,7 @@ export function matchLayouts(
   // Compared without either window's copied pins, so a window that pins a URL scores like one
   // that only has it open.
   const assign = (c: (typeof candidates)[number]) => {
-    if (blockers.has(c.windowId)) {
+    if (blockers.has(c.windowId) || provisional.has(c.windowId)) {
       heldWindows.add(c.windowId);
       heldLayouts.add(c.layout.id);
     } else {
@@ -189,11 +197,13 @@ export function matchLayouts(
     c.matched.filter((url) => !other.copied.has(url)).length -
     other.matched.filter((url) => !c.copied.has(url)).length;
   // An open rival with at least c's evidence. A blocker that holds its setup wins nothing
-  // more, so it keeps only exact ties.
+  // more, so it keeps only exact ties; a provisional hold may still be lost, so it keeps all.
   const contends = (c: (typeof candidates)[number], other: (typeof candidates)[number]) =>
     !out.has(other.windowId) &&
     !taken.has(other.layout.id) &&
-    (heldWindows.has(other.windowId) ? lead(c, other) === 0 : lead(c, other) <= 0);
+    (heldWindows.has(other.windowId) && blockers.has(other.windowId)
+      ? lead(c, other) === 0
+      : lead(c, other) <= 0);
   // Both URL passes weigh the same contenders, so neither reserves a setup the other ties or beats.
   const urlRivals = [...copiedCandidates, ...urlCandidates, ...copiedRivals];
   // Identical evidence cannot identify a window safely; never choose a name by id or recency.

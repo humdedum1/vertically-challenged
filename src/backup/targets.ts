@@ -113,8 +113,9 @@ async function propfind(
   }
 }
 
-function davPath(href: string, base: URL, allowQuery = false): string[] | undefined {
+function davPath(href: string, base: URL, allowQuery = false): string[] | null | undefined {
   if (!href || /[\\\p{Cc}]/u.test(href)) return;
+  let pathname: string;
   try {
     const u = new URL(href, base);
     if (
@@ -126,9 +127,17 @@ function davPath(href: string, base: URL, allowQuery = false): string[] | undefi
       u.hash
     )
       return;
-    const parts = u.pathname.split('/').slice(1).map(decodeURIComponent);
+    pathname = u.pathname;
+  } catch {
+    return;
+  }
+  try {
+    const parts = pathname.split('/').slice(1).map(decodeURIComponent);
     if (!parts.some((part) => /[/\\\p{Cc}]/u.test(part))) return parts;
-  } catch {}
+  } catch {
+    // Alias inference may skip a same-origin href whose percent escapes cannot decode as UTF-8.
+    if (!/%(?![\da-f]{2})/i.test(pathname)) return null;
+  }
 }
 
 function requireDavPath(res: Response, requested: string, what: string): string[] {
@@ -182,8 +191,7 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       return p?.at(-1) === '' ? p.slice(0, -1) : p;
     };
     // An alias may answer with its canonical folder's hrefs and no redirect (dev listed them).
-    // Accept one same-origin collection that holds every other href and a backup; reads still use
-    // the alias, so they stay under the configured folder.
+    // Require one same-origin collection containing the usable hrefs and a backup. Reads use the alias.
     if (
       parent &&
       !resources.some((r) => samePath(pathOf(r.href) ?? [], parent ?? [])) &&
@@ -197,7 +205,7 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
           self &&
           resources.every((o) => {
             const p = pathOf(o.href);
-            return p && (o === r || samePath(p.slice(0, -1), self));
+            return p === null || (p && (o === r || samePath(p.slice(0, -1), self)));
           }) &&
           resources.some((o) => o !== r && BACKUP_FILE.test(pathOf(o.href)?.at(-1) ?? ''));
         return holdsAll ? [self] : [];

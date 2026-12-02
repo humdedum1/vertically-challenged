@@ -17,6 +17,8 @@ const end = '<IsTruncated>false</IsTruncated>';
 const truncated = (token: string) =>
   `<IsTruncated>true</IsTruncated><NextContinuationToken>${token}</NextContinuationToken>`;
 const listing = (content: string) => `<ListBucketResult>${content}</ListBucketResult>`;
+const prefixedListing = (content: string) =>
+  `<s:ListBucketResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">${content}</s:ListBucketResult>`;
 const page1 = () => new Response(listing(row(first) + truncated('tok&#x2B;/=&amp;')));
 const utf16 = (xml: string, littleEndian: boolean) => {
   const text = `\ufeff${xml}`;
@@ -69,6 +71,42 @@ it('reads AWS default-namespace pages and decodes key references once', async ()
   expect(warn).not.toHaveBeenCalled();
 });
 
+it('includes a legacy unqualified key under a prefixed S3 root on page one with a warning', async () => {
+  const { names, tokens, warn } = run(
+    () =>
+      new Response(
+        prefixedListing(`<s:IsTruncated>false</s:IsTruncated><Key>files/${first}</Key>`),
+      ),
+  );
+  expect(await names).toEqual([first]);
+  expect(tokens).toEqual([null]);
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
+});
+
+it('still ignores an unqualified key under a prefixed S3 root on a continuation page', async () => {
+  const { names, tokens, warn } = run(
+    page1,
+    () =>
+      new Response(
+        prefixedListing(`<s:IsTruncated>false</s:IsTruncated><Key>files/${later}</Key>`),
+      ),
+  );
+  expect(await names).toEqual([first]);
+  expect(tokens).toEqual([null, 'tok+/=&']);
+  expect(warn).not.toHaveBeenCalled();
+});
+
+it('allows a trailing Content-Type delimiter on a complete S3 page', async () => {
+  const { names, warn } = run(
+    () =>
+      new Response(listing(`${end}<KeyCount>1</KeyCount>${row(first)}`), {
+        headers: { 'Content-Type': 'application/xml; charset=UTF-8;' },
+      }),
+  );
+  expect(await names).toEqual([first]);
+  expect(warn).not.toHaveBeenCalled();
+});
+
 it.each([
   [
     'a malformed comment',
@@ -84,6 +122,13 @@ it.each([
     () =>
       new Response(`<?xml version="1.0" encoding="UTF-16"?>${listing(end + row(later))}`, {
         headers: { 'Content-Type': 'application/xml; charset=UTF-8' },
+      }),
+  ],
+  [
+    'duplicate charsets before a trailing delimiter',
+    () =>
+      new Response(listing(end + row(later)), {
+        headers: { 'Content-Type': 'application/xml; charset=UTF-8; charset=UTF-8;' },
       }),
   ],
   ['a DTD', () => new Response(`<!DOCTYPE ListBucketResult>${listing(end + row(later))}`)],

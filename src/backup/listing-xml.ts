@@ -162,7 +162,10 @@ function decodeS3Xml(bytes: Uint8Array, contentType: string | null): string {
   while (contentType && index >= 0 && index < contentType.length) {
     params.lastIndex = index;
     const match = params.exec(contentType);
-    if (!match) throw s3Unreadable();
+    if (!match) {
+      if (/^;[\t ]*$/.test(contentType.slice(index))) break;
+      throw s3Unreadable();
+    }
     index = params.lastIndex;
     if (match[1]?.toLowerCase() !== 'charset') continue;
     const label = match[2]?.replace(/\\(.)/g, '$1') ?? match[3] ?? '';
@@ -233,6 +236,11 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
   const rows = own(root, 'Contents');
   const keys = rows.map((row) => field(own(row, 'Key'))).filter(Boolean);
   const bareKeys = own(root, 'Key');
+  if (first && root.prefix) {
+    for (const child of Array.from(root.children)) {
+      if (child.namespaceURI === null && child.localName === 'Key') bareKeys.push(child);
+    }
+  }
   const counts = own(root, 'KeyCount');
   const count = xmlSpace(field(counts));
   const truncated = xmlSpace(field(own(root, 'IsTruncated')));

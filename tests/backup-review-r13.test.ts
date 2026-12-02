@@ -16,7 +16,15 @@ const multi = (...rows: string[]) =>
   new Response(`<d:multistatus xmlns:d="DAV:">${rows.join('')}</d:multistatus>`, { status: 207 });
 const untypedSelf = row('/canonical', '', 404);
 
-it('lists a slashless WebDAV alias whose canonical folder type is withheld', async () => {
+const hrefOnly = (href: string) => `<d:response><d:href>${href}</d:href></d:response>`;
+
+it.each([
+  ['a withheld canonical folder type', [untypedSelf, row(`/canonical/${first}`, '')]],
+  [
+    'an invalid UTF-8 sibling',
+    [hrefOnly('/canonical'), hrefOnly(`/canonical/${first}`), hrefOnly('/canonical/ui-%FF.txt')],
+  ],
+])('lists and restores a slashless WebDAV alias with %s', async (_label, rows) => {
   const bytes = await encode(
     buildFullBackup(
       { settings: DEFAULT_SETTINGS, themes: [], layouts: [], sessions: [], customCss: '.r13 {}' },
@@ -27,7 +35,7 @@ it('lists a slashless WebDAV alias whose canonical folder type is withheld', asy
   const target = webdavTarget(dav, async (url, init) => {
     const path = new URL(String(url)).pathname;
     calls.push(`${init?.method} ${path}`);
-    if (init?.method === 'PROPFIND') return multi(untypedSelf, row(`/canonical/${first}`, ''));
+    if (init?.method === 'PROPFIND') return multi(...rows);
     if (init?.method === 'GET' && path === `/alias/${first}`)
       return new Response(bytes as BodyInit);
     return new Response(null, { status: 404 });
@@ -43,6 +51,14 @@ it.each([
   ['a file-typed self', [row('/canonical', ''), row(`/canonical/${first}`, '')]],
   ['a grandchild', [untypedSelf, row(`/canonical/sub/${first}`, '')]],
   ['another origin', [untypedSelf, row(`https://elsewhere.invalid/canonical/${first}`, '')]],
+  [
+    'a foreign sibling beside a valid backup',
+    [
+      untypedSelf,
+      row(`/canonical/${first}`, ''),
+      row('https://elsewhere.invalid/canonical/note', ''),
+    ],
+  ],
   [
     'a second untyped folder',
     [untypedSelf, row('/other', '', 404), row(`/canonical/${first}`, '')],

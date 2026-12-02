@@ -5,6 +5,7 @@ type Node = { nodeType: number; nodeValue: string };
 type Element = {
   localName: string;
   namespaceURI: string | null;
+  prefix: string | null;
   childNodes: Node[];
   children: Element[];
   textContent: string;
@@ -20,6 +21,7 @@ class TestDOMParser {
       const element: Element = {
         localName: tag.local,
         namespaceURI: tag.uri || null,
+        prefix: tag.prefix || null,
         childNodes: [],
         children: [],
         textContent: '',

@@ -6,6 +6,7 @@ const MAGIC = new TextEncoder().encode('VCBE');
 const PBKDF2_ITERATIONS = 600_000;
 const SALT = 16;
 const IV = 12;
+const TAG = 16;
 /** Largest accepted file and decompressed size; a hostile file can't exhaust memory. */
 export const MAX_BACKUP_BYTES = 50_000_000;
 export const MAX_BACKUP_JSON = 200_000_000;
@@ -13,6 +14,7 @@ export const MAX_BACKUP_JSON = 200_000_000;
 const HEADER = MAGIC.length + 4 + SALT + IV;
 
 export class BackupError extends Error {}
+export class BackupPassphraseRequired extends BackupError {}
 
 /** A response body, refused as soon as it passes the backup size limit (a server can't fill memory). */
 export async function readBody(res: Response): Promise<Uint8Array> {
@@ -106,13 +108,14 @@ export async function decode(bytes: Uint8Array, passphrase = ''): Promise<unknow
   if (bytes.length > MAX_BACKUP_BYTES) throw new BackupError('File is too large to be a backup');
   let gz = bytes;
   if (isEncrypted(bytes)) {
-    if (!passphrase) throw new BackupError('This backup is encrypted: enter its passphrase');
-    if (bytes.length <= HEADER) throw new BackupError('Not a valid backup file');
+    if (bytes.length <= HEADER + TAG) throw new BackupError('Not a valid backup file');
     const iterations = new DataView(bytes.buffer, bytes.byteOffset).getUint32(MAGIC.length);
     // The key is derived before anything can be verified, so a crafted header could pick the
     // cost: allow at most twice ours (every backup so far used PBKDF2_ITERATIONS; raise both together).
     if (iterations < 1 || iterations > 2 * PBKDF2_ITERATIONS)
       throw new BackupError('Not a valid backup file');
+    if (!passphrase)
+      throw new BackupPassphraseRequired('This backup is encrypted: enter its passphrase');
     const salt = bytes.slice(MAGIC.length + 4, MAGIC.length + 4 + SALT);
     const iv = bytes.slice(MAGIC.length + 4 + SALT, HEADER);
     try {

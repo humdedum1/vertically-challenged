@@ -33,8 +33,8 @@ const parts = (customCss: string) => ({
   sessions: [],
   customCss,
 });
-const payload = (day: number, css: string) =>
-  encode(buildFullBackup(parts(css), '1.3.0', date(day)));
+const payload = (day: number, css: string, passphrase = '') =>
+  encode(buildFullBackup(parts(css), '1.3.0', date(day)), passphrase);
 const row = (href: string, props = '<resourcetype/>') =>
   `<response><href>${href}</href><propstat><prop>${props}</prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
 const multi = (...rows: string[]) =>
@@ -152,13 +152,19 @@ describe('restore through a redirected WebDAV folder', () => {
     expect(calls).toEqual(['/alias', `/canonical/${name}`]);
   });
 
-  it.each(['canonical', 'alias'])(
-    'opens a redirected listing with the backup only at /%s',
-    async (folder) => {
+  it.each([
+    { label: 'canonical backup', folder: 'canonical' },
+    { label: 'canonical 404', folder: 'alias' },
+    { label: 'canonical HTTP 200 sign-in page', folder: 'alias', invalid: '<html>Sign in</html>' },
+    { label: 'truncated canonical encrypted header', folder: 'alias', invalid: 'VCBE' },
+    { label: 'locked canonical backup', folder: 'canonical', passphrase: 'fixture' },
+  ])(
+    'opens a backup from a redirected listing with a $label',
+    async ({ folder, invalid, passphrase }) => {
       const config = parseConfig({ target: 'webdav', webdav: { ...dav, url: `${origin}/alias` } });
       const name = backupName(date(1), label);
       const customCss = `/* saved under /${folder} */`;
-      const bytes = await payload(1, customCss);
+      const bytes = await payload(1, customCss, passphrase);
       const calls: string[] = [];
       vi.stubGlobal('fetch', async (u: string | URL, init?: RequestInit) => {
         const url = new URL(u);
@@ -170,10 +176,18 @@ describe('restore through a redirected WebDAV folder', () => {
           return redirectedTo(multi(row(`/canonical/${name}`)), `${origin}/canonical/`);
         return url.pathname === `/${folder}/${name}`
           ? new Response(bytes as BodyInit)
-          : new Response(null, { status: 404 });
+          : new Response(invalid, { status: invalid ? 200 : 404 });
       });
       expect(await listRemoteBackups(config)).toEqual([name]);
-      const result = await openRemoteBackup(config, name, '').catch((err: Error) => err.message);
+      if (passphrase) {
+        expect(await openRemoteBackup(config, name, '')).toMatchObject({
+          ok: false,
+          needsPassphrase: true,
+        });
+        expect(calls).toEqual(['PROPFIND /alias', `GET /canonical/${name}`]);
+        calls.pop();
+      }
+      const result = await openRemoteBackup(config, name, passphrase ?? '');
       expect({ calls, result }).toMatchObject({
         calls: [
           'PROPFIND /alias',

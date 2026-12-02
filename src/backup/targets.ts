@@ -11,6 +11,12 @@ export interface BackupTarget {
   list?(warn?: (message: string) => void): Promise<string[]>;
   /** Reads one backup back: the check after an upload, and restoring from the server. */
   get?(name: string, signal?: AbortSignal): Promise<Uint8Array>;
+  /** Restore can validate each candidate before falling back to the configured folder. */
+  open?<T>(
+    name: string,
+    open: (bytes: Uint8Array) => Promise<T>,
+    accept: (result: T) => boolean,
+  ): Promise<T>;
 }
 
 export interface WebDavConfig {
@@ -202,6 +208,29 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       body: bytes as BodyInit,
       signal,
     });
+  async function read<T>(
+    name: string,
+    open: (bytes: Uint8Array) => T | Promise<T>,
+    accept: (result: T) => boolean,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const folder = readBase;
+    const download = async (url: string) =>
+      readBody(await ok(await f(url, { method: 'GET', headers: auth, signal }), 'WebDAV download'));
+    const fromAlias = () => download(file(name));
+    let bytes: Uint8Array;
+    try {
+      bytes = await download(`${folder}/${encodeURIComponent(name)}`);
+    } catch (err) {
+      if (folder === base || signal?.aborted) throw err;
+      return open(await fromAlias());
+    }
+    const result = await open(bytes);
+    if (folder === base || signal?.aborted || accept(result)) return result;
+    // Keep the validation error if the alias cannot be read either.
+    const alias = await fromAlias().catch(() => undefined);
+    return alias ? open(alias) : result;
+  }
   return {
     async put(name, bytes, signal) {
       // A ? or # would put the name outside the path, and the PUT could replace another file.
@@ -215,20 +244,14 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       await ok(res, 'WebDAV upload');
     },
     list: fileNames,
-    async get(name, signal) {
-      const folder = readBase;
-      const download = async (url: string) =>
-        readBody(
-          await ok(await f(url, { method: 'GET', headers: auth, signal }), 'WebDAV download'),
-        );
-      try {
-        return await download(`${folder}/${encodeURIComponent(name)}`);
-      } catch (err) {
-        if (folder === base || signal?.aborted) throw err;
-        // Some servers redirect PROPFIND but only serve GET through the configured alias.
-        return download(file(name));
-      }
-    },
+    get: (name, signal) =>
+      read(
+        name,
+        (bytes) => bytes,
+        () => true,
+        signal,
+      ),
+    open: read,
   };
 }
 
@@ -391,12 +414,14 @@ export function s3Target(
           const signal = token ? AbortSignal.timeout(S3_PAGE_MS) : undefined;
           const text = await (await ok(await send('GET', url, signal), 'S3 listing')).text();
           pages++;
-          // Keep names even from an unreadable page, but require parsed XML to finish or continue.
-          for (const m of text.matchAll(/<Key>([^<]+)<\/Key>/g)) {
-            const k = unxml(m[1] ?? '');
+          const page = s3ListPage(text);
+          // An unreadable page can still offer recoverable names, but it cannot direct pagination.
+          const keys =
+            page?.keys ??
+            Array.from(text.matchAll(/<Key>([^<]+)<\/Key>/g), (m) => unxml(m[1] ?? ''));
+          for (const k of keys) {
             if (k.startsWith(prefix)) names.add(k.slice(prefix.length));
           }
-          const page = s3ListPage(text);
           if (page?.truncated !== 'true' && page?.truncated !== 'false')
             throw new Error('the S3 server returned a listing that could not be read');
           if (page.truncated === 'false') return [...names];

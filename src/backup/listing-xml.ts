@@ -17,20 +17,29 @@ const qname = `${ncName}(?::${ncName})?`;
 // For processing-instruction targets.
 const xmlName = `[:${ncStart}][:${ncRest}]*`;
 const attribute = `\\s+(${qname})\\s*=\\s*(?:"([^"<]*)"|'([^'<]*)')`;
+// XML 1.0 §2.2 Char, for both literal text and character references.
+const invalidChar = /[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
 
-function decode(value: string): string {
+function decode(value: string, strictChars: boolean): string {
   return value.replace(/&([^;]*);|&/g, (_, entity: string | undefined) => {
     if (entity && Object.hasOwn(entities, entity)) return entities[entity] ?? '';
-    if (entity && /^#(?:\d+|x[\da-f]+)$/i.test(entity)) {
+    if (entity && /^#(?:\d+|x[\da-fA-F]+)$/.test(entity)) {
       const n = entity[1] === 'x' ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
-      if (n > 0 && n <= 0x10ffff) return String.fromCodePoint(n);
+      if (n > 0 && n <= 0x10ffff) {
+        const char = String.fromCodePoint(n);
+        if (!strictChars || !invalidChar.test(char)) return char;
+      }
     }
     throw new Error('Invalid XML entity');
   });
 }
 
 // The MV3 worker has no DOMParser. Element names are kept in the listing's namespace.
-function document(xml: string, namespace?: string): Element | undefined {
+function document(
+  xml: string,
+  { namespace, strictChars = false }: { namespace?: string; strictChars?: boolean },
+): Element | undefined {
+  if (strictChars && invalidChar.test(xml)) return;
   const root: Element = { name: '', children: [], text: '' };
   const frames = [{ tag: '', node: root, namespaces: new Map<string, string>() }];
   const token = new RegExp(
@@ -65,7 +74,7 @@ function document(xml: string, namespace?: string): Element | undefined {
       for (const [, key, double, single] of (attrs ?? '').matchAll(new RegExp(attribute, 'gu'))) {
         if (!key || seen.has(key)) return;
         seen.add(key);
-        const value = decode(double ?? single ?? '');
+        const value = decode(double ?? single ?? '', strictChars);
         if (key === 'xmlns') namespaces.set('', value);
         else if (key.startsWith('xmlns:')) namespaces.set(key.slice(6), value);
       }
@@ -80,7 +89,7 @@ function document(xml: string, namespace?: string): Element | undefined {
       if (!empty) frames.push({ tag: open, node, namespaces });
     } else if (content) {
       if (content.includes(']]>')) return;
-      parent.node.text += decode(content);
+      parent.node.text += decode(content, strictChars);
     }
   }
   return frames.length === 1 && root.children.length === 1 && !root.text.trim()
@@ -95,7 +104,7 @@ const simpleText = (node: Element | undefined) => (node && !node.children.length
 export function davResources(xml: string) {
   let doc: Element | undefined;
   try {
-    doc = document(xml, 'DAV:');
+    doc = document(xml, { namespace: 'DAV:' });
   } catch {
     return [];
   }
@@ -139,7 +148,7 @@ export function davResources(xml: string) {
 export function s3ListPage(xml: string) {
   let doc: Element | undefined;
   try {
-    doc = document(xml);
+    doc = document(xml, { strictChars: true });
   } catch {
     return;
   }
@@ -151,5 +160,8 @@ export function s3ListPage(xml: string) {
   return {
     truncated: field(doc, 'IsTruncated').trim(),
     next: field(doc, 'NextContinuationToken'),
+    keys: children(doc, 'Contents')
+      .flatMap((content) => children(content, 'Key').map(simpleText))
+      .filter(Boolean),
   };
 }

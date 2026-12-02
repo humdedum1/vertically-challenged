@@ -79,19 +79,46 @@ it.each([
     'a truncation marker inside a comment',
     '<ListBucketResult><!-- <IsTruncated>false</IsTruncated> --></ListBucketResult>',
   ],
-])('keeps earlier S3 results and warns when a later 200 page has %s', async (_label, body) => {
-  for (const name of ['notes.txt', first]) {
-    const urls: string[] = [];
-    const warnings: string[] = [];
-    const t = s3Target(s3, async (url) => {
-      urls.push(String(url));
-      return new Response(urls.length === 1 ? page1(name) : body);
-    });
-    const names = await t.list?.((w) => warnings.push(w));
-    expect(names).toEqual([name]);
-    expect(urls).toHaveLength(2);
-    expect(warnings).toEqual([expect.stringMatching(/incomplete.*could not be read/)]);
-  }
+  ...['&#1;', '&#xD800;', '\u0001'].map(
+    (character) =>
+      [
+        `an invalid XML character (${JSON.stringify(character)})`,
+        `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>other/${character}</Key></Contents></ListBucketResult>`,
+      ] as const,
+  ),
+] as const)(
+  'keeps earlier S3 results and warns when a later 200 page has %s',
+  async (_label, body) => {
+    for (const name of ['notes.txt', first]) {
+      const urls: string[] = [];
+      const warnings: string[] = [];
+      const t = s3Target(s3, async (url) => {
+        urls.push(String(url));
+        return new Response(urls.length === 1 ? page1(name) : body);
+      });
+      const names = await t.list?.((w) => warnings.push(w));
+      expect(names).toEqual([name]);
+      expect(urls).toHaveLength(2);
+      expect(warnings).toEqual([expect.stringMatching(/incomplete.*could not be read/)]);
+    }
+  },
+);
+
+it.each(['notes.txt', first])('keeps a prefixed S3 continuation key after %s', async (name) => {
+  const later = 'vc-backup-20260102-000000-device.vcb';
+  const page2 =
+    '<s:ListBucketResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">' +
+    `<s:IsTruncated>false</s:IsTruncated><s:Contents><s:Key>files/${later}</s:Key></s:Contents></s:ListBucketResult>`;
+  const tokens: (string | null)[] = [];
+  const warnings: string[] = [];
+  const target = s3Target(s3, async (url) => {
+    const token = new URL(String(url)).searchParams.get('continuation-token');
+    tokens.push(token);
+    return new Response(token === 'p2' ? page2 : page1(name));
+  });
+  expect(await target.list?.((warning) => warnings.push(warning))).toEqual([name, later]);
+  expect(tokens).toEqual([null, 'p2']);
+  expect(warnings).toEqual([]);
 });
 
 it('warns at the first malformed S3 continuation even when it names another malformed page', async () => {

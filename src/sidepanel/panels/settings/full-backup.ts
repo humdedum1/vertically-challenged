@@ -4,7 +4,13 @@ import {
   originPattern,
   requiredAccess,
 } from '../../../background/backup/scheduler';
-import { BackupError, decode, encode, isEncrypted, MAX_BACKUP_BYTES } from '../../../backup/codec';
+import {
+  BackupError,
+  BackupPassphraseRequired,
+  decode,
+  encode,
+  MAX_BACKUP_BYTES,
+} from '../../../backup/codec';
 import { makeTarget } from '../../../backup/make-target';
 import { BACKUP_FILE } from '../../../backup/retention';
 import { buildFullBackup, parseFullBackup, type RestoredFull } from '../../../backup/snapshot';
@@ -57,7 +63,11 @@ export async function openFullBackupBytes(bytes: Uint8Array, passphrase: string)
     return r.ok ? { ok: true, value: r.value, warnings: r.warnings } : r;
   } catch (err) {
     if (!(err instanceof BackupError)) throw err;
-    return { ok: false, error: err.message, needsPassphrase: isEncrypted(bytes) && !passphrase };
+    return {
+      ok: false,
+      error: err.message,
+      needsPassphrase: err instanceof BackupPassphraseRequired,
+    };
   }
 }
 
@@ -120,7 +130,10 @@ export async function openRemoteBackup(
   // for the folder a WebDAV listing resolved. Others get a fresh one: a Dropbox token may have
   // expired, and OxiCloud must check its drive layout again before reading.
   const t = listed?.cfg === cfg && cfg.target === 'webdav' ? (listed.t as typeof fresh) : fresh;
-  return openFullBackupBytes(await t.get(name), passphrase);
+  const open = (bytes: Uint8Array) => openFullBackupBytes(bytes, passphrase);
+  return t.open
+    ? t.open(name, open, (result) => result.ok || result.needsPassphrase === true)
+    : open(await t.get(name));
 }
 
 /** Additive parts only; settings and themes are applied by the caller (they own that state). */

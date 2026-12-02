@@ -45,3 +45,14 @@ colour schemes; the generator derives UI roles from them and adjusts colours for
 
 The MIT and ISC licenses permit use, copying, modification and distribution provided the
 copyright notice and permission notice are included; the full texts are at the links above.
+
+## Impeccable skill
+
+`.agents/skills/impeccable/` is based on [Impeccable skill 4.12.0](https://github.com/pbakaus/impeccable/releases/tag/skill-v4.12.0),
+source commit `e8bb44356318379e054dc61c46b1340060945d4f` (Apache-2.0). The upstream
+`universal.zip` SHA-256 is `b8bc3b6056ad6ebeebbb35cd7790a2328d5ad04bbcf7e45d1f45b593cb3a3b33`.
+See the skill's `LICENSE`, `NOTICE.md`, and `scripts/modern-screenshot.LICENSE` for retained license and attribution text.
+
+Vertically Challenged modified `SKILL.md` and both launchers (`scripts/impeccable`
+and `scripts/impeccable.cmd`) for opt-in engine use and checksum verification.
+The checked-in `scripts/VERSION` and `scripts/engine-checksums.txt` pin the upstream engine.

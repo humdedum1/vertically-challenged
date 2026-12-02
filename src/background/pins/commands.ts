@@ -4,6 +4,8 @@
  * calls go through `deps.chrome`, and their effects come back through the regular tab
  * events like every other command's.
  */
+import { browser } from 'wxt/browser';
+import { FIREFOX } from '../../shared/browser-urls';
 import {
   findNode,
   flattenItems,
@@ -15,8 +17,9 @@ import {
 } from '../../shared/layout';
 import type { PinMessage } from '../../shared/protocol';
 import type { TabInfo } from '../../shared/types';
-import type { CommandDeps } from '../commands';
+import { type CommandDeps, closeTabs } from '../commands';
 import { canDiscardManually } from '../suspend/eligibility';
+import { isMissingTabError } from '../tab-tools';
 import { createFolder, deleteFolder, moveNode, removeItem, updateFolder } from './ops';
 import type { PinManager } from './pin-manager';
 
@@ -29,6 +32,7 @@ export async function runPinCommand(
   msg: PinMessage,
   pins: PinManager,
   deps: CommandDeps,
+  incognito: boolean | null = null,
 ): Promise<string | null> {
   await pins.loaded;
   switch (msg.type) {
@@ -42,10 +46,42 @@ export async function runPinCommand(
     case 'pinClose':
       await closeItems(msg.windowId, msg.itemIds, pins, deps);
       return null;
+    case 'pinCloseSelection': {
+      if (!FIREFOX || incognito === null) return null;
+      const requested = new Map(
+        msg.tabIds.map((id) => {
+          const tab = deps.tab(id);
+          return [
+            id,
+            tab?.incognito === incognito ? pins.pinIdForTab(tab.windowId, id) : undefined,
+          ];
+        }),
+      );
+      await closeTabs(msg.tabIds, {
+        incognito,
+        async remove(tab) {
+          if (tab.id === undefined) return;
+          const itemId = requested.get(tab.id) ?? pins.pinIdForTab(tab.windowId, tab.id);
+          await pins.closePin(tab.id, tab.windowId, incognito, itemId);
+        },
+      });
+      return null;
+    }
     case 'pinRemove': {
       const it = itemOf(pins, msg.windowId, msg.itemId);
       if (!it) return null;
       const tabId = it.tabId;
+      if (FIREFOX && msg.mode === 'close') {
+        if (tabId === null) return null;
+        const tab = await browser.tabs.get(tabId).catch((err: unknown) => {
+          if (isMissingTabError(err)) return null;
+          throw err;
+        });
+        if (tab && tab.incognito === pins.layoutOf(msg.windowId).incognito) {
+          await pins.closePin(tabId, tab.windowId, tab.incognito, msg.itemId);
+        }
+        return null;
+      }
       // Without the mark, the still-pinned tab would be adopted again as a new item the
       // moment its item is gone.
       if (tabId !== null) pins.expectGone([tabId]);

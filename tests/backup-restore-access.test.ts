@@ -6,6 +6,7 @@ import { DEFAULT_SETTINGS } from '../src/settings/schema';
 import { listRemoteBackups, openRemoteBackup } from '../src/sidepanel/panels/settings/full-backup';
 
 const api = vi.hoisted(() => ({
+  firefox: false,
   permissions: { contains: vi.fn(), request: vi.fn() } as
     | { contains: ReturnType<typeof vi.fn>; request: ReturnType<typeof vi.fn> }
     | undefined,
@@ -13,6 +14,12 @@ const api = vi.hoisted(() => ({
   runtime: { sendMessage: vi.fn() },
 }));
 vi.mock('wxt/browser', () => ({ browser: api }));
+vi.mock('../src/shared/browser-urls', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/shared/browser-urls')>()),
+  get FIREFOX() {
+    return api.firefox;
+  },
+}));
 vi.mock('../src/sidepanel/theme-registry.svelte', () => ({ isCustomId: () => false }));
 
 const permissions = api.permissions as NonNullable<typeof api.permissions>;
@@ -49,6 +56,7 @@ const fetcher = vi.fn(async (url: string | URL, init?: RequestInit) => {
 });
 
 beforeEach(() => {
+  api.firefox = false;
   api.permissions = permissions;
   methods = [];
   contains.mockReset().mockResolvedValue(false);
@@ -104,13 +112,49 @@ describe('restore access', () => {
     expect(methods).toEqual(['PROPFIND']);
   });
 
-  it('treats a request the browser cannot make as a denial for OxiCloud only', async () => {
+  it('treats a failed OxiCloud permission request as a denial', async () => {
     request.mockReset().mockImplementation(() => {
       throw new Error('Invalid match pattern');
     });
     await expect(listRemoteBackups(oxi)).rejects.toThrow('Permission was not granted');
     expect(methods).toEqual([]);
+  });
+
+  it('blocks WebDAV list and restore when the grant is absent after a request exception', async () => {
+    request.mockRejectedValue(new Error('Permission API failed'));
+    await expect(listRemoteBackups(dav)).rejects.toThrow('Permission was revoked');
+    await expect(openRemoteBackup(dav, name, '')).rejects.toThrow('Permission was revoked');
+    expect(methods).toEqual([]);
+  });
+
+  it('checks that an existing WebDAV grant survives the list when requesting throws', async () => {
+    request.mockImplementation(() => {
+      throw new Error('Permission API failed');
+    });
+    contains.mockResolvedValueOnce(true);
+    await expect(listRemoteBackups(dav)).rejects.toThrow('Permission was revoked');
+    expect(methods).toEqual(['PROPFIND']);
+  });
+
+  it('lists WebDAV with a grant that is still present when requesting throws', async () => {
+    request.mockRejectedValue(new Error('Permission API failed'));
+    contains.mockResolvedValue(true);
     await expect(listRemoteBackups(dav)).resolves.toEqual([name]);
+    expect(contains.mock.calls).toEqual([
+      [{ origins: ['https://dav.example/*'] }],
+      [{ origins: ['https://dav.example/*'] }],
+    ]);
+  });
+
+  it('preserves Firefox WebDAV access on a nonstandard port with a rejected pattern', async () => {
+    api.firefox = true;
+    request.mockRejectedValue(new Error('Invalid match pattern'));
+    const cfg = parseConfig({
+      target: 'webdav',
+      webdav: { url: 'https://dav.example:8443/Backups', ...login },
+    });
+    await expect(listRemoteBackups(cfg)).resolves.toEqual([name]);
+    expect(methods).toEqual(['PROPFIND']);
   });
 
   it('keeps the framed popup, which has no permissions API, within its existing checks', async () => {

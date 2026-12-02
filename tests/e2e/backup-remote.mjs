@@ -58,11 +58,23 @@ const prefixed =
   '<s:ListBucketResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">' +
   `<s:IsTruncated>false</s:IsTruncated><s:Contents><s:Key>files/${third}</s:Key></s:Contents>` +
   '</s:ListBucketResult>';
+const row = (k) => `<Contents><Key>files/${k}</Key></Contents>`;
 const xml = (keys, token) =>
   `<ListBucketResult><IsTruncated>${token ? 'true' : 'false'}</IsTruncated>` +
   (token ? `<NextContinuationToken>${token}</NextContinuationToken>` : '') +
-  keys.map((k) => `<Contents><Key>files/${k}</Key></Contents>`).join('') +
+  keys.map(row).join('') +
   '</ListBucketResult>';
+// Chromium can return a partial tree containing the final marker before the parse error.
+const brokenS3 = {
+  comment: [`${row(first)}<!-- a -- b -->${row(second)}`, [second, first]],
+  reference: [`${row(first)}${row('bad&#1;')}${row(second)}`, [second, first]],
+  mismatched: [`${row(first)}<Contents><Key>files/${second}</Kee></Contents>`, [first]],
+  'control-in-key': [`${row(first)}${row('notes\x01.txt')}${row(second)}`, [second, first]],
+  'control-in-field': [
+    `${row(first)}<Contents><Key>files/${second}</Key><Owner>x\x01</Owner></Contents>${row(third)}`,
+    [third, second, first],
+  ],
+};
 const srv = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1');
   cors(res);
@@ -71,6 +83,23 @@ const srv = http.createServer((req, res) => {
     return req.method === 'GET' ? res.end(payload) : res.writeHead(405).end();
   const page2 = u.searchParams.has('continuation-token');
   if (u.pathname.startsWith('/s3/') && u.searchParams.get('list-type') === '2') {
+    const [invalid, page] = mode.split(':');
+    if (Object.hasOwn(brokenS3, invalid))
+      return res.end(
+        page === 'next' && !page2
+          ? xml([third], 'p2')
+          : xml([]).replace('</ListBucketResult>', `${brokenS3[invalid][0]}</ListBucketResult>`),
+      );
+    if (mode === 'empty-token')
+      return res.end(
+        xml([first]).replace('</ListBucketResult>', '<NextContinuationToken/></ListBucketResult>'),
+      );
+    if (mode === 'bare-page-two')
+      return res.end(
+        page2
+          ? xml([]).replace('</ListBucketResult>', `<Key>files/${second}</Key></ListBucketResult>`)
+          : xml(['notes.txt'], 'p2'),
+      );
     if (mode === 'repeated') return res.end(xml([first], 'again'));
     if (mode === 'overlap')
       return res.end(page2 ? xml([second, third]) : xml([first, second], 'p2'));
@@ -98,8 +127,15 @@ const srv = http.createServer((req, res) => {
     return mode === 'malformed' ? res.end('<ListBucketResult><IsTrunc') : res.writeHead(503).end();
   }
   if (mode.startsWith('dav:')) {
-    davCalls.push(`${req.method} ${u.pathname}`);
+    davCalls.push(`${req.method} ${u.pathname}${u.search}`);
     const foreign = `http://127.0.0.1:${outside.address().port}/canonical/`;
+    if (mode === 'dav:query-list' && req.method === 'PROPFIND') {
+      if (u.pathname === '/alias')
+        return res.writeHead(307, { Location: '/canonical?route=archive' }).end();
+      return res
+        .writeHead(207, { 'Content-Type': 'application/xml' })
+        .end(davListing.replace(`/canonical/${first}`, first));
+    }
     if (req.method === 'PROPFIND' && u.pathname === '/alias')
       return res
         .writeHead(307, { Location: mode === 'dav:foreign-list' ? foreign : '/canonical/' })
@@ -107,7 +143,11 @@ const srv = http.createServer((req, res) => {
     if (req.method === 'PROPFIND')
       return res.writeHead(207, { 'Content-Type': 'application/xml' }).end(davListing);
     if (u.pathname === `/canonical/${first}`) {
-      if (mode === 'dav:canonical') return res.end(payload);
+      if (mode === 'dav:canonical' || mode === 'dav:query-list') return res.end(payload);
+      if (mode === 'dav:query-leaf')
+        return u.search
+          ? res.end(payload)
+          : res.writeHead(302, { Location: `${u.pathname}?route=archive` }).end();
       if (mode === 'dav:html') return res.end('<html>Sign in</html>');
       if (mode === 'dav:tiny') return res.end(tiny);
       if (mode === 'dav:partial') return res.writeHead(206).end(payload);
@@ -118,7 +158,11 @@ const srv = http.createServer((req, res) => {
         return res.writeHead(200).write(payload.subarray(0, 8));
       }
     }
-    if (u.pathname === `/alias/${first}` && mode !== 'dav:canonical') return res.end(payload);
+    if (
+      u.pathname === `/alias/${first}` &&
+      !['dav:canonical', 'dav:query-list', 'dav:query-leaf'].includes(mode)
+    )
+      return res.end(payload);
     return res.writeHead(404).end();
   }
   if (u.pathname === '/alias' && req.method === 'PROPFIND') {
@@ -226,7 +270,7 @@ try {
     await page.close();
   }
 
-  for (const m of ['empty', 'malformed']) {
+  for (const m of ['empty', 'malformed', 'bare-page-two']) {
     mode = m;
     const { page, errors } = await list(s3);
     const note = page.getByRole('list', { name: 'Server listing notes' });
@@ -250,6 +294,27 @@ try {
     await page.close();
   }
 
+  for (const [invalid, [, recovered]] of Object.entries(brokenS3)) {
+    for (const [placement, expected] of [
+      ['first', recovered],
+      ['next', [third]],
+    ]) {
+      mode = `${invalid}:${placement}`;
+      const { page } = await list(s3);
+      const rows = await page.locator('ul.remote li span').allTextContents();
+      check(
+        JSON.stringify(rows) === JSON.stringify(expected),
+        `S3 malformed ${placement} page (${invalid}) keeps the usable backups`,
+        JSON.stringify(rows),
+      );
+      check(
+        (await page.getByRole('list', { name: 'Server listing notes' }).count()) === 1,
+        `S3 malformed ${placement} page (${invalid}) warns that the list is incomplete`,
+      );
+      await page.close();
+    }
+  }
+
   for (const m of ['typed', 'untyped']) {
     mode = m;
     const { page, errors } = await list(alias);
@@ -264,12 +329,24 @@ try {
     await page.close();
   }
 
-  for (const m of ['utf16le', 'utf16be', 'bad-comment', 'bad-utf8', 'complete', 'failed']) {
+  for (const m of [
+    'utf16le',
+    'utf16be',
+    'bad-comment',
+    'bad-utf8',
+    'complete',
+    'empty-token',
+    'failed',
+  ]) {
     mode = m;
     const { page } = await list(s3);
     const rows = await page.locator('ul.remote li span').allTextContents();
     const notes = await page.getByRole('list', { name: 'Server listing notes' }).count();
-    const expected = m.startsWith('utf16') ? [third, first] : m.startsWith('bad') ? [first] : [];
+    const expected = m.startsWith('utf16')
+      ? [third, first]
+      : m.startsWith('bad') || m === 'empty-token'
+        ? [first]
+        : [];
     check(
       JSON.stringify(rows) === JSON.stringify(expected),
       `S3 ${m} lists only usable rows`,
@@ -308,6 +385,8 @@ try {
 
   for (const m of [
     'canonical',
+    'query-list',
+    'query-leaf',
     'html',
     'tiny',
     'partial',
@@ -328,7 +407,8 @@ try {
         'rejected foreign listing explains the error',
       );
     } else {
-      await page.getByRole('button', { name: 'Restore', exact: true }).click();
+      const restore = page.getByRole('button', { name: 'Restore', exact: true });
+      if (await restore.count()) await restore.click();
       const confirm = page.locator('.confirm button', { hasText: 'Restore' });
       const ready = await confirm.waitFor({ timeout: 3000 }).then(
         () => true,
@@ -346,13 +426,19 @@ try {
       const paths = davCalls.filter((call) => call.startsWith('GET'));
       const expected = [
         `GET /canonical/${first}`,
-        ...(m === 'canonical' ? [] : [`GET /alias/${first}`]),
+        ...(m === 'query-leaf' ? [`GET /canonical/${first}?route=archive`] : []),
+        ...(['canonical', 'query-list', 'query-leaf'].includes(m) ? [] : [`GET /alias/${first}`]),
       ];
       check(
         JSON.stringify(paths) === JSON.stringify(expected),
         `WebDAV ${m} reads the expected URLs`,
         davCalls.join(', '),
       );
+      if (m === 'query-list')
+        check(
+          davCalls.includes('PROPFIND /canonical?route=archive'),
+          'WebDAV follows the listing routing query',
+        );
     }
     if (m.startsWith('foreign-'))
       check(

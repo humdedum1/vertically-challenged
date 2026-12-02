@@ -114,6 +114,17 @@ it('keeps the first valid backup and requests an identical path only once', asyn
   expect(calls).toEqual(['PROPFIND /alias', `GET /alias/${name}`]);
 });
 
+it('uses the redirected folder path and accepts a routed download on the same origin', async () => {
+  const calls = fixture(
+    () => redirected(response(plain), `${origin}/canonical/${name}?route=archive`),
+    () => new Response(null, { status: 404 }),
+    () => redirected(listing(), `${origin}/canonical?route=archive`),
+  );
+  await expect(listRemoteBackups(cfg)).resolves.toEqual([name]);
+  await expect(openRemoteBackup(cfg, name, '')).resolves.toMatchObject({ ok: true });
+  expect(calls).toEqual(['PROPFIND /alias', `GET /canonical/${name}`]);
+});
+
 it('prompts after trying both folders, and falls back after authentication or validation fails', async () => {
   const calls = fixture(
     () => response(corrupted),

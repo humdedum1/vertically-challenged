@@ -110,12 +110,16 @@ it.each([
     'contradictory continuation token',
     `${end}<NextContinuationToken>extra</NextContinuationToken>`,
   ],
-  ['empty continuation token on the final page', `${end}<NextContinuationToken/>`],
+  ['a nested final token', `${end}<NextContinuationToken><Value/></NextContinuationToken>`],
+  ['duplicate empty final tokens', `${end}<NextContinuationToken/><NextContinuationToken/>`],
+  ['a missing continuation token', '<IsTruncated>true</IsTruncated>'],
+  ['an empty continuation token', truncated('')],
   [
     'duplicate continuation token',
     `${truncated('true')}<NextContinuationToken>extra</NextContinuationToken>`,
   ],
   ['only a nested marker', `<Extra>${end}</Extra>`],
+  ['a standalone Key on a later page', `${end}<Key>files/hidden.vcb</Key>`],
 ])('keeps validated rows from the current page and warns on %s', async (_label, metadata) => {
   const { names, tokens, warn } = run(
     page1,
@@ -124,6 +128,16 @@ it.each([
   expect(await names).toEqual([first, later, 'notes.txt']);
   expect(tokens).toEqual([null, 'tok+/=&']);
   expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete.*file browser.*prefix/));
+});
+
+it('completes a final page with one empty continuation token', async () => {
+  const { names, tokens, warn } = run(
+    page1,
+    () => new Response(listing(`${end}<NextContinuationToken/>${row(later)}`)),
+  );
+  expect(await names).toEqual([first, later]);
+  expect(tokens).toEqual([null, 'tok+/=&']);
+  expect(warn).not.toHaveBeenCalled();
 });
 
 it('counts keys before checking the prefix and reads only direct rows and keys in the listing namespace', async () => {

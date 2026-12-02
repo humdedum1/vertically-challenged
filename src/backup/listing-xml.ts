@@ -216,7 +216,9 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
     doc.getElementsByTagNameNS(
       'http://www.mozilla.org/newlayout/xml/parsererror.xml',
       'parsererror',
-    ).length
+    ).length ||
+    // Chromium can keep the partial listing root and insert an XHTML parse error into it.
+    doc.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'parsererror').length
   ) {
     const keys = first ? legacyS3Keys(xml.replace(markup, ' '), parser) : [];
     if (keys.length) return { keys };
@@ -230,24 +232,25 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
     nodes.length === 1 && !nodes[0]?.children.length ? (nodes[0]?.textContent ?? '') : '';
   const rows = own(root, 'Contents');
   const keys = rows.map((row) => field(own(row, 'Key'))).filter(Boolean);
-  const legacy = first
-    ? own(root, 'Key')
-        .map((key) => field([key]))
-        .filter(Boolean)
-    : [];
+  const bareKeys = own(root, 'Key');
   const counts = own(root, 'KeyCount');
   const count = xmlSpace(field(counts));
   const truncated = xmlSpace(field(own(root, 'IsTruncated')));
   const tokens = own(root, 'NextContinuationToken');
+  const next = field(tokens);
   if (
-    legacy.length ||
+    bareKeys.length ||
     keys.length !== rows.length ||
     Array.from(root.childNodes).some(
       (node) => (node.nodeType === 3 || node.nodeType === 4) && xmlSpace(node.nodeValue ?? ''),
     ) ||
     (counts.length && (!/^\d+$/.test(count) || Number(count) !== keys.length)) ||
-    (truncated === 'false' && tokens.length)
-  )
+    tokens.length > 1 ||
+    tokens[0]?.children.length ||
+    (truncated === 'false' && next)
+  ) {
+    const legacy = first ? bareKeys.map((key) => field([key])).filter(Boolean) : [];
     return { keys: [...keys, ...legacy] };
-  return { keys, truncated, next: field(tokens) };
+  }
+  return { keys, truncated, next };
 }

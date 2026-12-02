@@ -113,7 +113,7 @@ async function propfind(
   }
 }
 
-function davPath(href: string, base: URL): string[] | undefined {
+function davPath(href: string, base: URL, allowQuery = false): string[] | undefined {
   if (!href || /[\\\p{Cc}]/u.test(href)) return;
   try {
     const u = new URL(href, base);
@@ -122,7 +122,7 @@ function davPath(href: string, base: URL): string[] | undefined {
       u.origin !== base.origin ||
       u.username ||
       u.password ||
-      u.search ||
+      (!allowQuery && u.search) ||
       u.hash
     )
       return;
@@ -134,7 +134,7 @@ function davPath(href: string, base: URL): string[] | undefined {
 function requireDavPath(res: Response, requested: string, what: string): string[] {
   // Injected fetchers can return a constructed Response, which has no network URL.
   const final = res.url || (res.type === 'default' && !res.redirected ? requested : '');
-  const path = davPath(final, new URL(requested));
+  const path = davPath(final, new URL(requested), res.redirected);
   if (!path || res.headers.has('content-range'))
     rejectResponse(res, `${what} returned an unexpected address or partial response`);
   return path;
@@ -159,7 +159,10 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     // A same-origin listing redirect can name the folder that holds the files.
     const follow: Fetch = async (u, init) => {
       const res = await f(u, init);
-      if (res.redirected && davPath(res.url, new URL(`${base}/`))) at = res.url.replace(/\/+$/, '');
+      if (res.redirected && davPath(res.url, new URL(`${base}/`), true)) {
+        const url = new URL(res.url, `${base}/`);
+        at = `${url.origin}${url.pathname}`.replace(/\/+$/, '');
+      }
       return res;
     };
     const resources =

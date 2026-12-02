@@ -16,6 +16,7 @@ import { BACKUP_FILE } from '../../../backup/retention';
 import { buildFullBackup, parseFullBackup, type RestoredFull } from '../../../backup/snapshot';
 import type { BackupTarget } from '../../../backup/targets';
 import type { Settings } from '../../../settings/schema';
+import { FIREFOX } from '../../../shared/browser-urls';
 import type { WindowLayout } from '../../../shared/layout';
 import { SESSIONS_KEY } from '../../../shared/sessions';
 import type { Theme } from '../../../themes/palette';
@@ -86,17 +87,18 @@ async function remoteTarget(cfg: BackupConfig, unchanged: () => boolean) {
   const access = origin ? { origins: [origin] } : requiredAccess(cfg);
   // The framed Firefox popup has no permissions API; each request still checks or needs the grant.
   const permissions = browser.permissions;
-  let granted: boolean | undefined;
+  let recheckGrant: boolean | undefined;
   if (permissions) {
-    granted = await (async () => permissions.request(access as never))().catch(
-      // An unsupported pattern (a Firefox port) isn't a denial; OxiCloud alone requires the grant.
-      () => (cfg.target === 'oxicloud' ? false : undefined),
-    );
-    if (granted === false) throw new Error('Permission was not granted, so nothing was read');
+    recheckGrant = await (async () => permissions.request(access as never))().catch(() => {
+      if (cfg.target === 'oxicloud') return false;
+      // Firefox cannot represent a WebDAV origin that uses a nonstandard port.
+      if (origin && !(FIREFOX && new URL(origin).port)) return true;
+    });
+    if (recheckGrant === false) throw new Error('Permission was not granted, so nothing was read');
   }
   const check = async () => {
     if (!unchanged()) throw new Error('The backup settings changed; list the backups again');
-    if (granted && !(await permissions.contains(access as never).catch(() => false)))
+    if (recheckGrant && !(await permissions.contains(access as never).catch(() => false)))
       throw new Error('Permission was revoked; grant access and try again');
     if (!unchanged()) throw new Error('The backup settings changed; list the backups again');
   };

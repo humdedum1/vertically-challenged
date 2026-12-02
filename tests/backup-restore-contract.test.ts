@@ -114,6 +114,30 @@ it('keeps the first valid backup and requests an identical path only once', asyn
   expect(calls).toEqual(['PROPFIND /alias', `GET /alias/${name}`]);
 });
 
+it('restores through the WebDAV origin root when an alias listing includes an invalid UTF-8 sibling', async () => {
+  const root = parseConfig({ ...cfg, webdav: { ...cfg.webdav, url: `${origin}/` } });
+  const calls: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    calls.push(`${init.method} ${path}`);
+    if (init.method === 'PROPFIND' && path === '/') {
+      const rows = ['/canonical', `/canonical/${name}`, '/canonical/ui-%FF.txt'];
+      return new Response(
+        `<multistatus xmlns="DAV:">${rows.map((href) => `<response><href>${href}</href></response>`).join('')}</multistatus>`,
+        { status: 207 },
+      );
+    }
+    if (init.method === 'GET' && path === `/${name}`) return response(plain);
+    throw new Error('Unexpected fixture request');
+  });
+  await expect(listRemoteBackups(root)).resolves.toEqual([name]);
+  await expect(openRemoteBackup(root, name, '')).resolves.toMatchObject({
+    ok: true,
+    value: { customCss: '.plain{}' },
+  });
+  expect(calls).toEqual(['PROPFIND /', `GET /${name}`]);
+});
+
 it('uses the redirected folder path and accepts a routed download on the same origin', async () => {
   const calls = fixture(
     () => redirected(response(plain), `${origin}/canonical/${name}?route=archive`),

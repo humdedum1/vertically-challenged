@@ -156,16 +156,13 @@ function decodeS3Xml(bytes: Uint8Array, contentType: string | null): string {
   )?.[2];
   if (declared !== undefined && !agrees(declared)) throw s3Unreadable();
 
-  const params = /;[\t ]*([^=;\s,]+)[\t ]*=[\t ]*(?:"((?:\\.|[^"\\])*)"|([^;\s",]+))[\t ]*/y;
+  const params = /;[\t ]*(?:([^=;\s,]+)[\t ]*=[\t ]*(?:"((?:\\.|[^"\\])*)"|([^;\s",]+))[\t ]*)?/y;
   let index = contentType?.indexOf(';') ?? -1;
   let charset = false;
   while (contentType && index >= 0 && index < contentType.length) {
     params.lastIndex = index;
     const match = params.exec(contentType);
-    if (!match) {
-      if (/^;[\t ]*$/.test(contentType.slice(index))) break;
-      throw s3Unreadable();
-    }
+    if (!match) throw s3Unreadable();
     index = params.lastIndex;
     if (match[1]?.toLowerCase() !== 'charset') continue;
     const label = match[2]?.replace(/\\(.)/g, '$1') ?? match[3] ?? '';
@@ -227,20 +224,16 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
     if (keys.length) return { keys };
     throw s3Unreadable();
   }
-  const own = (node: globalThis.Element, name: string) =>
+  const own = (node: globalThis.Element, name: string, namespace = root.namespaceURI) =>
     Array.from(node.children).filter(
-      (child) => child.namespaceURI === root.namespaceURI && child.localName === name,
+      (child) => child.namespaceURI === namespace && child.localName === name,
     );
   const field = (nodes: globalThis.Element[]) =>
     nodes.length === 1 && !nodes[0]?.children.length ? (nodes[0]?.textContent ?? '') : '';
   const rows = own(root, 'Contents');
   const keys = rows.map((row) => field(own(row, 'Key'))).filter(Boolean);
-  const bareKeys = own(root, 'Key');
-  if (first && root.prefix) {
-    for (const child of Array.from(root.children)) {
-      if (child.namespaceURI === null && child.localName === 'Key') bareKeys.push(child);
-    }
-  }
+  const bareKeys = [...own(root, 'Key'), ...(first && root.prefix ? own(root, 'Key', null) : [])];
+  const legacyRows = root.prefix ? own(root, 'Contents', null) : [];
   const counts = own(root, 'KeyCount');
   const count = xmlSpace(field(counts));
   const truncated = xmlSpace(field(own(root, 'IsTruncated')));
@@ -248,6 +241,7 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
   const next = field(tokens);
   if (
     bareKeys.length ||
+    legacyRows.length ||
     keys.length !== rows.length ||
     Array.from(root.childNodes).some(
       (node) => (node.nodeType === 3 || node.nodeType === 4) && xmlSpace(node.nodeValue ?? ''),
@@ -257,8 +251,14 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
     tokens[0]?.children.length ||
     (truncated === 'false' && next)
   ) {
-    const legacy = first ? bareKeys.map((key) => field([key])).filter(Boolean) : [];
-    return { keys: [...keys, ...legacy] };
+    const legacy = first ? bareKeys.map((key) => field([key])) : [];
+    // Only page one may offer unqualified keys as restore candidates.
+    if (first && root.prefix) {
+      for (const row of [...rows, ...legacyRows]) {
+        if (!own(row, 'Key').length) legacy.push(field(own(row, 'Key', null)));
+      }
+    }
+    return { keys: [...keys, ...legacy.filter(Boolean)] };
   }
   return { keys, truncated, next };
 }

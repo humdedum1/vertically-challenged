@@ -194,7 +194,10 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     // Require one same-origin collection containing the usable hrefs and a backup. Reads use the alias.
     if (
       parent &&
-      !resources.some((r) => samePath(pathOf(r.href) ?? [], parent ?? [])) &&
+      !resources.some((r) => {
+        const path = pathOf(r.href);
+        return path && parent && samePath(path, parent);
+      }) &&
       resources.some((r) => BACKUP_FILE.test(pathOf(r.href)?.at(-1) ?? ''))
     ) {
       const selves = resources.flatMap((r) => {

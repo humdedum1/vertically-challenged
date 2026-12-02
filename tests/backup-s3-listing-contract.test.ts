@@ -83,6 +83,20 @@ it('includes a legacy unqualified key under a prefixed S3 root on page one with 
   expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
 });
 
+it.each([
+  ['unqualified Contents and Key', `<s:IsTruncated>false</s:IsTruncated>${row(first)}`],
+  ['all children unqualified', end + row(first)],
+  [
+    'qualified Contents and unqualified Key',
+    `<s:IsTruncated>false</s:IsTruncated><s:Contents><Key>files/${first}</Key></s:Contents>`,
+  ],
+])('lists first-page legacy S3 rows with %s and warns', async (_label, content) => {
+  const { names, tokens, warn } = run(() => new Response(prefixedListing(content)));
+  expect(await names).toEqual([first]);
+  expect(tokens).toEqual([null]);
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
+});
+
 it('still ignores an unqualified key under a prefixed S3 root on a continuation page', async () => {
   const { names, tokens, warn } = run(
     page1,
@@ -96,11 +110,26 @@ it('still ignores an unqualified key under a prefixed S3 root on a continuation 
   expect(warn).not.toHaveBeenCalled();
 });
 
-it('allows a trailing Content-Type delimiter on a complete S3 page', async () => {
+it('warns about a legacy nested row on a continuation page without offering it for restore', async () => {
+  const { names, tokens, warn } = run(
+    page1,
+    () => new Response(prefixedListing(`<s:IsTruncated>false</s:IsTruncated>${row(later)}`)),
+  );
+  expect(await names).toEqual([first]);
+  expect(tokens).toEqual([null, 'tok+/=&']);
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
+});
+
+it.each([
+  'application/xml; charset=UTF-8;',
+  'application/xml; charset=UTF-8;;',
+  'application/xml;; charset=UTF-8;',
+  'application/xml; ;',
+])('completes an S3 listing with Content-Type %s', async (contentType) => {
   const { names, warn } = run(
     () =>
       new Response(listing(`${end}<KeyCount>1</KeyCount>${row(first)}`), {
-        headers: { 'Content-Type': 'application/xml; charset=UTF-8;' },
+        headers: { 'Content-Type': contentType },
       }),
   );
   expect(await names).toEqual([first]);
@@ -129,6 +158,13 @@ it.each([
     () =>
       new Response(listing(end + row(later)), {
         headers: { 'Content-Type': 'application/xml; charset=UTF-8; charset=UTF-8;' },
+      }),
+  ],
+  [
+    'duplicate charsets separated by an empty parameter',
+    () =>
+      new Response(listing(end + row(later)), {
+        headers: { 'Content-Type': 'application/xml; charset=UTF-8; ; charset=UTF-8;' },
       }),
   ],
   ['a DTD', () => new Response(`<!DOCTYPE ListBucketResult>${listing(end + row(later))}`)],

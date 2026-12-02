@@ -1,7 +1,7 @@
 import { readBody } from './codec';
+import { davResources, s3ListPage } from './listing-xml';
 import { BACKUP_FILE } from './retention';
 import { sha256Hex, signRequest } from './sigv4';
-import { davResources } from './webdav-properties';
 
 /** `signal` is the caller's deadline: once aborted, no further request is sent. */
 export interface BackupTarget {
@@ -115,16 +115,15 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
   const base = c.url.replace(/\/+$/, '');
   const auth = basicAuth(c);
   const file = (name: string) => `${base}/${encodeURIComponent(name)}`;
-  // Restore reads from the same-origin folder its listing resolved to.
+  // Restore tries the same-origin folder its listing resolved to first.
   let readBase = base;
   /** Also admits direct backup files whose type the server withheld. */
   async function fileNames() {
     let at = base;
-    // Restore reads a saved alias the way v1.3.0 did: its same-origin redirect names the folder.
+    // A same-origin listing redirect can name the folder that holds the files.
     const follow: Fetch = async (u, init) => {
       const res = await f(u, init);
-      if (res.redirected && davPath(res.url, new URL(`${base}/`)))
-        readBase = at = res.url.replace(/\/+$/, '');
+      if (res.redirected && davPath(res.url, new URL(`${base}/`))) at = res.url.replace(/\/+$/, '');
       return res;
     };
     const resources = (await propfind(follow, base, auth, '1', 'WebDAV listing')) ?? [];
@@ -193,6 +192,7 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     ) {
       throw new Error('WebDAV listing could not be read');
     }
+    readBase = at;
     return [...candidates].flatMap(([name, file]) => (file ? [name] : []));
   }
   const put = (name: string, bytes: Uint8Array, signal?: AbortSignal) =>
@@ -216,15 +216,18 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
     },
     list: fileNames,
     async get(name, signal) {
-      const res = await ok(
-        await f(`${readBase}/${encodeURIComponent(name)}`, {
-          method: 'GET',
-          headers: auth,
-          signal,
-        }),
-        'WebDAV download',
-      );
-      return readBody(res);
+      const folder = readBase;
+      const download = async (url: string) =>
+        readBody(
+          await ok(await f(url, { method: 'GET', headers: auth, signal }), 'WebDAV download'),
+        );
+      try {
+        return await download(`${folder}/${encodeURIComponent(name)}`);
+      } catch (err) {
+        if (folder === base || signal?.aborted) throw err;
+        // Some servers redirect PROPFIND but only serve GET through the configured alias.
+        return download(file(name));
+      }
     },
   };
 }
@@ -388,20 +391,16 @@ export function s3Target(
           const signal = token ? AbortSignal.timeout(S3_PAGE_MS) : undefined;
           const text = await (await ok(await send('GET', url, signal), 'S3 listing')).text();
           pages++;
+          // Keep names even from an unreadable page, but require parsed XML to finish or continue.
           for (const m of text.matchAll(/<Key>([^<]+)<\/Key>/g)) {
             const k = unxml(m[1] ?? '');
             if (k.startsWith(prefix)) names.add(k.slice(prefix.length));
           }
-          // An interrupted or foreign 200 body keeps what it named but never passes as complete.
-          if (
-            !/<ListBucketResult[\s>][\s\S]*<\/ListBucketResult>\s*$/.test(text) ||
-            !/<IsTruncated>\s*(?:true|false)\s*<\/IsTruncated>/.test(text)
-          )
+          const page = s3ListPage(text);
+          if (page?.truncated !== 'true' && page?.truncated !== 'false')
             throw new Error('the S3 server returned a listing that could not be read');
-          if (!/<IsTruncated>\s*true\s*<\/IsTruncated>/.test(text)) return [...names];
-          const next = unxml(
-            /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(text)?.[1] ?? '',
-          );
+          if (page.truncated === 'false') return [...names];
+          const next = page.next;
           if (!next) throw new Error('S3 listing was cut short without a continuation token');
           if (tokens.has(next)) throw new Error('S3 listing repeated a continuation token');
           tokens.add(next);

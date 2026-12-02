@@ -71,6 +71,14 @@ it.each([
     '<ListBucketResult><IsTruncated>maybe</IsTruncated></ListBucketResult>',
   ],
   ['a foreign document', '<html><body>Signed out</body></html>'],
+  [
+    'mismatched tags',
+    '<ListBucketResult><IsTruncated>false</IsTruncated><Contents></ListBucketResult>',
+  ],
+  [
+    'a truncation marker inside a comment',
+    '<ListBucketResult><!-- <IsTruncated>false</IsTruncated> --></ListBucketResult>',
+  ],
 ])('keeps earlier S3 results and warns when a later 200 page has %s', async (_label, body) => {
   for (const name of ['notes.txt', first]) {
     const urls: string[] = [];
@@ -84,4 +92,25 @@ it.each([
     expect(urls).toHaveLength(2);
     expect(warnings).toEqual([expect.stringMatching(/incomplete.*could not be read/)]);
   }
+});
+
+it('warns at the first malformed S3 continuation even when it names another malformed page', async () => {
+  const pages = new Map([
+    [null, page1('notes.txt')],
+    [
+      'p2',
+      '<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>p3</NextContinuationToken><Contents></ListBucketResult>',
+    ],
+    ['p3', '<ListBucketResult><!-- <IsTruncated>false</IsTruncated> --></ListBucketResult>'],
+  ]);
+  const tokens: (string | null)[] = [];
+  const warnings: string[] = [];
+  const t = s3Target(s3, async (url) => {
+    const token = new URL(String(url)).searchParams.get('continuation-token');
+    tokens.push(token);
+    return new Response(pages.get(token));
+  });
+  expect(await t.list?.((w) => warnings.push(w))).toEqual(['notes.txt']);
+  expect(warnings).toEqual([expect.stringMatching(/incomplete.*could not be read/)]);
+  expect(tokens).toEqual([null, 'p2']);
 });

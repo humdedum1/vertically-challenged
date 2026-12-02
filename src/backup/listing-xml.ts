@@ -29,9 +29,8 @@ function decode(value: string): string {
   });
 }
 
-// The MV3 worker has no DOMParser. Unsupported XML leaves the resource type unverified.
-// Element names are kept only in the DAV: namespace; any other element has name ''.
-function document(xml: string): Element | undefined {
+// The MV3 worker has no DOMParser. Element names are kept in the listing's namespace.
+function document(xml: string, namespace?: string): Element | undefined {
   const root: Element = { name: '', children: [], text: '' };
   const frames = [{ tag: '', node: root, namespaces: new Map<string, string>() }];
   const token = new RegExp(
@@ -73,7 +72,9 @@ function document(xml: string): Element | undefined {
       const parts = open.split(':');
       const prefix = parts.length === 2 ? (parts[0] ?? '') : '';
       if (prefix && !namespaces.has(prefix)) return;
-      const name = namespaces.get(prefix) === 'DAV:' ? (parts.at(-1) ?? '') : '';
+      const uri = namespaces.get(prefix) ?? '';
+      namespace ??= uri;
+      const name = uri === namespace ? (parts.at(-1) ?? '') : '';
       const node: Element = { name, children: [], text: '' };
       parent.node.children.push(node);
       if (!empty) frames.push({ tag: open, node, namespaces });
@@ -94,7 +95,7 @@ const simpleText = (node: Element | undefined) => (node && !node.children.length
 export function davResources(xml: string) {
   let doc: Element | undefined;
   try {
-    doc = document(xml);
+    doc = document(xml, 'DAV:');
   } catch {
     return [];
   }
@@ -133,4 +134,22 @@ export function davResources(xml: string) {
       displayName: property('displayname'),
     };
   });
+}
+
+export function s3ListPage(xml: string) {
+  let doc: Element | undefined;
+  try {
+    doc = document(xml);
+  } catch {
+    return;
+  }
+  if (doc?.name !== 'ListBucketResult' || doc.text.trim()) return;
+  const field = (node: Element, name: string) => {
+    const matches = children(node, name);
+    return matches.length === 1 ? simpleText(matches[0]) : '';
+  };
+  return {
+    truncated: field(doc, 'IsTruncated').trim(),
+    next: field(doc, 'NextContinuationToken'),
+  };
 }

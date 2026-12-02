@@ -152,30 +152,38 @@ describe('restore through a redirected WebDAV folder', () => {
     expect(calls).toEqual(['/alias', `/canonical/${name}`]);
   });
 
-  it('opens a folder-only alias via the two calls made by BackupCard', async () => {
-    const config = parseConfig({ target: 'webdav', webdav: { ...dav, url: `${origin}/alias` } });
-    const name = backupName(date(1), label);
-    const bytes = await payload(1, 'only under the canonical folder');
-    const calls: string[] = [];
-    vi.stubGlobal('fetch', async (u: string | URL, init?: RequestInit) => {
-      const url = new URL(u);
-      expect(url.origin).toBe(origin);
-      expect(new Headers(init?.headers).has('Authorization')).toBe(true);
-      expect(init?.credentials).toBe('omit');
-      calls.push(`${init?.method} ${url.pathname}`);
-      if (init?.method === 'PROPFIND')
-        return redirectedTo(multi(row(`/canonical/${name}`)), `${origin}/canonical/`);
-      return url.pathname === `/canonical/${name}`
-        ? new Response(bytes as BodyInit)
-        : new Response(null, { status: 404 });
-    });
-    expect(await listRemoteBackups(config)).toEqual([name]);
-    const result = await openRemoteBackup(config, name, '').catch((err: Error) => err.message);
-    expect({ calls, result }).toMatchObject({
-      calls: ['PROPFIND /alias', `GET /canonical/${name}`],
-      result: { ok: true, value: { customCss: 'only under the canonical folder' } },
-    });
-  });
+  it.each(['canonical', 'alias'])(
+    'opens a redirected listing with the backup only at /%s',
+    async (folder) => {
+      const config = parseConfig({ target: 'webdav', webdav: { ...dav, url: `${origin}/alias` } });
+      const name = backupName(date(1), label);
+      const customCss = `/* saved under /${folder} */`;
+      const bytes = await payload(1, customCss);
+      const calls: string[] = [];
+      vi.stubGlobal('fetch', async (u: string | URL, init?: RequestInit) => {
+        const url = new URL(u);
+        expect(url.origin).toBe(origin);
+        expect(new Headers(init?.headers).has('Authorization')).toBe(true);
+        expect(init?.credentials).toBe('omit');
+        calls.push(`${init?.method} ${url.pathname}`);
+        if (init?.method === 'PROPFIND')
+          return redirectedTo(multi(row(`/canonical/${name}`)), `${origin}/canonical/`);
+        return url.pathname === `/${folder}/${name}`
+          ? new Response(bytes as BodyInit)
+          : new Response(null, { status: 404 });
+      });
+      expect(await listRemoteBackups(config)).toEqual([name]);
+      const result = await openRemoteBackup(config, name, '').catch((err: Error) => err.message);
+      expect({ calls, result }).toMatchObject({
+        calls: [
+          'PROPFIND /alias',
+          `GET /canonical/${name}`,
+          ...(folder === 'alias' ? [`GET /alias/${name}`] : []),
+        ],
+        result: { ok: true, value: { customCss } },
+      });
+    },
+  );
 });
 
 describe('file names', () => {

@@ -546,6 +546,24 @@ describe('pinRemove', () => {
     expect(s.order(2)).toEqual([2]);
   });
 
+  it('queries and focuses a survivor only for the active selected Firefox tab', async () => {
+    platform.firefox = true;
+    const s = sim({
+      windows: {
+        1: [
+          pinned(1, 1, 'https://a.com/'),
+          pinned(2, 1, 'https://b.com/', { active: true }),
+          tab(3),
+        ],
+      },
+    });
+    await s.flush();
+    await s.run({ type: 'pinCloseSelection', tabIds: [1, 2] });
+    expect(browserTabs.query.mock.calls).toEqual([[{ windowId: 1 }]]);
+    expect(s.calls).toEqual(['remove 1', 'update 3 {"active":true}', 'remove 2']);
+    expect(s.order(1)).toEqual([3]);
+  });
+
   it('closes a selected tab unpinned during an earlier Firefox close', async () => {
     platform.firefox = true;
     const s = two();

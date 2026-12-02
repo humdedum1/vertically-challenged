@@ -886,17 +886,21 @@ try {
       const { layouts } = await browser.storage.local.get('layouts');
       return (layouts?.layouts ?? []).flatMap((layout) => [...layout.essentials, ...layout.pinned]);
     });
-  const launchPin = async (prompt) => {
+  const pinCloseFixture = (kind) => ({
+    url: `http://127.0.0.1:${port}/pin-close-${kind}`,
+    tabId: null,
+  });
+  const launchPin = async (fixture) => {
     const id = await inPanel(
-      async (url) => {
-        const tab = await browser.tabs.create({ url, pinned: true, active: false });
-        while ((await browser.tabs.get(tab.id)).status !== 'complete') {
-          await new Promise((r) => setTimeout(r, 50));
-        }
-        return tab.id;
-      },
-      `http://127.0.0.1:${port}/pin-close-${prompt ? 'prompt' : 'plain'}`,
+      async (url) => (await browser.tabs.create({ url, pinned: true, active: false })).id,
+      fixture.url,
     );
+    assert(Number.isInteger(id), `Creating ${fixture.url}: ${id?.error}`);
+    fixture.tabId = id;
+    await waitFor(async () => {
+      const status = await inPanel(async (id) => (await browser.tabs.get(id)).status, id);
+      return status === 'complete';
+    });
     return waitFor(async () => (await savedPins()).find((pin) => pin.tabId === id)).catch((err) => {
       throw new Error(`Waiting for saved pin ${id}: ${err.message}`);
     });
@@ -940,21 +944,31 @@ try {
         ),
       id,
     );
-  const cleanPinClose = async (pins) => {
-    await inChrome(`
+  const cleanPinClose = async (fixtures) => {
+    const urls = fixtures.map(({ url }) => url);
+    const ids = fixtures.map(({ tabId }) => tabId).filter((id) => id !== null);
+    const result = await inChrome(`
       for (const tab of [...w.gBrowser.tabs]) {
         const url = tab.linkedBrowser.currentURI.spec;
-        if (url.endsWith('/pin-close-prompt') || url.endsWith('/pin-close-plain')) {
+        const id = ext.tabManager.getWrapper(tab)?.id;
+        if (${JSON.stringify(urls)}.includes(url) || ${JSON.stringify(ids)}.includes(id)) {
           w.gBrowser.removeTab(tab, { skipPermitUnload: true });
         }
       }
+      return true;
     `);
-    for (const { id } of pins) await panelCmd({ type: 'pinRemove', itemId: id, mode: 'unpin' });
+    assert.equal(result, true, result?.error);
+    for (const pin of await savedPins()) {
+      if (urls.includes(pin.homeUrl) || ids.includes(pin.tabId)) {
+        await panelCmd({ type: 'pinRemove', itemId: pin.id, mode: 'unpin' });
+      }
+    }
   };
 
   await check('remove and close: Stay keeps the saved pin, Leave removes it', async () => {
-    const pin = await launchPin(true);
+    const fixture = pinCloseFixture('prompt');
     try {
+      const pin = await launchPin(fixture);
       await clickPinClose(pin);
       await answerClosePrompt(false);
       await driver.sleep(400);
@@ -969,16 +983,17 @@ try {
       await waitFor(async () => !(await tabOpen(pin.tabId)));
       await waitFor(async () => !(await savedPins()).some(({ id }) => id === pin.id));
     } finally {
-      await cleanPinClose([pin]);
+      await cleanPinClose([fixture]);
     }
   });
 
   await check(
     'selected close: Stay keeps its pin and the next confirmed tab loses its pin',
     async () => {
-      const stay = await launchPin(true);
-      const leave = await launchPin(false);
+      const fixtures = [pinCloseFixture('prompt'), pinCloseFixture('plain')];
       try {
+        const stay = await launchPin(fixtures[0]);
+        const leave = await launchPin(fixtures[1]);
         await clickPinClose(stay, [leave]);
         await answerClosePrompt(false);
         await driver.sleep(400);
@@ -990,7 +1005,7 @@ try {
         await waitFor(async () => !(await tabOpen(leave.tabId)));
         await waitFor(async () => !(await savedPins()).some(({ id }) => id === leave.id));
       } finally {
-        await cleanPinClose([stay, leave]);
+        await cleanPinClose(fixtures);
       }
     },
   );

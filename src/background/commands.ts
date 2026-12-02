@@ -351,7 +351,7 @@ export async function closeTabs(
     for (const id of closing) {
       const tab = await getSelectedTab(id);
       if (!tab || tab.incognito !== selection.incognito) continue;
-      await focusSurvivor(tab.windowId);
+      if (tab.active) await focusSurvivor(tab.windowId);
       await selection.remove(tab);
     }
     return;

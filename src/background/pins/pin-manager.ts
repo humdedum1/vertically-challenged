@@ -166,11 +166,7 @@ export class PinManager {
   private readonly lateWaiting = new Map<number, { since: number; signature: string }>();
   /** Unmatched timeouts compete for identity without receiving a setup. */
   private readonly lateTimedOut = new Set<number>();
-  /**
-   * Timeouts of windows with no pinned tabs, so nothing of theirs was reconciled. Pins that
-   * arrive later are the browser restoring them. Memory only: after a wake a timeout counts
-   * as pinned, the cautious reading.
-   */
+  /** Timeouts that reconciled no pins and can still receive late restore evidence. */
   private readonly latePinless = new Set<number>();
   /** Timed-out windows a wake found no sign of; unbound if that lasts until the grace ends. */
   private readonly lateUnseen = new Set<number>();
@@ -450,13 +446,14 @@ export class PinManager {
   }
 
   /** A window as matchLayouts sees it. */
-  private matchWindow(windowId: number) {
+  private matchWindow(windowId: number, timedOut = false) {
     const tabs = this.deps.store.snapshot(windowId).tabs;
     return {
       windowId,
       incognito: this.incognitoOf(windowId) ?? true,
       urls: tabs.map((t) => t.url),
       pinned: tabs.filter((t) => t.pinned).map((t) => ({ id: t.id, url: t.url, title: t.title })),
+      incomplete: timedOut && tabs.some((t) => !t.url),
     };
   }
 
@@ -502,11 +499,15 @@ export class PinManager {
       for (const w of matched)
         if (typeof w === 'number' && this.bindings.has(w)) this.restartMatched.add(w);
     }
-    const marker = rawTimeouts as { until?: unknown; windows?: unknown } | null | undefined;
+    const marker = rawTimeouts as
+      | { until?: unknown; windows?: unknown; pinless?: unknown }
+      | null
+      | undefined;
     if (marker?.until === until && Array.isArray(marker.windows)) {
       for (const w of marker.windows) {
         if (typeof w === 'number' && Number.isInteger(w) && w >= 0 && this.lateBlocker(w)) {
           this.lateTimedOut.add(w);
+          if (Array.isArray(marker.pinless) && marker.pinless.includes(w)) this.latePinless.add(w);
         }
       }
     } else {
@@ -601,7 +602,7 @@ export class PinManager {
     const open = new Map(
       known
         .filter((id) => !this.closed.has(id) && this.incognitoOf(id) === false)
-        .map((id) => [id, this.matchWindow(id)] as const),
+        .map((id) => [id, this.matchWindow(id, this.lateTimedOut.has(id) && this.lateBlocker(id))]),
     );
     // Every eligible window competes, even one whose first flush is still queued.
     const windows = [...open.values()].filter(({ windowId: id }) =>
@@ -612,8 +613,8 @@ export class PinManager {
     for (const id of this.lateTimedOut) {
       if (!this.lateBlocker(id)) continue;
       const w = open.get(id);
-      // A missing window, tab snapshot, or URL can hide competing evidence.
-      if (!w?.urls.length || w.urls.includes('')) return new Map();
+      // Without a snapshot we don't know which kind of matching evidence could be missing.
+      if (!w?.urls.length) return new Map();
       if (eligible.has(id)) continue;
       windows.push(w);
       blockers.add(id);
@@ -1608,7 +1609,11 @@ export class PinManager {
         }
       : null;
     this.lateDirty = false;
-    const timeouts = { until: this.lateUntil, windows: [...this.lateTimedOut] };
+    const timeouts = {
+      until: this.lateUntil,
+      windows: [...this.lateTimedOut],
+      ...(this.latePinless.size > 0 ? { pinless: [...this.latePinless] } : {}),
+    };
     const timeoutKey = JSON.stringify(timeouts);
     const data = { local: this.storeFor(false), session: this.storeFor(true) };
     this.writes = this.writes

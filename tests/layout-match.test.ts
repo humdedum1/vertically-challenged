@@ -620,3 +620,84 @@ describe('PR 48 round 8 review cases', () => {
     expect(m.get(1)?.layoutId).toBe('Work');
   });
 });
+
+describe('PR 48 round 9 review cases', () => {
+  it('holds a pinned layout when an unresolved pinned URL could qualify a timeout peer', () => {
+    const staple = 'https://staple.test/';
+    const saved = layout('Staple', [], { essentials: [item(staple)] });
+    const current = win(1, tabs(staple));
+    const blockers = new Set([2]);
+    const possible = { ...win(2, tabs('https://other.test/', '')), incomplete: true };
+    const incompatible = {
+      ...win(2, tabs('https://other.test/', 'https://extra.test/', '')),
+      incomplete: true,
+    };
+    expect(matchLayouts([saved], [current, possible], [current, possible], blockers).size).toBe(0);
+    expect(
+      matchLayouts([saved], [current, incompatible], [current, incompatible], blockers).get(1)
+        ?.layoutId,
+    ).toBe('Staple');
+  });
+
+  it('restores Work when a copied-only claim borrows another window’s distinctive pin', () => {
+    const p = 'https://shared-p.test/';
+    const q = 'https://shared-q.test/';
+    const r = 'https://shared-r.test/';
+    const d2 = 'https://own.test/';
+    const d3 = 'https://mixed.test/';
+    const docs = ['https://work.test/a', 'https://work.test/b'];
+    const work = layout('Work', [], { name: 'Work', tabUrls: docs });
+    const own = layout('W2Own', [item(p), item(q), item(r), item(d2)]);
+    const mixed = layout('Mixed', [item(p), item(q), item(r), item(d3)]);
+    const w1 = { ...win(1, tabs(p, q, r)), urls: [p, q, r, ...docs] };
+    const w2 = { ...win(2, tabs(p, q, r, d2)), urls: [p, q, r, d2, ...docs] };
+    const w3 = { ...win(3, tabs(d3)), urls: [d3] };
+    const matches = matchLayouts([work, own, mixed], [w1, w2, w3]);
+    expect([1, 2, 3].map((id) => matches.get(id)?.layoutId)).toEqual(['Work', 'W2Own', 'Mixed']);
+  });
+
+  it('keeps a saved distinctive Staple when a copied-only setup ties its pin count', () => {
+    const p = 'https://shared-p.test/';
+    const q = 'https://shared-q.test/';
+    const d = 'https://staple.test/';
+    const a = 'https://work.test/a';
+    const b = 'https://work.test/b';
+    const staple = item(d);
+    const distinctive = layout('MyStaples', [item(p)], {
+      name: 'MyStaples',
+      essentials: [staple],
+      tabUrls: [p, d],
+    });
+    const copies = layout('Copies', [item(p), item(q)]);
+    const work = layout('Work', [], { name: 'Work', tabUrls: [a, b] });
+    const w1 = { ...win(1, tabs(p, q, d)), urls: [p, q, d, a, b] };
+    const w2 = { ...win(2, tabs(p, q)), urls: [p, q] };
+
+    const matches = matchLayouts([distinctive, copies, work], [w1, w2]);
+    expect({
+      w1: matches.get(1)?.layoutId,
+      stapleTab: matches.get(1)?.bind.get(staple.id),
+      w2: matches.get(2)?.layoutId,
+    }).toEqual({ w1: 'MyStaples', stapleTab: 102, w2: 'Copies' });
+  });
+
+  it('tries the ordinary URLs when a stronger window wins the priority pin assignment', () => {
+    const p = 'https://shared-p.test/';
+    const q = 'https://shared-q.test/';
+    const d = 'https://staple.test/';
+    const e = 'https://extra-e.test/';
+    const f = 'https://extra-f.test/';
+    const docs = ['https://work.test/a', 'https://work.test/b'];
+    const distinctive = layout('MyStaples', [item(p), item(d), item(e), item(f)], {
+      name: 'MyStaples',
+      tabUrls: [p, d, e, f],
+    });
+    const other = layout('Other', [item(q), item(d)]);
+    const work = layout('Work', [], { name: 'Work', tabUrls: docs });
+    const w1 = { ...win(1, tabs(p, q, d)), urls: [p, q, d, ...docs] };
+    const w2 = { ...win(2, tabs(p, e, f)), urls: [p, e, f] };
+    const witness = { ...win(3, tabs(q)), urls: [q] };
+    const matches = matchLayouts([distinctive, other, work], [w1, w2], [w1, w2, witness]);
+    expect([1, 2].map((id) => matches.get(id)?.layoutId)).toEqual(['Work', 'MyStaples']);
+  });
+});

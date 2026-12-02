@@ -71,6 +71,7 @@ interface MatchWindow {
   incognito: boolean;
   pinned: readonly PinnedTabLite[];
   urls?: readonly string[];
+  incomplete?: boolean;
 }
 
 /**
@@ -107,6 +108,7 @@ export function matchLayouts(
   // Windows that qualify only with their copied pins counted: rivals that never win.
   const copiedRivals: typeof candidates = [];
   const distinctiveLayouts = new Set<string>();
+  const uncertainLayouts = new Set<string>();
   const pinnedUrls = open.map((w) => ({
     ...w,
     set: new Set(w.pinned.map((t) => normalise(t.url))),
@@ -124,9 +126,18 @@ export function matchLayouts(
     const own = (urls: readonly string[] = []) =>
       new Set(urls.map(normalise).filter((url) => !copied.has(url)));
     const need = Math.ceil(w.pinned.length / 2);
+    const unknownPins = w.incomplete ? w.pinned.filter((t) => !t.url).length : 0;
     for (const layout of layouts) {
       if (layout.incognito !== w.incognito) continue;
-      const bind = pair(flat.get(layout.id) ?? [], w.pinned);
+      const items = flat.get(layout.id) ?? [];
+      const bind = pair(items, w.pinned);
+      // Unpinned URLs can only add evidence to a saved URL fingerprint.
+      if (
+        w.incomplete &&
+        ((layout.name && layout.tabUrls?.length) ||
+          (unknownPins > 0 && items.length >= need && bind.size + unknownPins >= need))
+      )
+        uncertainLayouts.add(layout.id);
       const saved = own(layout.tabUrls);
       const live = own(w.urls?.slice(0, MAX_ITEMS));
       const matched = [...live].filter((url) => saved.has(url));
@@ -159,18 +170,28 @@ export function matchLayouts(
       a.windowId - b.windowId,
   );
 
-  // A window whose strongest pinned matches are all distinctive keeps pinned priority, as on
-  // dev. A copied-only match at that strength could take the window under that protection.
-  const pinnedFirst = new Set<number>();
-  const best = new Map<number, number>();
-  const unprotected = new Set<number>();
+  // Pin count and saved URL overlap are evidence. Recency only orders otherwise equal pins.
+  const best = new Map<number, (typeof candidates)[number]>();
+  const copiedTies = new Set<number>();
   for (const c of candidates) {
-    if (!best.has(c.windowId)) best.set(c.windowId, c.bind.size);
-    if (c.bind.size !== best.get(c.windowId)) continue;
-    if (c.distinctive) pinnedFirst.add(c.windowId);
-    else unprotected.add(c.windowId);
+    const first = best.get(c.windowId) ?? c;
+    best.set(c.windowId, first);
+    if (!c.distinctive && c.bind.size === first.bind.size && c.overlap === first.overlap) {
+      copiedTies.add(c.windowId);
+    }
   }
-  for (const w of unprotected) pinnedFirst.delete(w);
+  const priorityPins = new Set(
+    candidates.filter((c) => {
+      const first = best.get(c.windowId);
+      return (
+        c.distinctive &&
+        !copiedTies.has(c.windowId) &&
+        c.bind.size === first?.bind.size &&
+        c.overlap === first.overlap
+      );
+    }),
+  );
+  const windowsWithPriority = new Set([...priorityPins].map((c) => c.windowId));
 
   const out = new Map<number, Match>();
   const taken = new Set<string>();
@@ -185,7 +206,11 @@ export function matchLayouts(
   // Compared without either window's copied pins, so a window that pins a URL scores like one
   // that only has it open.
   const assign = (c: (typeof candidates)[number]) => {
-    if (blockers.has(c.windowId) || provisional.has(c.windowId)) {
+    if (
+      blockers.has(c.windowId) ||
+      provisional.has(c.windowId) ||
+      uncertainLayouts.has(c.layout.id)
+    ) {
       heldWindows.add(c.windowId);
       heldLayouts.add(c.layout.id);
     } else {
@@ -222,12 +247,19 @@ export function matchLayouts(
       assign(c);
     }
   };
-  const copiedFirst = copiedCandidates.filter((c) => copiedOnly(c) && !pinnedFirst.has(c.windowId));
-  matchUrls(copiedFirst);
+  const copiedFirst = copiedCandidates.filter(copiedOnly);
+  const deferred = copiedFirst.filter((c) => windowsWithPriority.has(c.windowId));
+  matchUrls(copiedFirst.filter((c) => !windowsWithPriority.has(c.windowId)));
   for (const c of candidates) {
     if (!free(c)) continue;
     // Copied pins tell nothing apart, so ordinary URL evidence of a rival still counts.
-    if (copiedOnly(c) && rivalled(c)) continue;
+    if (!c.distinctive && rivalled(c)) continue;
+    // A URL match waits only for the pin assignments that carry the priority.
+    if (
+      !priorityPins.has(c) &&
+      deferred.some((url) => url.windowId === c.windowId && free(url) && !rivalled(url))
+    )
+      continue;
     if (
       c.layout.name &&
       c.layout.tabUrls?.length &&

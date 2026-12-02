@@ -2520,3 +2520,174 @@ describe('PR 48 round 8 review cases', () => {
     expect([pins.layoutOf(7).name, pins.layoutOf(8).name]).toEqual([null, null]);
   });
 });
+
+describe('PR 48 round 9 review cases', () => {
+  const windowInfo = (...ids: number[]) =>
+    ids.map((id) => ({ id, incognito: false, focused: id === 7 }));
+
+  function fullStore(work: WindowLayout) {
+    return [
+      work,
+      ...Array.from({ length: MAX_SETUPS - 1 }, (_, i) =>
+        layout(i + 2, [item(`saved-${i}`, `https://other${i}.test/`)]),
+      ),
+    ];
+  }
+
+  async function closeAtCap(t: ReturnType<typeof setup>, pins: PinManager, windowId: number) {
+    const current = pins.layoutOf(windowId);
+    pins.onWindowFocused(windowId);
+    await vi.advanceTimersByTimeAsync(500);
+    t.setWindows(
+      t.deps
+        .windows()
+        .map(({ id }) => id)
+        .filter((id) => id !== windowId)
+        .map((id) => ({ id, incognito: false, focused: id === 2 })),
+    );
+    pins.onWindowRemoved(windowId);
+    t.resync(windowId, []);
+    await settle();
+    const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    return { current, disk };
+  }
+
+  it('restores a pinless timeout across a clean worker wake without evicting the save', async () => {
+    vi.setSystemTime(1_000_000);
+    const staple = 'https://staple.test/';
+    const a = 'https://work.test/a';
+    const b = 'https://work.test/b';
+    const work = layout(1, [], {
+      name: 'Work',
+      essentials: [item('original-staple', staple)],
+      tabUrls: [staple, a, b],
+    });
+    const saves = fullStore(work);
+    const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored(saves) } });
+    const initial = new PinManager(t.deps);
+    await initial.loaded;
+    await vi.advanceTimersByTimeAsync(500);
+    const pending = [
+      tab(70, { windowId: 7, url: 'about:blank' }),
+      tab(71, { windowId: 7, url: 'about:blank' }),
+    ];
+    t.setWindows(windowInfo(2, 7));
+    t.resync(7, pending);
+    await initial.afterFlush([7]);
+    await vi.advanceTimersByTimeAsync(7000);
+    const marker = t.session.data.get('vc:late-timeouts');
+    const before = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    expect(before.bindings.some((binding) => binding.windowId === 7)).toBe(false);
+    expect(marker).toMatchObject({ windows: [7] });
+    await vi.advanceTimersByTimeAsync(31_000);
+    const wakeAt = Date.now();
+    vi.clearAllTimers();
+    vi.setSystemTime(wakeAt);
+    const woke = setup({ windows: { 2: [], 7: pending } });
+    const pins = new PinManager({ ...woke.deps, storage: t.deps.storage });
+    await pins.loaded;
+    woke.resync(7, [
+      tab(70, { windowId: 7, url: a }),
+      tab(71, { windowId: 7, url: b }),
+      pinned(72, 7, staple),
+    ]);
+    await pins.afterFlush([7]);
+    await settle();
+    const restored = pins.layoutOf(7);
+    pins.onWindowFocused(7);
+    await vi.advanceTimersByTimeAsync(500);
+    woke.setWindows(windowInfo(2));
+    pins.onWindowRemoved(7);
+    woke.resync(7, []);
+    await settle();
+    const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    expect({
+      id: restored.id === work.id ? work.id : 'new layout',
+      name: restored.name,
+      stapleTab: restored.essentials[0]?.tabId,
+      missing: saves.filter(({ id }) => !disk.layouts.some((l) => l.id === id)).map(({ id }) => id),
+    }).toEqual({ id: work.id, name: 'Work', stapleTab: 72, missing: [] });
+  });
+
+  it.each([{ unresolvedUrl: '' }, { unresolvedUrl: 'https://alien.test/known' }])(
+    'restores an unrelated unnamed Staple with a timed-out peer URL $unresolvedUrl',
+    async ({ unresolvedUrl }) => {
+      vi.setSystemTime(1_000_000);
+      const staple = 'https://staple.test/';
+      const work = layout(1, [], { essentials: [item('original-staple', staple)] });
+      const saves = fullStore(work);
+      const t = setup({ windows: { 2: [] }, local: { [LAYOUTS_KEY]: stored(saves) } });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await vi.advanceTimersByTimeAsync(500);
+      t.setWindows(windowInfo(2, 7));
+      t.resync(7, [
+        pinned(70, 7, 'https://alien.test/unrelated'),
+        tab(71, { windowId: 7, url: unresolvedUrl }),
+      ]);
+      await pins.afterFlush([7]);
+      await vi.advanceTimersByTimeAsync(7000);
+      const marker = t.session.data.get('vc:late-timeouts');
+      expect(marker).toMatchObject({ windows: [7] });
+      expect(pins.layoutOf(7).pinned).toHaveLength(1);
+      t.setWindows(windowInfo(2, 7, 8));
+      t.resync(8, [pinned(80, 8, staple)]);
+      await pins.afterFlush([8]);
+      await vi.advanceTimersByTimeAsync(7000);
+      const { current, disk } = await closeAtCap(t, pins, 8);
+      expect({
+        id: current.id === work.id ? work.id : 'new layout',
+        stapleTab: current.essentials[0]?.tabId,
+        missing: saves
+          .filter(({ id }) => !disk.layouts.some((l) => l.id === id))
+          .map(({ id }) => id),
+      }).toEqual({ id: work.id, stapleTab: 80, missing: [] });
+    },
+  );
+
+  it('keeps a window with a distinctive Staple from rewriting an older named setup', async () => {
+    vi.setSystemTime(1_000_000);
+    const p = 'https://shared-p.test/';
+    const q = 'https://shared-q.test/';
+    const d = 'https://staple.test/';
+    const a = 'https://work.test/a';
+    const b = 'https://work.test/b';
+    const myStaples = layout(1, [item('my-shared', p)], {
+      name: 'MyStaples',
+      essentials: [item('my-staple', d)],
+      tabUrls: [p, d],
+    });
+    const copies = layout(2, [item('copy-p', p), item('copy-q', q)]);
+    const work = layout(3, [], { name: 'Work', tabUrls: [a, b] });
+    const t = setup({
+      windows: {
+        1: [
+          pinned(12, 1, d),
+          pinned(10, 1, p),
+          pinned(11, 1, q),
+          tab(13, { windowId: 1, url: a }),
+          tab(14, { windowId: 1, url: b }),
+        ],
+        2: [pinned(20, 2, p), pinned(21, 2, q)],
+      },
+      local: { [LAYOUTS_KEY]: stored([myStaples, copies, work]) },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const active = pins.layoutOf(1);
+    const disk = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    const savedWork = disk.layouts.find(({ id }) => id === work.id);
+    expect({
+      active: active.name,
+      activeStaple: active.essentials[0]?.tabId,
+      peer: pins.layoutOf(2).id,
+      savedWork,
+    }).toEqual({
+      active: 'MyStaples',
+      activeStaple: 12,
+      peer: copies.id,
+      savedWork: work,
+    });
+  });
+});

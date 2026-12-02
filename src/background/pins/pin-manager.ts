@@ -166,6 +166,20 @@ function sameScope(a: PinScope, b: PinScope): boolean {
   return a.windowId === b.windowId && a.incognito === b.incognito;
 }
 
+/** Only a relative change among still-bound rows is a reorder. */
+function reorderedLivePins(before: WindowLayout, after: WindowLayout): boolean {
+  const positions = new Map(flattenItems(before).map((row, index) => [row.tabId, index]));
+  let previous = -1;
+  for (const { tabId } of flattenItems(after)) {
+    if (tabId === null) continue;
+    const position = positions.get(tabId);
+    if (position === undefined) continue;
+    if (position < previous) return true;
+    previous = position;
+  }
+  return false;
+}
+
 export class PinManager {
   /** Storage read and restart matching done; every other operation queues behind it. */
   readonly loaded: Promise<void>;
@@ -189,6 +203,8 @@ export class PinManager {
   private readonly stale = new Map<number, number[]>();
   /** Windows that had moves outstanding when the previous worker went away. */
   private readonly resume = new Set<number>();
+  /** Panel reorders waiting for a replacement hold to release. */
+  private readonly deferredReorders = new Set<number>();
   /** Restart matching waits for a window list; see tryMatch. */
   private pendingMatch = false;
   /** End of the late-restore grace period (LATE_RESTORE_MS); 0 when there is none. */
@@ -1134,7 +1150,7 @@ export class PinManager {
     this.stale.delete(windowId);
     this.retries.delete(windowId);
     // seq 0 acknowledges no settled moves: an edit is not a flush.
-    const changed = this.pass([windowId], 0, windowId);
+    const changed = this.pass([windowId], 0, windowId, l);
     changed.add(windowId);
     this.publish(changed);
   }
@@ -1333,7 +1349,7 @@ export class PinManager {
       // As in edit(): a fresh edit gets a fresh set of attempts at moving Chrome.
       this.stale.delete(windowId);
       this.retries.delete(windowId);
-      const changed = this.pass([windowId, ...touched], 0, windowId);
+      const changed = this.pass([windowId, ...touched], 0, windowId, target);
       for (const w of [windowId, ...touched]) changed.add(w);
       this.publish(changed);
       this.publishSetups();
@@ -1492,7 +1508,12 @@ export class PinManager {
    * One reconcile pass. Returns the windows whose layout changed. `own` is a window whose
    * layout was just edited: the edit is the intent, so its Chrome order is not adopted.
    */
-  private pass(ids: readonly number[], seq: number, own: number | null): Set<number> {
+  private pass(
+    ids: readonly number[],
+    seq: number,
+    own: number | null,
+    beforeEdit?: WindowLayout,
+  ): Set<number> {
     if (this.pendingMatch) {
       if (!this.tryMatch()) return new Set();
       // Nothing was reconciled while matching waited.
@@ -1506,7 +1527,7 @@ export class PinManager {
       const n = (passes.get(w) ?? 0) + 1;
       if (n > MAX_PASSES) continue;
       passes.set(w, n);
-      const r = this.reconcileOne(w, w === own, seq);
+      const r = this.reconcileOne(w, w === own, seq, w === own ? beforeEdit : undefined);
       if (r) {
         if (r.changed) changed.add(w);
         // Fallback for transfers the pre-pass missed.
@@ -1526,7 +1547,12 @@ export class PinManager {
    * that first sees our moves still doesn't adopt them; new moves wait until no batch is
    * outstanding, because planning against a half-applied order would repeat them.
    */
-  private reconcileOne(windowId: number, own: boolean, seq: number): ReconcileResult | null {
+  private reconcileOne(
+    windowId: number,
+    own: boolean,
+    seq: number,
+    beforeEdit?: WindowLayout,
+  ): ReconcileResult | null {
     const moving = (this.inFlight.get(windowId) ?? 0) > 0;
     this.ackSettled(windowId, seq);
     if (this.closed.has(windowId)) return null;
@@ -1591,8 +1617,14 @@ export class PinManager {
           replacing.add(id);
       }
     }
+    if (replacing.size && beforeEdit && reorderedLivePins(beforeEdit, layout))
+      this.deferredReorders.add(windowId);
+    // The held reorder takes precedence over a native drag until we can issue moves.
+    const deferred = replacing.size
+      ? this.deferredReorders.has(windowId)
+      : this.deferredReorders.delete(windowId);
     const r = reconcile(layout, windowId, tabs, store, {
-      inFlight: own || staleness !== 'none' || resumed || moving || settling,
+      inFlight: own || staleness !== 'none' || resumed || moving || settling || deferred,
       pending,
       replacing,
     });
@@ -1782,6 +1814,7 @@ export class PinManager {
     const id = this.bindings.get(windowId);
     if (id === undefined) return;
     this.bindings.delete(windowId);
+    this.deferredReorders.delete(windowId);
     const l = this.layouts.get(id);
     if (!l) return;
     this.markDirty(l.incognito);

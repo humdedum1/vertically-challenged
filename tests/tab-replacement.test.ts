@@ -518,8 +518,84 @@ it.each([
   },
 );
 
-it.each(['rename', 'dormant move', 'append'])(
-  'accepts native order during a replacement and a panel %s',
+it.each(['fast lookup', 'pending lookup with another flush', 'overlapping native drag'])(
+  'keeps a panel reorder made during an unverified replacement (%s)',
+  async (scenario) => {
+    const w = await reviewFixture();
+    const tail = tab(20);
+    let strip = [tail, tab(11, 1), tab(12, 2)];
+    const lookup = Promise.withResolvers<typeof tail>();
+    const drag = (id: number, index: number) => {
+      const { next, event } = moveTab(strip, id, index);
+      strip = next;
+      w.emit(api.tabs.onMoved, id, event);
+    };
+    api.tabs.move.mockImplementation(async (id, { index }) => drag(id, index));
+    api.tabs.query.mockResolvedValue(strip);
+    api.tabs.get.mockReturnValueOnce(
+      scenario === 'fast lookup' ? Promise.resolve(tail) : lookup.promise,
+    );
+    w.replace(20, 10);
+    await advance(scenario === 'fast lookup' ? 1 : 300);
+
+    await w.send({
+      type: 'pinMove',
+      windowId: 1,
+      toWindowId: 1,
+      nodeId: itemId(12),
+      dest: { zone: 'pinned', folderId, index: 1 },
+    });
+    expectFolder(w.layout(), [
+      [10, 10],
+      [12, 12],
+      [11, 11],
+    ]);
+    expect(api.tabs.move).not.toHaveBeenCalled();
+    if (scenario === 'pending lookup with another flush') {
+      strip.push({ ...tab(99, 3), pinned: false, url: 'https://attached.test/' });
+      w.emit(api.tabs.onAttached, 99, { newWindowId: 1 });
+      await advance();
+      expect.soft(w.rows()).toEqual([
+        ['i10', 10],
+        ['i12', 12],
+        ['i11', 11],
+      ]);
+    } else if (scenario === 'overlapping native drag') {
+      drag(11, 0);
+      await advance();
+      expect.soft(w.rows()).toEqual([
+        ['i10', 10],
+        ['i12', 12],
+        ['i11', 11],
+      ]);
+    }
+    expect(api.tabs.move).not.toHaveBeenCalled();
+    lookup.resolve(tail);
+    await advance(6000);
+
+    for (const [source, layout] of [
+      ['panel', w.layout()],
+      ['storage', savedLayout()],
+    ] as const) {
+      expect.soft(layout.pinned, source).toMatchObject([
+        {
+          kind: 'folder',
+          id: folderId,
+          children: [
+            { id: itemId(10), tabId: 20, homeUrl: home },
+            { id: itemId(12), tabId: 12, homeUrl: url },
+            { id: itemId(11), tabId: 11, homeUrl: url },
+          ],
+        },
+      ]);
+    }
+    expect.soft(strip.filter((t) => t.pinned).map((t) => t.id)).toEqual([20, 12, 11]);
+    expect(api.tabs.move).toHaveBeenCalled();
+  },
+);
+
+it.each(['no edit', 'rename', 'dormant move', 'append'])(
+  'accepts native order during a replacement with %s',
   async (edit) => {
     const dormantUrl = 'https://saved.test/pin';
     const w = await reviewFixture({ dormantUrl: edit === 'dormant move' ? dormantUrl : undefined });
@@ -538,7 +614,7 @@ it.each(['rename', 'dormant move', 'append'])(
         nodeId: itemId(90),
         dest: { zone: 'pinned', folderId: null, index: 0 },
       });
-    } else {
+    } else if (edit === 'append') {
       await w.send({
         type: 'pinTabs',
         tabIds: [99],

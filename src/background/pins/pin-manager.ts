@@ -30,6 +30,7 @@ import { type SyncWorkspace, savedFromLayout } from '../../shared/sync';
 import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
 import type { TabStore } from '../tab-store';
+import { isMissingTabError } from '../tab-tools';
 import { type Match, matchLayouts, pair } from './match';
 import { appendLayout, insertItems, removeItem } from './ops';
 import { type ReconcileResult, reconcile } from './reconcile';
@@ -79,6 +80,7 @@ export interface PinManagerDeps {
   windows: () => readonly WindowInfo[];
   broadcast: (windowId: number | null, msg: WorkerMessage) => void;
   notice: (windowId: number, text: string) => void;
+  closingWindow?: (tabId: number, windowId: number) => Promise<boolean>;
   /** Clock for the late-restore grace period; Date.now unless a test injects one. */
   now?: () => number;
   /** A normal (non-incognito) layout or setup changed; sync publishes from these. */
@@ -131,6 +133,15 @@ interface Settled {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface ClosingPin {
+  windowId: number;
+  layoutId: string;
+  itemId: string;
+  incognito: boolean;
+  removed: boolean;
+  done: Promise<void>;
+}
+
 export class PinManager {
   /** Storage read and restart matching done; every other operation queues behind it. */
   readonly loaded: Promise<void>;
@@ -139,6 +150,8 @@ export class PinManager {
   private readonly bindings = new Map<number, string>();
   /** Window ids are never reused, so a late flush for a closed window must not revive it. */
   private readonly closed = new Set<number>();
+  private readonly closingPins = new Map<number, ClosingPin>();
+  private readonly deferredWindowRemovals = new Set<number>();
   /** Batches of our own Chrome moves per window that haven't been observed yet. */
   private readonly inFlight = new Map<number, number>();
   private settled: Settled[] = [];
@@ -744,9 +757,121 @@ export class PinManager {
   onWindowRemoved(windowId: number): void {
     this.closed.add(windowId);
     void this.exclusive(() => {
-      this.unbind(windowId, true);
-      this.publishSetups();
+      // Settle the requested pin before deciding whether the closing layout is empty.
+      if (this.hasClosingPin(windowId)) {
+        this.deferredWindowRemovals.add(windowId);
+      } else {
+        this.unbind(windowId, true);
+        this.publishSetups();
+      }
     });
+  }
+
+  onTabRemoved(tabId: number, windowId: number): void {
+    const pin = this.closingPins.get(tabId);
+    if (!pin) return;
+    pin.removed = true;
+    const layout = this.boundLayout(windowId);
+    if (layout?.incognito === pin.incognito && this.pinIdForTab(windowId, tabId) === pin.itemId) {
+      pin.windowId = windowId;
+      pin.layoutId = layout.id;
+    }
+  }
+
+  pinIdForTab(windowId: number, tabId: number): string | undefined {
+    const layout = this.boundLayout(windowId);
+    return layout && flattenItems(layout).find((item) => item.tabId === tabId)?.id;
+  }
+
+  private hasClosingPin(windowId: number): boolean {
+    for (const [tabId, pin] of this.closingPins) {
+      if (pin.windowId === windowId || this.pinIdForTab(windowId, tabId) === pin.itemId)
+        return true;
+    }
+    return false;
+  }
+
+  /** Firefox can fulfill tabs.remove() after Stay. Use evidence from this request only. */
+  async closePin(
+    tabId: number,
+    windowId: number,
+    incognito: boolean,
+    itemId?: string,
+  ): Promise<void> {
+    const attempt = await this.exclusive(() => {
+      const active = this.closingPins.get(tabId);
+      if (active) return { done: active.done };
+      if (!itemId || this.closed.has(windowId)) return null;
+      const layoutId = [...this.bindings.values()].find((id) => {
+        const l = this.layouts.get(id);
+        if (!l || l.incognito !== incognito) return false;
+        const item = findNode(l, itemId)?.node;
+        return item?.kind === 'item' && item.tabId === tabId;
+      });
+      if (!layoutId) return null;
+      const pin: ClosingPin = {
+        windowId,
+        layoutId,
+        itemId,
+        incognito,
+        removed: false,
+        done: Promise.resolve().then(() => this.closeFirefoxTab(tabId, pin)),
+      };
+      this.closingPins.set(tabId, pin);
+      return { done: pin.done };
+    });
+    // The selected tab can outlive its saved row while an unpin is queued or a prompt is open.
+    return attempt ? attempt.done : this.closeFirefoxTab(tabId);
+  }
+
+  private async closeFirefoxTab(tabId: number, pin?: ClosingPin): Promise<void> {
+    let confirmed = false;
+    try {
+      const native = this.deps.tabsApi.remove([tabId]);
+      // Last-tab window removal can be reported after native fulfillment. Probe alongside it.
+      const windowId = pin?.windowId;
+      const windowClosed =
+        windowId !== undefined &&
+        this.deps.store
+          .order(windowId)
+          .every((id) => id === tabId || this.pending.get(id)?.windowId === null)
+          ? this.deps.closingWindow?.(tabId, windowId)
+          : undefined;
+      await native;
+      confirmed = pin?.removed === true || (await windowClosed) === true;
+    } catch (err) {
+      if (!isMissingTabError(err)) throw err;
+    } finally {
+      if (pin) {
+        await this.exclusive(() => {
+          if (confirmed) this.forgetClosedPin(tabId, pin);
+          this.closingPins.delete(tabId);
+          for (const windowId of this.deferredWindowRemovals) {
+            if (this.hasClosingPin(windowId)) continue;
+            this.deferredWindowRemovals.delete(windowId);
+            this.unbind(windowId, true);
+            this.publishSetups();
+          }
+        });
+      }
+    }
+  }
+
+  private forgetClosedPin(tabId: number, pin: ClosingPin): void {
+    for (const [windowId, layoutId] of this.bindings) {
+      const layout = this.layouts.get(layoutId);
+      const item = layout && findNode(layout, pin.itemId)?.node;
+      if (!layout || layout.incognito !== pin.incognito || item?.kind !== 'item') continue;
+      if (item.tabId !== tabId && !(item.tabId === null && layoutId === pin.layoutId)) continue;
+      if (this.closed.has(windowId)) {
+        this.layouts.set(layoutId, removeItem(layout, pin.itemId));
+        this.markDirty(layout.incognito);
+      } else {
+        if (item.tabId === tabId) this.expectGone([tabId]);
+        this.edit(windowId, (l) => removeItem(l, pin.itemId));
+      }
+      return;
+    }
   }
 
   /** Feeds setup eviction order; throttled because focus flips constantly. */

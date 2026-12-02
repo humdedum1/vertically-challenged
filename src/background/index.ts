@@ -428,6 +428,7 @@ export function startBackground(): void {
     batcher.schedule();
   });
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
+    pins.onTabRemoved(tabId, windowId);
     if (isWindowClosing) pins.onWindowClosing(windowId);
     suspender.onRemoved(tabId);
     void detachedReady.then(async () => {
@@ -551,6 +552,17 @@ export function startBackground(): void {
     windows: () => windowList,
     broadcast,
     notice: noticeTo,
+    closingWindow: async (tabId, windowId) => {
+      const [tab, closed] = await Promise.all([
+        browser.tabs.get(tabId).catch(() => null),
+        browser.windows.get(windowId).then(
+          () => false,
+          (err: unknown) =>
+            err instanceof Error && err.message === `Invalid window ID: ${windowId}`,
+        ),
+      ]);
+      return closed && tab?.id === tabId && tab.windowId === windowId;
+    },
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
     onChange: () => publisher.schedule(),
   });
@@ -890,7 +902,7 @@ export function startBackground(): void {
       }
       try {
         const text = isPinMessage(msg)
-          ? await runPinCommand(msg, pins, deps)
+          ? await runPinCommand(msg, pins, deps, kind)
           : isSyncMessage(msg)
             ? await runSyncCommand(msg, syncDeps)
             : await runCommand(msg, deps);

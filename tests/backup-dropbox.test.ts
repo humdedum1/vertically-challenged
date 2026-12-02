@@ -47,7 +47,7 @@ describe('dropbox oauth', () => {
 
 describe('dropbox target', () => {
   const cfg = { appKey: 'KEY', refreshToken: 'RT' };
-  it('refreshes once, uploads with an ASCII-safe arg header, lists with paging, deletes', async () => {
+  it('refreshes once, uploads with an ASCII-safe arg header, lists with paging, never deletes', async () => {
     const { calls, f } = fake((c) => {
       if (c.url.endsWith('/oauth2/token')) return { access_token: 'AT' };
       if (c.url.endsWith('/list_folder'))
@@ -59,7 +59,7 @@ describe('dropbox target', () => {
     const t = dropboxTarget(cfg, f);
     await t.put('vc-backup-ö.vcb', new Uint8Array([1]));
     expect(await t.list?.()).toEqual(['a.vcb', 'b.vcb']);
-    await t.delete?.('a.vcb');
+    expect('delete' in t).toBe(false);
     expect(calls.filter((c) => c.url.endsWith('/oauth2/token'))).toHaveLength(1);
     const up = calls.find((c) => c.url.endsWith('/files/upload'));
     const hdr = ((up?.init.headers ?? {}) as Record<string, string>)['Dropbox-API-Arg'] ?? '';

@@ -13,6 +13,10 @@ export interface ToolTab {
 
 export type SortKey = 'site' | 'title' | 'recent';
 
+export function isMissingTabError(err: unknown): boolean {
+  return err instanceof Error && /^Invalid tab ID: \d+$/.test(err.message);
+}
+
 /** The URL without its #fragment, so in-page anchors of one page count as duplicates. */
 const pageOf = (t: ToolTab): string => (t.pendingUrl || t.url || '').replace(/#.*$/, '');
 

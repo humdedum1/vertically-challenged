@@ -5,6 +5,7 @@ import type { RestoredFull } from '../../../backup/snapshot';
 import { buildUndo, type RestoreUndo, UNDO_KEY } from '../../../backup/undo';
 import { DEFAULT_SETTINGS } from '../../../settings/schema';
 import { MAX_IMPORT_BYTES, parseBackup, type RestoredBackup } from '../../../themes/transfer';
+import { FRAMED, FRAMED_NOTE } from '../../api';
 import Button from '../../components/controls/Button.svelte';
 import Field from '../../components/controls/Field.svelte';
 import TextInput from '../../components/controls/TextInput.svelte';
@@ -92,6 +93,8 @@ let remoteNames = $state<string[] | null>(null);
 /** Why `remoteNames` may be incomplete, shown beside the picker so it is seen. */
 let remoteNotes = $state<string[]>([]);
 let remoteBusy = $state(false);
+// OxiCloud reads need its origin grant, which the framed popup can't check.
+const remoteFramed = $derived(FRAMED && saved?.target === 'oxicloud');
 
 async function showRemote(): Promise<void> {
   const cfg = saved;
@@ -323,8 +326,9 @@ function reset(): void {
         />
       </div>
       <div class="row">
-        <Button disabled={!saved || remoteBusy || applying} onclick={showRemote}>{remoteBusy ? 'Contacting server…' : 'Restore from server…'}</Button>
+        <Button disabled={!saved || remoteFramed || remoteBusy || applying} onclick={showRemote}>{remoteBusy ? 'Contacting server…' : 'Restore from server…'}</Button>
       </div>
+      {#if remoteFramed}<p class="hint">{FRAMED_NOTE}</p>{/if}
       {#if remoteNames}
         {#if remoteNotes.length > 0}
           <ul class="notes" aria-label="Server listing notes">

@@ -143,16 +143,16 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
       resources.some((r) => BACKUP_FILE.test(pathOf(r.href)?.at(-1) ?? ''))
     ) {
       const selves = resources.flatMap((r) => {
-        // RFC 4918 lets a collection href omit its trailing slash when the response types it.
-        const self =
-          davPath(r.href, folder)?.at(-1) === '' || r.collection ? pathOf(r.href) : undefined;
+        // RFC 4918 lets a collection href omit its trailing slash; dev also listed one whose
+        // type was withheld. A file-typed self never qualifies.
+        const self = r.collection || r.untyped ? pathOf(r.href) : undefined;
         const holdsAll =
           self &&
-          (r.collection || r.untyped) &&
           resources.every((o) => {
             const p = pathOf(o.href);
             return p && (o === r || samePath(p.slice(0, -1), self));
-          });
+          }) &&
+          resources.some((o) => o !== r && BACKUP_FILE.test(pathOf(o.href)?.at(-1) ?? ''));
         return holdsAll ? [self] : [];
       });
       if (selves.length === 1) parent = selves[0];
@@ -392,6 +392,12 @@ export function s3Target(
             const k = unxml(m[1] ?? '');
             if (k.startsWith(prefix)) names.add(k.slice(prefix.length));
           }
+          // An interrupted or foreign 200 body keeps what it named but never passes as complete.
+          if (
+            !/<ListBucketResult[\s>][\s\S]*<\/ListBucketResult>\s*$/.test(text) ||
+            !/<IsTruncated>\s*(?:true|false)\s*<\/IsTruncated>/.test(text)
+          )
+            throw new Error('the S3 server returned a listing that could not be read');
           if (!/<IsTruncated>\s*true\s*<\/IsTruncated>/.test(text)) return [...names];
           const next = unxml(
             /<NextContinuationToken>([^<]+)<\/NextContinuationToken>/.exec(text)?.[1] ?? '',

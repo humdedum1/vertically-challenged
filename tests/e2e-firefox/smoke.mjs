@@ -597,6 +597,59 @@ try {
       }
     },
   );
+  await check(
+    'popup mode: OxiCloud restore from server shows the framed guidance, not a missing grant',
+    async () => {
+      await driver.get(PANEL);
+      await setDisplayMode('popup');
+      // No server is contacted: the framed popup can't check the OxiCloud origin grant.
+      await inPanel(() =>
+        browser.storage.local.set({
+          'vc:backup:config': {
+            target: 'oxicloud',
+            interval: 'off',
+            oxicloud: {
+              server: 'http://vc-fixture.invalid',
+              user: 'u',
+              password: 'p',
+              folder: 'B',
+            },
+          },
+        }),
+      );
+      await driver.sleep(1500);
+      await driver.get(`http://127.0.0.1:${port}/`);
+      await grantAllUrls(true);
+      try {
+        await clickToolbar();
+        await framedRows();
+        await driver.findElement(By.css('#vc-tab-settings')).click();
+        await driver
+          .findElement(By.xpath('//summary[contains(normalize-space(.), "Data")]'))
+          .click();
+        const restore = await driver.findElement(
+          By.xpath('//button[normalize-space(.)="Restore from server…"]'),
+        );
+        const note = await waitFor(() =>
+          driver.executeScript(
+            `const b = [...document.querySelectorAll('button')].find((e) => e.textContent.trim() === arguments[0]);
+             const t = b?.closest('.row')?.nextElementSibling?.textContent ?? '';
+             return t.includes('Change this from the sidebar or the panel window') ? t : null;`,
+            'Restore from server…',
+          ),
+        );
+        assert.ok(note);
+        assert.equal(await restore.isEnabled(), false);
+      } finally {
+        await driver.switchTo().defaultContent();
+        await clickToolbar().catch(() => {});
+        await grantAllUrls(false);
+        await driver.get(PANEL);
+        await inPanel(() => browser.storage.local.remove('vc:backup:config'));
+        await setDisplayMode('sidebar');
+      }
+    },
+  );
   await check('popup mode: the keyboard shortcut opens the in-page popup', async () => {
     await driver.get(PANEL);
     await setDisplayMode('popup');

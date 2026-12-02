@@ -5,6 +5,8 @@ import { check, extensionDir, finish, launch, sleep } from './harness.mjs';
 
 const first = 'vc-backup-20260101-000000-device.vcb';
 const second = 'vc-backup-20260102-000000-device.vcb';
+// Listed only on S3 page two, so the overlap case proves that page was fetched.
+const third = 'vc-backup-20260103-000000-device.vcb';
 let mode = 'repeated';
 const xml = (keys, token) =>
   `<ListBucketResult><IsTruncated>${token ? 'true' : 'false'}</IsTruncated>` +
@@ -20,18 +22,20 @@ const srv = http.createServer((req, res) => {
   const page2 = u.searchParams.has('continuation-token');
   if (u.pathname.startsWith('/s3/') && u.searchParams.get('list-type') === '2') {
     if (mode === 'repeated') return res.end(xml([first], 'again'));
-    if (mode === 'overlap') return res.end(page2 ? xml([second]) : xml([first, second], 'p2'));
-    // Page 1 holds no backup and page 2 fails: an empty but incomplete list.
-    return page2 ? res.writeHead(503).end() : res.end(xml(['notes.txt'], 'p2'));
+    if (mode === 'overlap')
+      return res.end(page2 ? xml([second, third]) : xml([first, second], 'p2'));
+    // Page 1 holds no backup and page 2 fails or is cut off: an empty but incomplete list.
+    if (!page2) return res.end(xml(['notes.txt'], 'p2'));
+    return mode === 'malformed' ? res.end('<ListBucketResult><IsTrunc') : res.writeHead(503).end();
   }
   if (u.pathname === '/alias' && req.method === 'PROPFIND') {
-    const r = (href, type) =>
-      `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype>${type}</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+    const r = (href, type, status = 200) =>
+      `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype>${type}</d:resourcetype></d:prop><d:status>HTTP/1.1 ${status} Result</d:status></d:propstat></d:response>`;
+    // 'untyped': the server withholds the canonical folder's type (a 404 propstat).
+    const self = mode === 'untyped' ? r('/canonical', '', 404) : r('/canonical', '<d:collection/>');
     return res
       .writeHead(207, { 'content-type': 'application/xml' })
-      .end(
-        `<d:multistatus xmlns:d="DAV:">${r('/canonical', '<d:collection/>')}${r(`/canonical/${first}`, '')}</d:multistatus>`,
-      );
+      .end(`<d:multistatus xmlns:d="DAV:">${self}${r(`/canonical/${first}`, '')}</d:multistatus>`);
   }
   res.writeHead(404).end();
 });
@@ -97,7 +101,7 @@ try {
     const rows = await page.locator('ul.remote li span').allTextContents();
     check(errors.length === 0, `S3 ${m} listing renders without errors`, errors.join('; '));
     check(
-      JSON.stringify(rows) === JSON.stringify(m === 'repeated' ? [first] : [second, first]),
+      JSON.stringify(rows) === JSON.stringify(m === 'repeated' ? [first] : [third, second, first]),
       `S3 ${m} listing shows each backup once`,
       JSON.stringify(rows),
     );
@@ -121,35 +125,39 @@ try {
     await page.close();
   }
 
-  mode = 'empty';
-  {
+  for (const m of ['empty', 'malformed']) {
+    mode = m;
     const { page, errors } = await list(s3);
     const note = page.getByRole('list', { name: 'Server listing notes' });
     const empty = page.getByText('No backups found in the part of the list the server returned.');
     check(
       errors.length === 0,
-      'empty incomplete S3 listing renders without errors',
+      `empty incomplete S3 listing (${m}) renders without errors`,
       errors.join('; '),
     );
     const noteBox = await note.boundingBox({ timeout: 5000 }).catch(() => null);
     const emptyBox = await empty.boundingBox({ timeout: 5000 }).catch(() => null);
     check(
       !!noteBox && !!emptyBox && noteBox.y < emptyBox.y,
-      'incomplete-list warning sits above the empty state',
+      `incomplete-list warning (${m}) sits above the empty state`,
     );
     await empty.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
-    check(await inView(page, note), 'incomplete-list warning is on screen with the empty state');
+    check(
+      await inView(page, note),
+      `incomplete-list warning (${m}) is on screen with the empty state`,
+    );
     await page.close();
   }
 
-  {
+  for (const m of ['typed', 'untyped']) {
+    mode = m;
     const { page, errors } = await list(alias);
     const rows = await page.locator('ul.remote li span').allTextContents();
     const alert = (await page.locator('[role="alert"]').allTextContents()).join('').trim();
     check(errors.length === 0, 'WebDAV alias listing renders without errors', errors.join('; '));
     check(
       JSON.stringify(rows) === JSON.stringify([first]),
-      'WebDAV alias with a slashless canonical collection href lists its backup',
+      `WebDAV alias with a slashless ${m} canonical collection href lists its backup`,
       `${JSON.stringify(rows)} ${alert}`,
     );
     await page.close();

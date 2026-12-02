@@ -5,6 +5,7 @@
  */
 import type { Browser } from 'wxt/browser';
 import {
+  type CurrentLayoutStore,
   emptyLayout,
   type FolderIcon,
   findNode,
@@ -13,7 +14,6 @@ import {
   isEmptyLayout,
   isLayoutUrl,
   LAYOUTS_KEY,
-  type LayoutStore,
   MAX_ITEMS,
   MAX_NAME,
   MAX_SETUPS,
@@ -33,7 +33,7 @@ import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
 import type { TabStore } from '../tab-store';
 import { isMissingTabError } from '../tab-tools';
-import { type Match, type MatchWindow, matchLayouts, type PinnedTabLite, pair } from './match';
+import { type Match, type MatchWindow, type PinnedTabLite, pair, resolveLayouts } from './match';
 import { appendLayout, insertItems, removeItem } from './ops';
 import { type ReconcileResult, reconcile } from './reconcile';
 
@@ -82,8 +82,10 @@ export interface PinManagerDeps {
   };
   storage: { local: StorageArea; session: StorageArea };
   windows: () => readonly WindowInfo[];
+  windowUnread?: (windowId: number) => boolean;
+  queryWindow: (windowId: number) => Promise<TabInfo[] | null>;
   broadcast: (windowId: number | null, msg: WorkerMessage) => void;
-  notice: (windowId: number, text: string) => void;
+  notice: (windowId: number, text: string) => boolean;
   closingWindow?: (tabId: number, windowId: number) => Promise<boolean>;
   /** Returns the pending batch that will perform this read, when supported. */
   requestResync?: (windowId: number, coherent?: true) => object;
@@ -95,8 +97,8 @@ export interface PinManagerDeps {
 }
 
 /**
- * storage.session survives worker suspension but not a browser restart (or an extension
- * reload), so its absence tells a cold start, where every id changed, from a wake.
+ * storage.session survives worker suspension. An extension update or a browser exit
+ * clears it, so without it there is no trusted continuity for browser IDs.
  */
 export const ALIVE_KEY = 'vc:alive';
 /**
@@ -106,9 +108,11 @@ export const ALIVE_KEY = 'vc:alive';
 export const MOVING_KEY = 'vc:moving';
 /**
  * The late-restore grace period (see LATE_RESTORE_MS), so a worker that is suspended and
- * woken during it carries on matching late windows. Holds layout and window ids only.
+ * woken during it carries on matching late windows.
  */
 export const LATE_KEY = 'vc:late';
+export const SETUPS_FULL = 'Window setups is full. Free a slot before saving this window.';
+const SETUP_NOT_SAVED = 'Window setups is full. This window was not saved.';
 const PERSIST_DELAY_MS = 250;
 const LAST_USED_THROTTLE_MS = 60_000;
 /** How long Chrome gets to report a batch of moves before it is re-planned. */
@@ -139,6 +143,18 @@ interface Settled {
   /** Only an afterFlush called after this point has seen the moves' events. */
   seq: number;
   timer: ReturnType<typeof setTimeout>;
+}
+
+interface RestoreWait {
+  since: number;
+  changed: number;
+  signature: string;
+}
+
+interface RestoreChoice {
+  token: string;
+  signature: string;
+  source: WindowLayout;
 }
 
 interface ClosingPin {
@@ -218,6 +234,12 @@ export class PinManager {
   private readonly layouts = new Map<string, WindowLayout>();
   /** windowId → layoutId; one layout per window and vice versa. */
   private readonly bindings = new Map<number, string>();
+  private readonly recovered = new Set<string>();
+  private capacityNotice = false;
+  private readonly automatic = new Set<string>();
+  private readonly reserved = new Set<string>();
+  /** Former bindings are candidates for this cold restore, even at the dormant limit. */
+  private readonly displaced = new Set<string>();
   /** Window ids are never reused, so a late flush for a closed window must not revive it. */
   private readonly closed = new Set<number>();
   private readonly closingPins = new Map<number, ClosingPin>();
@@ -247,9 +269,10 @@ export class PinManager {
   /** Windows bound by restart matching, whose dormant items may still find a late tab. */
   private readonly restartMatched = new Set<number>();
   /** Late windows waiting for their tabs to settle, with when each was first seen. */
-  private readonly lateWaiting = new Map<number, { since: number; signature: string }>();
-  /** Late windows already matched (or found unmatched); they are reconciled normally. */
-  private readonly lateDone = new Set<number>();
+  private readonly lateWaiting = new Map<number, RestoreWait>();
+  private restoreChoices = new Map<string, Map<number, RestoreChoice>>();
+  /** Restore matching established tab IDs; the first complete reconcile keeps the saved order. */
+  private readonly restoreOrder = new Set<number>();
   private lateTimer: ReturnType<typeof setTimeout> | null = null;
   /** The grace period changed and LATE_KEY needs writing. */
   private lateDirty = false;
@@ -331,13 +354,20 @@ export class PinManager {
     // Each area only ever holds its own kind; anything else is ignored.
     for (const x of saved.layouts) if (!x.incognito) this.layouts.set(x.id, x);
     for (const x of priv.layouts) if (x.incognito) this.layouts.set(x.id, x);
+    for (const id of saved.recovered) this.recovered.add(id);
+    this.capacityNotice = saved.capacityNotice === true;
+    for (const id of saved.automatic) this.automatic.add(id);
+    for (const id of saved.reserved) this.reserved.add(id);
 
     if (a[ALIVE_KEY] === true) {
       const taken = new Set<string>();
       for (const b of [...saved.bindings, ...priv.bindings]) {
+        const layout = this.layouts.get(b.layoutId);
+        const incognito = this.incognitoOf(b.windowId);
         // A layout bound to two windows would have reconcile hand items back and forth.
         if (
-          this.layouts.has(b.layoutId) &&
+          layout &&
+          (incognito === null || incognito === layout.incognito) &&
           !this.bindings.has(b.windowId) &&
           !taken.has(b.layoutId)
         ) {
@@ -349,7 +379,8 @@ export class PinManager {
       // and dropping every binding on that basis would duplicate all layouts.
       const live = new Set(this.deps.windows().map((w) => w.id));
       if (live.size > 0) {
-        for (const w of [...this.bindings.keys()]) if (!live.has(w)) this.unbind(w, false);
+        for (const w of [...this.bindings.keys()])
+          if (!live.has(w) && !this.deps.store.order(w).length) this.unbind(w, false);
       }
       const moving = mv[MOVING_KEY];
       if (Array.isArray(moving)) {
@@ -358,43 +389,15 @@ export class PinManager {
       }
       this.lastMoving = JSON.stringify(Array.isArray(moving) ? moving : []);
       this.resumeLate(lt[LATE_KEY]);
+      if ((l[LAYOUTS_KEY] as { v?: unknown } | undefined)?.v === 1) this.markDirty(false);
     } else {
-      // Updates clear storage.session too; live tab IDs can still identify their windows.
       for (const b of saved.bindings) {
-        const x = this.layouts.get(b.layoutId);
-        if (!x || this.bindings.has(b.windowId) || [...this.bindings.values()].includes(x.id))
-          continue;
-        const items = flattenItems(x);
-        const tabs = this.deps.store.snapshot(b.windowId).tabs;
-        if (
-          !tabs.some(
-            (t) =>
-              t.pinned &&
-              t.incognito === x.incognito &&
-              items.some((i) => i.tabId === t.id && (i.lastUrl === t.url || i.homeUrl === t.url)),
-          )
-        )
-          continue;
-        this.bindMatch(b.windowId, {
-          layoutId: x.id,
-          bind: new Map(
-            items.flatMap((i) =>
-              i.tabId !== null && tabs.some((t) => t.id === i.tabId)
-                ? [[i.id, i.tabId] as const]
-                : [],
-            ),
-          ),
-        });
+        if (!this.layouts.has(b.layoutId)) continue;
+        this.displaced.add(b.layoutId);
+        // A binding recorded in the previous run already has a saved identity.
+        this.automatic.delete(b.layoutId);
       }
-      const bound = new Set(this.bindings.values());
-      for (const [id, x] of this.layouts) {
-        if (x.incognito) this.layouts.delete(id);
-        else if (!bound.has(id))
-          this.layouts.set(
-            id,
-            withTabIds(x, () => null),
-          );
-      }
+      for (const [id, x] of this.layouts) if (x.incognito) this.layouts.delete(id);
       this.pendingMatch = true;
       this.tryMatch();
     }
@@ -411,32 +414,15 @@ export class PinManager {
     const windows = this.deps.windows();
     if (windows.length === 0) return false;
     this.pendingMatch = false;
-    const now = this.now();
-    this.lateUntil = now + LATE_RESTORE_MS;
-    const open = windows.filter((w) => {
-      if (this.hasReplacingTabs(this.deps.store.snapshot(w.id).tabs)) return false;
-      const id = this.bindings.get(w.id);
-      const l = id === undefined ? undefined : this.layouts.get(id);
-      return !l || isEmptyLayout(l);
-    });
-    const bound = new Set(this.bindings.values());
-    const matches = matchLayouts(
-      [...this.layouts.values()].filter((x) => !bound.has(x.id)),
-      open.map((w) => ({
-        windowId: w.id,
-        incognito: w.incognito,
-        urls: this.deps.store.snapshot(w.id).tabs.map((t) => t.url),
-        pinned: this.deps.store
-          .snapshot(w.id)
-          .tabs.filter((t) => t.pinned)
-          .map((t) => ({ id: t.id, url: t.url, title: t.title })),
-      })),
-    );
-    for (const [windowId, m] of matches) this.bindMatch(windowId, m);
-    // Bound layouts were exempt from the stored cap; unmatched ones are setups now.
-    this.evictSetups(null);
+    this.lateUntil = this.now() + LATE_RESTORE_MS;
     for (const l of this.layouts.values()) {
-      if (this.setupLayout(l.id)) this.lateCandidates.add(l.id);
+      if (!this.automatic.has(l.id) && this.setupLayout(l.id)) this.lateCandidates.add(l.id);
+    }
+    this.matchRestore(true);
+    // Give former owners the remaining slots without displacing any dormant setup.
+    for (const id of [...this.displaced]) {
+      this.displaced.delete(id);
+      this.admitDormant(id);
     }
     this.lateDirty = true;
     this.aliveDue = true;
@@ -506,7 +492,7 @@ export class PinManager {
       const tabs = read(id);
       if (!tabs || tabs.some((t) => t.windowId !== id || t.incognito)) return new Map();
       const pinned = tabs.filter((t) => t.pinned);
-      if (pinned.some((t) => !t.url || seenPins.has(t.id))) return new Map();
+      if (pinned.some((t) => unresolved(t) || seenPins.has(t.id))) return new Map();
       for (const t of pinned) seenPins.add(t.id);
       const previous = new Map<Replacement, PinnedTabLite>();
       const layout = this.boundLayout(id);
@@ -525,21 +511,26 @@ export class PinManager {
       // The last bound source and a visible replacement are both evidence until release.
       const held = previous.size > 0 || this.isReplacing(id) || this.hasReplacingTabs(tabs);
       if (!tabs.length && (!onHeldCandidate || !previous.size)) return new Map();
-      windows.push({ windowId: id, incognito: false, pinned, held });
+      const observation = this.restoreWindow(id, tabs);
+      windows.push({ ...observation, missing: false, held });
       if (previous.size) {
         const otherPins = pinned.filter((t) => {
           const chain = this.replacements.get(t.id);
           return !chain || !previous.has(chain);
         });
         windows.push({
-          windowId: id,
-          incognito: false,
+          ...observation,
+          missing: false,
           pinned: [...otherPins, ...previous.values()],
           held,
         });
       }
     }
-    return matchLayouts(layouts, windows, true, onHeldCandidate);
+    const witnesses = this.deps.windows().map(({ id }) => {
+      const observed = windows.find((w) => w.windowId === id);
+      return observed ?? this.restoreWindow(id);
+    });
+    return resolveLayouts(layouts, windows, witnesses, onHeldCandidate).matches;
   }
 
   private windowHasReplacement(windowId: number): boolean {
@@ -611,14 +602,19 @@ export class PinManager {
     if (placeholder !== undefined) {
       this.markDirty(this.layouts.get(placeholder)?.incognito ?? true);
       this.layouts.delete(placeholder);
+      this.automatic.delete(placeholder);
     }
     this.layouts.set(
       x.id,
       withTabIds(x, (i) => m.bind.get(i.id) ?? null),
     );
     this.bindings.set(windowId, x.id);
+    this.displaced.delete(x.id);
+    this.recovered.delete(x.id);
     this.lateCandidates.delete(x.id);
     this.restartMatched.add(windowId);
+    this.restoreOrder.add(windowId);
+    this.lateWaiting.delete(windowId);
     this.lateDirty = true;
     this.markDirty(false);
     this.markDirty(true);
@@ -639,34 +635,27 @@ export class PinManager {
       .filter((c): c is WindowLayout => c !== undefined);
   }
 
-  /** A window as matchLayouts sees it. */
-  private lateWindow(windowId: number, tabs: readonly TabInfo[]) {
+  private restoreWindow(
+    windowId: number,
+    tabs: readonly TabInfo[] = this.deps.store.snapshot(windowId).tabs,
+  ): MatchWindow {
+    const observation = (tab: TabInfo) => (unresolved(tab) ? '' : tab.url);
     return {
       windowId,
       incognito: this.incognitoOf(windowId) ?? true,
-      urls: tabs.map((t) => t.url),
-      pinned: tabs.filter((t) => t.pinned).map((t) => ({ id: t.id, url: t.url, title: t.title })),
+      missing: this.deps.windowUnread?.(windowId) || this.windowHasReplacement(windowId),
+      urls: tabs.map(observation),
+      pinned: tabs
+        .filter((t) => t.pinned)
+        .map((t) => ({ id: t.id, url: observation(t), title: t.title })),
     };
   }
 
-  private inLateRestore(): boolean {
-    if (this.lateUntil === 0) return false;
-    if (this.now() < this.lateUntil) return true;
-    this.lateUntil = 0;
-    this.lateCandidates.clear();
-    this.restartMatched.clear();
-    this.lateDone.clear();
-    // Windows still waiting stay queued: resolveLate reconciles them without matching.
-    this.lateDirty = true;
-    this.markDirty(true);
-    return false;
-  }
-
-  /** Picks up a grace period saved by the previous worker, if it hasn't ended. */
+  /** A clean wake picks up the attempt, including choices left after automatic matching. */
   private resumeLate(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
-    const { until, candidates, matched } = raw as Record<string, unknown>;
-    if (typeof until !== 'number' || until <= this.now()) return;
+    const { until, candidates, matched, waiting, order } = raw as Record<string, unknown>;
+    if (typeof until !== 'number' || !Number.isFinite(until) || until < 0) return;
     this.lateUntil = until;
     if (Array.isArray(candidates)) {
       for (const id of candidates)
@@ -676,79 +665,143 @@ export class PinManager {
       for (const w of matched)
         if (typeof w === 'number' && this.bindings.has(w)) this.restartMatched.add(w);
     }
+    if (Array.isArray(order)) {
+      for (const w of order)
+        if (typeof w === 'number' && this.restartMatched.has(w)) this.restoreOrder.add(w);
+    }
+    if (Array.isArray(waiting)) {
+      for (const entry of waiting) {
+        if (!Array.isArray(entry)) continue;
+        const [w, wait] = entry;
+        if (
+          typeof w === 'number' &&
+          this.incognitoOf(w) === false &&
+          wait &&
+          Number.isFinite(wait.since) &&
+          Number.isFinite(wait.changed) &&
+          typeof wait.signature === 'string'
+        ) {
+          this.lateWaiting.set(w, wait as RestoreWait);
+        }
+      }
+    }
   }
 
-  /**
-   * A window that shows tabs during the grace period while it has no layout of
-   * its own (unbound, or an empty placeholder) may be a late restore. Not when our own
-   * command is pinning its tabs: that is the user, not Chrome restoring.
-   */
-  private lateEligible(windowId: number, tabs: readonly TabInfo[]): boolean {
-    if (this.lateDone.has(windowId) || this.lateCandidates.size === 0) return false;
-    const l = this.boundLayout(windowId);
-    if (l && !isEmptyLayout(l)) return false;
-    const pinned = tabs.filter((t) => t.pinned);
-    const namedCandidates = [...this.lateCandidates].some(
-      (id) => this.layouts.get(id)?.tabUrls?.length,
-    );
+  private canRestore(windowId: number): boolean {
+    const layout = this.boundLayout(windowId);
     return (
-      (pinned.length > 0 || (namedCandidates && tabs.length > 0)) &&
-      !pinned.some((t) => this.pending.has(t.id))
+      this.incognitoOf(windowId) === false &&
+      !this.closed.has(windowId) &&
+      (!layout || (!layout.incognito && isEmptyLayout(layout) && layout.collapsed.length === 0))
     );
   }
 
-  /**
-   * Holds the window until its tabs stop changing (see LATE_SETTLE_MS). Returns
-   * false once it has waited long enough; the caller then matches right away.
-   */
-  private holdLate(windowId: number, tabs: readonly TabInfo[]): boolean {
-    const now = this.now();
-    const signature = JSON.stringify(tabs.map((t) => [t.id, t.url]));
-    const w = this.lateWaiting.get(windowId);
-    if (w && now - w.since >= LATE_SETTLE_MAX_MS) return false;
-    if (!w || w.signature !== signature) {
-      this.lateWaiting.set(windowId, { since: w?.since ?? now, signature });
-      if (this.lateTimer !== null) clearTimeout(this.lateTimer);
+  /** Re-evaluates the entire field, including contenders still inside their quiet period. */
+  private matchRestore(startup = false): number[] {
+    if (!this.lateUntil && !this.lateWaiting.size && !this.restoreChoices.size) return [];
+    if (this.lateTimer !== null) {
+      clearTimeout(this.lateTimer);
+      this.lateTimer = null;
+    }
+    const layouts = this.lateCandidateLayouts();
+    const waiting = [...this.lateWaiting.keys()];
+    const remaining = this.lateUntil - this.now();
+    const expired = remaining <= 0;
+    if (!expired && !layouts.length && !waiting.length && !this.restartMatched.size) return [];
+    if (expired && this.lateUntil !== 0) {
+      this.lateUntil = 0;
+      this.restartMatched.clear();
+      this.lateDirty = true;
+    }
+
+    const ids = new Set([...this.deps.windows().map((w) => w.id), ...waiting]);
+    const witnesses = [...ids].filter((w) => !this.closed.has(w)).map((w) => this.restoreWindow(w));
+    const now = Date.now();
+    let next = remaining;
+    const candidates: MatchWindow[] = [];
+    for (const w of witnesses) {
+      const tabs = this.deps.store.snapshot(w.windowId).tabs;
+      if (
+        !this.canRestore(w.windowId) ||
+        (expired && !this.lateWaiting.has(w.windowId)) ||
+        !layouts.some(
+          (layout) =>
+            layout.incognito === w.incognito &&
+            (w.missing || w.pinned.length > 0 || layout.tabUrls?.length),
+        ) ||
+        (!tabs.length && !w.missing) ||
+        w.pinned.some((p) => this.pending.has(p.id))
+      ) {
+        if (this.lateWaiting.delete(w.windowId)) this.lateDirty = true;
+        continue;
+      }
+      if (expired) {
+        // A discarded ordinary blank is no longer prospective evidence after grace.
+        candidates.push({ ...w, urls: w.urls?.filter(Boolean), ready: false });
+        continue;
+      }
+      // Pin flags matter even when the URL is still unknown. Times carry across a clean wake.
+      const signature = JSON.stringify(
+        tabs.map((t) => [t.id, t.pinned, unresolved(t) ? '' : t.url]),
+      );
+      const prev = this.lateWaiting.get(w.windowId);
+      const wait =
+        prev?.signature === signature
+          ? prev
+          : { since: prev?.since ?? now, changed: startup ? now - LATE_SETTLE_MS : now, signature };
+      if (wait !== prev) {
+        this.lateWaiting.set(w.windowId, wait);
+        this.lateDirty = true;
+      }
+      const due = Math.min(wait.since + LATE_SETTLE_MAX_MS, wait.changed + LATE_SETTLE_MS) - now;
+      candidates.push({ ...w, ready: due <= 0 });
+      if (due > 0) next = Math.min(next, due);
+    }
+
+    const { matches, remaining: pairs } = resolveLayouts(layouts, candidates, witnesses);
+    for (const [windowId, match] of matches) this.bindMatch(windowId, match);
+    if (expired) {
+      const held = new Set(pairs.map(({ window }) => window.windowId));
+      const eligible = new Set(pairs.map(({ match }) => match.layoutId));
+      for (const id of waiting)
+        if (!held.has(id) && this.lateWaiting.delete(id)) this.lateDirty = true;
+      for (const id of this.lateCandidates)
+        if (!eligible.has(id) && this.lateCandidates.delete(id)) this.lateDirty = true;
+    }
+    const choices = new Map<string, Map<number, RestoreChoice>>();
+    for (const { window, match, observed } of pairs) {
+      if (
+        !observed ||
+        (!expired && window.ready === false) ||
+        window.missing ||
+        window.pinned.some((tab) => !tab.url)
+      )
+        continue;
+      const source = this.setupLayout(match.layoutId);
+      if (!source) continue;
+      const { windowId } = window;
+      const signature = restoreSignature(this.restoreWindow(windowId));
+      const prior = this.restoreChoices.get(source.id)?.get(windowId);
+      const choice =
+        prior?.signature === signature && prior.source === source
+          ? prior
+          : { source, signature, token: crypto.randomUUID() };
+      const targets = choices.get(source.id) ?? new Map<number, RestoreChoice>();
+      targets.set(windowId, choice);
+      choices.set(source.id, targets);
+    }
+    const choicesPresent = choices.size || this.restoreChoices.size;
+    this.restoreChoices = choices;
+    if (this.lateDirty) this.markDirty(true);
+    // Quiet timers are only needed for contenders that can reach a new decision or expire.
+    if (!expired && (this.lateWaiting.size || this.restartMatched.size)) {
       this.lateTimer = setTimeout(() => {
         this.lateTimer = null;
-        void this.exclusive(() => this.resolveLate());
-      }, LATE_SETTLE_MS);
+        void this.exclusive(() => this.publish(this.pass([], 0, null)));
+      }, next);
     }
-    return true;
-  }
-
-  /** Matches every waiting late window at once, so the best pairs win, not the first. */
-  private resolveLate(): void {
-    const ids = [...this.lateWaiting.keys()].filter((w) => !this.closed.has(w));
-    this.lateWaiting.clear();
-    if (ids.length === 0) return;
-    if (this.inLateRestore()) {
-      const windows = ids.flatMap((windowId) => {
-        const tabs = this.deps.store.snapshot(windowId).tabs;
-        const l = this.boundLayout(windowId);
-        if ((l && !isEmptyLayout(l)) || tabs.length === 0 || this.hasReplacingTabs(tabs)) return [];
-        return [this.lateWindow(windowId, tabs)];
-      });
-      const matches = matchLayouts(this.lateCandidateLayouts(), windows);
-      // Only a match is final: restored tabs can show about:blank until their URL arrives, so
-      // an unmatched window is tried again when its tabs change, until the grace period ends.
-      for (const windowId of matches.keys()) this.lateDone.add(windowId);
-      for (const [windowId, m] of matches) this.bindMatch(windowId, m);
-      if (matches.size > 0) this.publishSetups();
-    }
-    this.publish(this.pass(ids, 0, null));
-  }
-
-  /** resolveLate for one window that has waited LATE_SETTLE_MAX_MS. */
-  private matchOneLate(windowId: number, tabs: readonly TabInfo[]): boolean {
-    if (this.hasReplacingTabs(tabs)) return false;
-    const m = matchLayouts(this.lateCandidateLayouts(), [this.lateWindow(windowId, tabs)]).get(
-      windowId,
-    );
-    if (!m) return false;
-    this.bindMatch(windowId, m);
-    this.publishSetups();
-    return true;
+    if (matches.size || choicesPresent) this.publishSetups();
+    return [...new Set([...matches.keys(), ...waiting.filter((w) => !this.lateWaiting.has(w))])];
   }
 
   /**
@@ -764,7 +817,11 @@ export class PinManager {
     const known = new Set(items.map((i) => i.tabId));
     const fresh = tabs.filter(
       (t) =>
-        t.pinned && !known.has(t.id) && !this.pending.has(t.id) && !this.replacements.has(t.id),
+        t.pinned &&
+        !unresolved(t) &&
+        !known.has(t.id) &&
+        !this.pending.has(t.id) &&
+        !this.replacements.has(t.id),
     );
     if (fresh.length === 0) return false;
     const reserved = new Set<string>();
@@ -800,7 +857,7 @@ export class PinManager {
     const l = emptyLayout(this.incognitoOf(windowId) ?? true);
     this.layouts.set(l.id, l);
     this.bindings.set(windowId, l.id);
-    this.markDirty(l.incognito);
+    if (!l.incognito) this.automatic.add(l.id);
     return l;
   }
 
@@ -815,12 +872,41 @@ export class PinManager {
     return this.deps.windows().find((w) => w.id === windowId)?.incognito ?? null;
   }
 
+  private hasFullFingerprint(
+    windowId: number,
+    layout: WindowLayout,
+    tabs: readonly TabInfo[],
+  ): boolean {
+    return (
+      !this.restartMatched.has(windowId) ||
+      (layout.tabUrls?.length ?? 0) <= tabs.filter((tab) => isLayoutUrl(tab.url)).length
+    );
+  }
+
+  private incompleteObservation(windowId: number, tabs: readonly TabInfo[]): boolean {
+    return (
+      this.deps.windowUnread?.(windowId) === true ||
+      tabs.some(
+        (t) =>
+          unresolved(t) &&
+          (this.restartMatched.has(windowId) ||
+            t.pinned ||
+            !t.discarded ||
+            t.url !== 'about:blank'),
+      )
+    );
+  }
+
   /** Layouts no window is bound to, most recently used first. Incognito ones never qualify. */
   setups(): SetupSummary[] {
     const bound = new Set(this.bindings.values());
     return [...this.layouts.values()]
       .filter((l) => !l.incognito && !bound.has(l.id))
-      .sort((a, b) => b.lastUsed - a.lastUsed)
+      .sort(
+        (a, b) =>
+          Number(this.recovered.has(b.id)) - Number(this.recovered.has(a.id)) ||
+          b.lastUsed - a.lastUsed,
+      )
       .map((l) => ({
         id: l.id,
         name: setupName(l),
@@ -828,6 +914,14 @@ export class PinManager {
         itemCount: flattenItems(l).length,
         folderCount: countFolders(l.pinned),
         lastUsed: l.lastUsed,
+        ...(this.recovered.has(l.id) ? { recovered: true } : {}),
+        ...(this.restoreChoices.has(l.id)
+          ? {
+              restore: [...(this.restoreChoices.get(l.id) ?? [])]
+                .filter(([, choice]) => choice.source === l)
+                .map(([windowId, { token }]) => ({ windowId, token })),
+            }
+          : {}),
       }));
   }
 
@@ -836,13 +930,23 @@ export class PinManager {
    * (in window order), then the saved setups, most recently used first. Empty layouts and
    * anything incognito are left out.
    */
-  syncWorkspaces(): SyncWorkspace[] {
+  syncWorkspaces(previous: readonly SyncWorkspace[] = []): SyncWorkspace[] {
     const out: SyncWorkspace[] = [];
+    const prior = new Map(previous.map((workspace) => [workspace.id, workspace]));
     for (const w of this.deps.windows()) {
-      if (w.incognito) continue;
+      if (w.incognito || this.lateWaiting.has(w.id)) continue;
       const l = this.layoutOf(w.id);
       const snapshot = this.deps.store.snapshot(w.id);
       if (!l || l.incognito || snapshot.tabs.some((t) => t.incognito)) continue;
+      if (
+        !snapshot.tabs.length ||
+        this.incompleteObservation(w.id, snapshot.tabs) ||
+        !this.hasFullFingerprint(w.id, l, snapshot.tabs)
+      ) {
+        const saved = prior.get(l.id);
+        if (saved) out.push(saved);
+        continue;
+      }
       const window = savedFromLayout(l, snapshot.tabs, snapshot.groups);
       if (window.tabs.length === 0 && isEmptyLayout(l)) continue;
       out.push({
@@ -856,6 +960,12 @@ export class PinManager {
     for (const s of this.setups()) {
       const l = this.layouts.get(s.id);
       if (!l || isEmptyLayout(l)) continue;
+      const saved = prior.get(l.id);
+      if (saved && (this.pendingMatch || this.lateCandidates.has(l.id) || s.recovered)) {
+        out.push(saved);
+        continue;
+      }
+      if (s.recovered) continue;
       out.push({
         id: l.id,
         name: s.name,
@@ -867,18 +977,15 @@ export class PinManager {
     return out;
   }
 
-  /**
-   * Adds a layout (another device's workspace) as a saved setup here and returns its id,
-   * so it can be opened or applied like any setup. The setup cap applies as usual.
-   */
-  importSetup(layout: WindowLayout): Promise<string | null> {
+  /** Keeps another device's workspace as a dormant setup. */
+  importSetup(layout: WindowLayout): Promise<'saved' | 'full' | null> {
     return this.exclusive(() => {
       if (layout.incognito || isEmptyLayout(layout) || this.layouts.has(layout.id)) return null;
+      if (!this.hasSetupRoom()) return 'full';
       this.layouts.set(layout.id, { ...withTabIds(layout, () => null), lastUsed: Date.now() });
-      this.evictSetups(null);
       this.markDirty(false);
       this.publishSetups();
-      return this.layouts.has(layout.id) ? layout.id : null;
+      return 'saved';
     });
   }
 
@@ -890,7 +997,7 @@ export class PinManager {
   restoreBackupLayouts(raw: unknown): Promise<number> {
     return this.exclusive(async () => {
       const layouts = parseBackupLayouts(raw);
-      if (this.setups().length + layouts.length > MAX_SETUPS)
+      if (!this.hasSetupRoom(layouts.length))
         throw new Error(
           `Not enough room: at most ${MAX_SETUPS} saved window setups. Remove some setups and try again.`,
         );
@@ -1204,12 +1311,17 @@ export class PinManager {
     this.placements.delete(windowId);
     this.closed.add(windowId);
     void this.exclusive(() => {
+      if (this.lateWaiting.delete(windowId)) {
+        this.lateDirty = true;
+        this.markDirty(true);
+      }
       // Settle the requested pin before deciding whether the closing layout is empty.
       if (this.hasClosingPin(windowId)) {
         this.deferredWindowRemovals.add(windowId);
       } else {
         this.unbind(windowId, true);
         this.publishSetups();
+        this.publish(this.pass([], 0, null));
       }
     });
   }
@@ -1389,13 +1501,19 @@ export class PinManager {
     }
   }
 
-  /** Feeds setup eviction order; throttled because focus flips constantly. */
+  /** Updates setup recency, throttled because focus changes frequently. */
   onWindowFocused(windowId: number): void {
     if (windowId < 0) return;
     void this.exclusive(() => {
       const l = this.boundLayout(windowId);
       const now = Date.now();
-      if (!l || now - l.lastUsed < LAST_USED_THROTTLE_MS) return;
+      if (
+        !l ||
+        isEmptyLayout(l) ||
+        this.lateWaiting.has(windowId) ||
+        now - l.lastUsed < LAST_USED_THROTTLE_MS
+      )
+        return;
       this.layouts.set(l.id, { ...l, lastUsed: now });
       this.markDirty(l.incognito);
     });
@@ -1405,10 +1523,11 @@ export class PinManager {
   mutate(
     windowId: number,
     fn: (l: WindowLayout) => WindowLayout,
+    save = true,
     movedNodeId?: string,
   ): Promise<void> {
     return this.exclusive(() => {
-      this.edit(windowId, fn, movedNodeId);
+      this.edit(windowId, fn, save, movedNodeId);
     });
   }
 
@@ -1416,14 +1535,19 @@ export class PinManager {
   private edit(
     windowId: number,
     fn: (l: WindowLayout) => WindowLayout,
+    save = false,
     movedNodeId?: string,
   ): void {
     if (this.closed.has(windowId)) return;
     const l = this.layoutOf(windowId);
     const next = fn(l);
     if (next === l) return;
-    this.keepEditedPins(l, next, movedNodeId);
-    this.layouts.set(l.id, { ...next, id: l.id });
+    if (save && !isEmptyLayout(next) && !this.reserveSetup(l, windowId)) return;
+    if (isEmptyLayout(next) && this.reserved.delete(l.id)) this.automatic.add(l.id);
+    const updated = { ...next, id: l.id };
+    if (l.name && !next.name) delete updated.tabUrls;
+    this.keepEditedPins(l, updated, movedNodeId);
+    this.layouts.set(l.id, updated);
     // A fresh edit gets a fresh set of attempts at moving Chrome.
     this.stale.delete(windowId);
     this.retries.delete(windowId);
@@ -1594,7 +1718,7 @@ export class PinManager {
     dest: PinDest,
     tabs: readonly TabInfo[],
     moved: readonly { windowId: number; itemId: string }[],
-  ): Promise<number[] | null> {
+  ): Promise<number[] | 'setups-full' | null> {
     return this.exclusive(() => {
       if (this.closed.has(windowId)) return null;
       const target = this.layoutOf(windowId);
@@ -1640,6 +1764,12 @@ export class PinManager {
       const base = get(target.id);
       const next = picked.length ? insertItems(base, picked, dest) : base;
       if (picked.length ? next === base : strays.length === 0) return null;
+      if (
+        next !== base &&
+        (dest.zone === 'essentials' || dest.folderId !== null || moved.length > 0) &&
+        !this.reserveSetup(target, windowId)
+      )
+        return 'setups-full';
       work.set(target.id, next);
 
       const touched: number[] = [];
@@ -1779,21 +1909,89 @@ export class PinManager {
   bindSetup(setupId: string, windowId: number): Promise<void> {
     return this.exclusive(() => {
       const s = this.setupLayout(setupId);
-      if (!s || this.closed.has(windowId)) return;
-      const current = this.bindings.get(windowId);
-      if (current !== undefined) {
-        const l = this.layouts.get(current);
-        if (l && !isEmptyLayout(l)) return;
-        this.layouts.delete(current);
-      }
-      this.layouts.set(s.id, { ...withTabIds(s, () => null), lastUsed: Date.now() });
-      this.bindings.set(windowId, s.id);
-      this.markDirty(false);
+      if (s) this.bindSetupTo(s, windowId);
+    });
+  }
+
+  /** Resolve a held pair against the live window before changing either identity. */
+  associateSetup(setupId: string, windowId: number, token: string): Promise<boolean> {
+    return this.exclusive(async () => {
+      const choice = this.restoreChoices.get(setupId)?.get(windowId);
+      if (!choice || choice.token !== token || !this.canRestore(windowId)) return false;
+      const tabs = await this.deps.queryWindow(windowId);
+      if (
+        !tabs?.length ||
+        tabs.some((tab) => tab.windowId !== windowId || tab.incognito) ||
+        !this.canRestore(windowId) ||
+        this.windowHasReplacement(windowId) ||
+        choice.source !== this.setupLayout(setupId) ||
+        this.deps.windowUnread?.(windowId) ||
+        choice.signature !== restoreSignature(this.restoreWindow(windowId, tabs)) ||
+        choice.signature !== restoreSignature(this.restoreWindow(windowId))
+      )
+        return false;
+      const bind = pair(flattenItems(choice.source), this.restoreWindow(windowId, tabs).pinned);
+      this.bindMatch(windowId, { layoutId: setupId, bind });
       const changed = this.pass([windowId], 0, windowId);
+      if (!this.lateUntil) this.restartMatched.delete(windowId);
       changed.add(windowId);
       this.publish(changed);
-      this.publishSetups();
+      return true;
     });
+  }
+
+  private bindSetupTo(s: WindowLayout, windowId: number): boolean {
+    if (this.closed.has(windowId) || this.incognitoOf(windowId) === true) return false;
+    const current = this.boundLayout(windowId);
+    if (current) {
+      if (current.incognito || !isEmptyLayout(current)) return false;
+      this.layouts.delete(current.id);
+      this.automatic.delete(current.id);
+    }
+    this.layouts.set(s.id, { ...withTabIds(s, () => null), lastUsed: Date.now() });
+    this.bindings.set(windowId, s.id);
+    this.recovered.delete(s.id);
+    this.lateCandidates.delete(s.id);
+    this.markDirty(false);
+    const changed = this.pass([windowId], 0, windowId);
+    changed.add(windowId);
+    this.publish(changed);
+    this.publishSetups();
+    return true;
+  }
+
+  /** Opens or adds a peer workspace directly, without admitting a dormant copy. */
+  useWorkspace(
+    layout: WindowLayout,
+    windowId: number,
+    action: 'open' | 'apply',
+  ): Promise<'full' | 'incognito' | 'unavailable' | null> {
+    return this.exclusive(() => {
+      if (
+        layout.incognito ||
+        isEmptyLayout(layout) ||
+        this.layouts.has(layout.id) ||
+        this.closed.has(windowId)
+      )
+        return 'unavailable';
+      const incognito = this.incognitoOf(windowId);
+      if (incognito === true || (action === 'apply' && incognito === null)) return 'incognito';
+      if (action === 'open') return this.bindSetupTo(layout, windowId) ? null : 'unavailable';
+      return this.appendSetupTo(layout, this.layoutOf(windowId), windowId);
+    });
+  }
+
+  private appendSetupTo(
+    source: WindowLayout,
+    target: WindowLayout,
+    windowId: number,
+  ): 'full' | 'incognito' | null {
+    if (target.incognito) return 'incognito';
+    const room = MAX_ITEMS - flattenItems(target).length;
+    if (flattenItems(source).length > room) return 'full';
+    this.automatic.delete(target.id);
+    this.edit(windowId, (l) => appendLayout(l, source));
+    return null;
   }
 
   /**
@@ -1802,16 +2000,22 @@ export class PinManager {
    * when the window is incognito: its layout lives only in storage.session, so the
    * setup would be gone with the incognito session.
    */
-  applySetup(setupId: string, windowId: number): Promise<'full' | 'incognito' | null> {
+  applySetup(setupId: string, windowId: number): Promise<'full' | 'incognito' | 'restore' | null> {
     return this.exclusive(() => {
       const s = this.setupLayout(setupId);
       if (!s || this.closed.has(windowId)) return null;
+      if (this.restoreChoices.get(s.id)?.has(windowId)) return 'restore';
       const target = this.layoutOf(windowId);
       if (target.incognito) return 'incognito';
-      const room = MAX_ITEMS - flattenItems(target).length;
-      if (flattenItems(s).length > room) return 'full';
-      this.edit(windowId, (l) => appendLayout(l, s));
+      if (this.recovered.has(s.id) && isEmptyLayout(target)) {
+        this.bindSetupTo(s, windowId);
+        return null;
+      }
+      const refused = this.appendSetupTo(s, target, windowId);
+      if (refused) return refused;
       this.layouts.delete(s.id);
+      this.recovered.delete(s.id);
+      this.lateCandidates.delete(s.id);
       this.markDirty(false);
       this.publishSetups();
       return null;
@@ -1825,6 +2029,7 @@ export class PinManager {
       if (!s || !trimmed) return;
       this.layouts.set(s.id, { ...s, name: trimmed });
       this.markDirty(false);
+      this.publish(this.pass([], 0, null));
       this.publishSetups();
     });
   }
@@ -1833,7 +2038,10 @@ export class PinManager {
     return this.exclusive(() => {
       if (!this.setupLayout(setupId)) return;
       this.layouts.delete(setupId);
+      this.recovered.delete(setupId);
+      this.lateCandidates.delete(setupId);
       this.markDirty(false);
+      this.publish(this.pass([], 0, null));
       this.publishSetups();
     });
   }
@@ -1857,7 +2065,9 @@ export class PinManager {
       ids = [...ids, ...this.deps.windows().map((w) => w.id)];
       this.publishSetups();
     }
+    const restored = this.matchRestore();
     const changed = this.transferPinned();
+    for (const w of restored) changed.add(w);
     const todo = [...new Set([...ids, ...changed])];
     const passes = new Map<number, number>();
     for (let w = todo.shift(); w !== undefined; w = todo.shift()) {
@@ -1869,7 +2079,7 @@ export class PinManager {
         if (r.changed) changed.add(w);
         // Fallback for transfers the pre-pass missed.
         for (const t of r.transfers) {
-          if (this.appendPinned(t.windowId, t.item)) {
+          if (this.appendPinned(t.windowId, t.item, r.layout)) {
             changed.add(t.windowId);
             todo.push(t.windowId);
           }
@@ -1898,23 +2108,26 @@ export class PinManager {
     // The window's tabs and the lookup must describe the same store state, so both are
     // read in this one synchronous step.
     const tabs = store.snapshot(windowId).tabs;
-    // Bindings made here are changes even when reconcile below finds nothing to do.
-    let late = false;
-    if (this.inLateRestore()) {
-      // Left alone (no layout yet, nothing adopted) until resolveLate matches it.
-      if (this.lateEligible(windowId, tabs) && this.holdLate(windowId, tabs)) return null;
-      if (this.lateWaiting.delete(windowId)) {
-        // Waited its maximum: matched on its own, now (and again on a later change if not).
-        late = this.matchOneLate(windowId, tabs);
-        if (late) this.lateDone.add(windowId);
-      }
-      late = this.pairDormant(windowId, tabs) || late;
+    // Keep the saved tree and fingerprints while committed tabs are still incomplete.
+    if (this.lateWaiting.has(windowId) || (!own && this.incompleteObservation(windowId, tabs)))
+      return null;
+    if (!own && tabs.length === 0) return null;
+    const late = this.pairDormant(windowId, tabs);
+    const restoringOrder = this.restoreOrder.delete(windowId);
+    if (restoringOrder) {
+      this.lateDirty = true;
+      this.markDirty(true);
     }
     // A window without pinned tabs needs no layout until a panel asks for one.
     if (!this.bindings.has(windowId) && !tabs.some((t) => t.pinned)) return null;
     let layout = this.layoutOf(windowId);
     let urlsChanged = false;
-    if (layout.name && tabs.length > 0) {
+    if (
+      layout.name &&
+      tabs.length > 0 &&
+      !tabs.some(unresolved) &&
+      this.hasFullFingerprint(windowId, layout, tabs)
+    ) {
       const tabUrls = tabs
         .map((t) => t.url)
         .filter(isLayoutUrl)
@@ -1924,11 +2137,6 @@ export class PinManager {
         this.layouts.set(layout.id, layout);
         urlsChanged = true;
       }
-    } else if (!layout.name && layout.tabUrls) {
-      const { tabUrls: _, ...rest } = layout;
-      layout = rest;
-      this.layouts.set(layout.id, layout);
-      urlsChanged = true;
     }
     const incognito = this.incognitoOf(windowId) ?? layout.incognito;
     const flipped = incognito !== layout.incognito;
@@ -1944,6 +2152,12 @@ export class PinManager {
     const resumed = this.resume.delete(windowId);
     const settling = this.settlePending(windowId);
     const pending = new Map([...this.pending].map(([id, p]) => [id, p.windowId]));
+    for (const i of flattenItems(layout)) {
+      if (i.tabId === null) continue;
+      const t = store.get(i.tabId);
+      if (t && (this.lateWaiting.has(t.windowId) || this.deps.windowUnread?.(t.windowId)))
+        pending.set(t.id, windowId);
+    }
     const replacing = new Set<number>();
     if (this.replacements.size) {
       for (const t of tabs) if (t.pinned && this.replacements.has(t.id)) replacing.add(t.id);
@@ -2017,7 +2231,8 @@ export class PinManager {
       this.placements.delete(windowId);
     }
     const r = reconcile(layout, windowId, tabs, store, {
-      inFlight: own || staleness !== 'none' || resumed || moving || settling || deferred,
+      inFlight:
+        restoringOrder || own || staleness !== 'none' || resumed || moving || settling || deferred,
       pending,
       replacing,
       place,
@@ -2098,9 +2313,16 @@ export class PinManager {
         )
           continue;
         const t = this.deps.store.get(item.tabId);
-        if (!t?.pinned || t.windowId === windowId || this.closed.has(t.windowId)) continue;
+        if (
+          !t?.pinned ||
+          t.incognito !== layout.incognito ||
+          t.windowId === windowId ||
+          this.closed.has(t.windowId) ||
+          this.lateWaiting.has(t.windowId)
+        )
+          continue;
         // A full target can't take it; it stays here, dormant, rather than being lost.
-        layout = this.appendPinned(t.windowId, item)
+        layout = this.appendPinned(t.windowId, item, layout)
           ? removeItem(layout, item.id)
           : withTabIds(layout, (i) => (i.id === item.id ? null : i.tabId));
         touched.add(windowId);
@@ -2112,12 +2334,14 @@ export class PinManager {
   }
 
   /** Appends to the window's pinned root; false when the window is gone or the layout is full. */
-  private appendPinned(windowId: number, item: PinItem): boolean {
+  private appendPinned(windowId: number, item: PinItem, source: WindowLayout): boolean {
     if (this.closed.has(windowId)) return false;
     const l = this.layoutOf(windowId);
+    if (l.incognito !== source.incognito) return false;
     const next = insertItems(l, [item], { zone: 'pinned', folderId: null, index: l.pinned.length });
     if (next === l) return false;
     this.layouts.set(l.id, next);
+    if (!this.automatic.has(source.id)) this.automatic.delete(l.id);
     return true;
   }
 
@@ -2218,31 +2442,75 @@ export class PinManager {
     this.markDirty(l.incognito);
     if (l.incognito || isEmptyLayout(l)) {
       this.layouts.delete(id);
+      this.automatic.delete(id);
+      this.reserved.delete(id);
       return;
+    }
+    this.admitDormant(id, notify ? windowId : null);
+  }
+
+  private hasSetupRoom(adding = 1, except?: string): boolean {
+    const bound = new Set(this.bindings.values());
+    let used = this.reserved.size;
+    for (const l of this.layouts.values()) {
+      if (
+        l.id !== except &&
+        !l.incognito &&
+        !isEmptyLayout(l) &&
+        !bound.has(l.id) &&
+        !this.recovered.has(l.id) &&
+        !this.displaced.has(l.id)
+      )
+        used++;
+    }
+    return used + adding <= MAX_SETUPS;
+  }
+
+  private reserveSetup(l: WindowLayout, windowId: number): boolean {
+    if (l.incognito || !this.automatic.has(l.id)) return true;
+    if (!this.hasSetupRoom()) {
+      this.deps.notice(windowId, SETUPS_FULL);
+      return false;
+    }
+    this.automatic.delete(l.id);
+    this.reserved.add(l.id);
+    return true;
+  }
+
+  showCapacityNotice(windowId: number): void {
+    if (
+      this.capacityNotice &&
+      this.incognitoOf(windowId) === false &&
+      this.deps.notice(windowId, SETUP_NOT_SAVED)
+    ) {
+      this.capacityNotice = false;
+      this.markDirty(false);
+    }
+  }
+
+  private admitDormant(id: string, closing: number | null = null): void {
+    const l = this.layouts.get(id);
+    const automatic = this.automatic.delete(id);
+    const reserved = this.reserved.delete(id);
+    if (!l) return;
+    if (!reserved && !this.hasSetupRoom(1, id)) {
+      if (automatic) {
+        this.layouts.delete(id);
+        this.lateCandidates.delete(id);
+        // Only a normal window can receive feedback about a normal setup.
+        const open = this.deps
+          .windows()
+          .filter((w) => !w.incognito && w.id !== closing && !this.closed.has(w.id));
+        open.sort((a, b) => Number(b.focused) - Number(a.focused));
+        this.capacityNotice = !open.some((w) => this.deps.notice(w.id, SETUP_NOT_SAVED));
+        return;
+      }
+      this.recovered.add(id);
     }
     this.layouts.set(
       id,
       withTabIds(l, () => null),
     );
-    this.evictSetups(notify ? windowId : null);
-  }
-
-  /** Drops the least recently used setups past the cap; `closing` is the window that caused it. */
-  private evictSetups(closing: number | null): void {
-    const bound = new Set(this.bindings.values());
-    const setups = [...this.layouts.values()]
-      .filter((l) => !l.incognito && !bound.has(l.id))
-      .sort((a, b) => a.lastUsed - b.lastUsed);
-    while (setups.length > MAX_SETUPS) {
-      const old = setups.shift() as WindowLayout;
-      this.layouts.delete(old.id);
-      this.markDirty(false);
-      if (closing === null) continue;
-      // The closing window has no panel left; tell the one the user is looking at.
-      const open = this.deps.windows().filter((w) => w.id !== closing && !this.closed.has(w.id));
-      const to = open.find((w) => w.focused) ?? open[0];
-      if (to) this.deps.notice(to.id, `Removed the oldest saved setup “${setupName(old)}”`);
-    }
   }
 
   // --- Output ----------------------------------------------------------------------------
@@ -2291,6 +2559,8 @@ export class PinManager {
           until: this.lateUntil,
           candidates: [...this.lateCandidates],
           matched: [...this.restartMatched],
+          waiting: [...this.lateWaiting],
+          order: [...this.restoreOrder],
         }
       : null;
     this.lateDirty = false;
@@ -2314,20 +2584,37 @@ export class PinManager {
    * Incognito layouts and their bindings never reach storage.local. A layout still marked
    * normal whose window holds incognito tabs is held back too, until a pass relabels it.
    */
-  private storeFor(incognito: boolean): LayoutStore {
+  private storeFor(incognito: boolean): CurrentLayoutStore {
     const held = new Set<string>();
     for (const [w, id] of this.bindings) {
       if (this.deps.store.snapshot(w).tabs.some((t) => t.incognito)) held.add(id);
     }
     const layouts = [...this.layouts.values()].filter(
-      (l) => l.incognito === incognito && (incognito || !held.has(l.id)),
+      (l) => l.incognito === incognito && (incognito || !held.has(l.id)) && !isEmptyLayout(l),
     );
     const ids = new Set(layouts.map((l) => l.id));
     const bindings = [...this.bindings]
       .filter(([, layoutId]) => ids.has(layoutId))
       .map(([windowId, layoutId]) => ({ windowId, layoutId }));
-    return { v: 1, layouts, bindings };
+    const bound = new Set(bindings.map((b) => b.layoutId));
+    return {
+      v: 2,
+      layouts,
+      bindings,
+      recovered: [...this.recovered].filter((id) => !incognito && ids.has(id) && !bound.has(id)),
+      automatic: [...this.automatic].filter((id) => !incognito && bound.has(id)),
+      reserved: [...this.reserved].filter((id) => !incognito && bound.has(id)),
+      ...(!incognito && this.capacityNotice ? { capacityNotice: true } : {}),
+    };
   }
+}
+
+function unresolved(tab: TabInfo): boolean {
+  return !tab.url || (tab.url === 'about:blank' && (tab.loading || tab.discarded));
+}
+
+function restoreSignature(window: MatchWindow): string {
+  return JSON.stringify([window.urls, window.pinned.map(({ id, url }) => [id, url])]);
 }
 
 function withTabIds(l: WindowLayout, f: (i: PinItem) => number | null): WindowLayout {

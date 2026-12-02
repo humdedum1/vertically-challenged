@@ -11,6 +11,7 @@ import {
   isSyncMessage,
   PANEL_PORT_NAME,
   parsePanelMessage,
+  type SetupSummary,
   type WorkerMessage,
 } from '../shared/protocol';
 import { parseSessions, SESSIONS_KEY } from '../shared/sessions';
@@ -228,7 +229,7 @@ export function startBackground(): void {
         raw.length === tabs.length && raw.every((t, i) => t.windowId === windowId && t.index === i);
       return { tabs, completeOrder };
     } catch {
-      // Window closed between the event and the query.
+      // A failed read is not evidence that the last complete snapshot is empty.
       return undefined;
     }
   }
@@ -248,9 +249,10 @@ export function startBackground(): void {
    * suspension in session storage. Waking up re-reads every window. Events that arrive before
    * this finishes accumulate in `pending` and are applied by the first flush.
    */
+  const startupWindowIds = new Set<number>();
   const ready: Promise<void> = (async () => {
     await detachedReady;
-    const all = await browser.tabs.query({});
+    const all = await browser.tabs.query({ windowType: 'normal' }).catch(() => []);
     const byWindow = new Map<number, TabInfo[]>();
     for (const tab of all.sort((a, b) => a.index - b.index)) {
       const info = toTabInfo(tab);
@@ -263,8 +265,18 @@ export function startBackground(): void {
       }
       list.push(info);
     }
+    const windows = await initialWindows();
+    await Promise.all(
+      windows
+        .filter((w) => !byWindow.has(w.id))
+        .map(async ({ id }) => {
+          const result = await queryWindow(id);
+          if (result?.tabs.length) byWindow.set(id, result.tabs);
+        }),
+    );
+    for (const id of byWindow.keys()) startupWindowIds.add(id);
     const groupsByWindow = new Map<number, GroupInfo[]>();
-    for (const g of (await browser.tabGroups.query({}))
+    for (const g of (await browser.tabGroups.query({}).catch(() => []))
       .map(toGroupInfo)
       .sort((a, b) => a.id - b.id)) {
       const list = groupsByWindow.get(g.windowId) ?? [];
@@ -332,9 +344,9 @@ export function startBackground(): void {
       const replacing = pins.isReplacing(w);
       const fresh = tabs !== undefined && current(w);
       uncertainOrder.add(w);
-      if ((replacing || coherent.has(w)) && !fresh) continue;
+      if (!tabs || ((replacing || coherent.has(w)) && !fresh)) continue;
       if (replacing) replacementWindows.add(w);
-      const accepted = (tabs ?? []).filter((t) => !pins.hasReplacementDeparture(t));
+      const accepted = tabs.filter((t) => !pins.hasReplacementDeparture(t));
       if (fresh && completeOrders.has(w) && accepted.length === tabs.length)
         uncertainOrder.delete(w);
       for (const t of accepted) {
@@ -379,7 +391,9 @@ export function startBackground(): void {
       const out =
         msg.type === 'windows'
           ? { ...msg, windows: visibleWindows(sub.incognito, msg.windows) }
-          : msg;
+          : msg.type === 'setups'
+            ? setupsForPanel(msg.setups, sub.incognito === false ? sub.windowId : null)
+            : msg;
       try {
         port.postMessage(out);
       } catch {
@@ -615,22 +629,33 @@ export function startBackground(): void {
       });
     });
   }
-  const onWindowsChanged = () => void refreshWindows().catch(() => {});
+  const onWindowsChanged = () => {
+    void refreshWindows()
+      .then(() => pins.afterFlush([]))
+      .catch(() => {});
+  };
   browser.windows.onCreated.addListener(onWindowsChanged);
   browser.windows.onRemoved.addListener(onWindowsChanged);
   browser.windows.onFocusChanged.addListener(onWindowsChanged);
   const windowsReady = refreshWindows().catch(() => {});
+  async function initialWindows(): Promise<readonly WindowInfo[]> {
+    await windowsReady;
+    return windowList;
+  }
 
   // --- Pinned layouts ---------------------------------------------------------------------
 
   /** A toast for the window's panel, if one is open; otherwise it is dropped. */
   const noticeTo = (windowId: number, text: string) => {
+    let delivered = false;
     for (const [port, sub] of subs) {
       if (sub.windowId !== windowId) continue;
       try {
         port.postMessage({ type: 'notice', level: 'info', text } satisfies WorkerMessage);
+        delivered = true;
       } catch {}
     }
+    return delivered;
   };
 
   const pins = new PinManager({
@@ -638,7 +663,19 @@ export function startBackground(): void {
     ready: Promise.all([ready, windowsReady]).then(() => {}),
     tabsApi: browser.tabs,
     storage: { local: browser.storage.local, session: browser.storage.session },
-    windows: () => windowList,
+    windows: () => [
+      ...windowList,
+      ...[...startupWindowIds].flatMap((id) => {
+        if (windowList.some((w) => w.id === id)) return [];
+        const first = store.snapshot(id).tabs[0];
+        return first ? [{ id, incognito: first.incognito, focused: false }] : [];
+      }),
+    ],
+    windowUnread: (id) => store.order(id).length === 0,
+    queryWindow: async (id) => {
+      const result = await queryWindow(id);
+      return result?.completeOrder ? result.tabs : null;
+    },
     broadcast,
     notice: noticeTo,
     closingWindow: async (tabId, windowId) => {
@@ -659,6 +696,7 @@ export function startBackground(): void {
   });
   browser.windows.onRemoved.addListener((id) => {
     uncertainOrder.delete(id);
+    startupWindowIds.delete(id);
     pins.onWindowRemoved(id);
     display.windowRemoved(id);
   });
@@ -674,9 +712,9 @@ export function startBackground(): void {
   const publisher = createSyncPublisher({
     sync: browser.storage.sync,
     local: browser.storage.local,
-    workspaces: async () => {
+    workspaces: async (previous) => {
       await pins.loaded;
-      return pins.syncWorkspaces();
+      return pins.syncWorkspaces(previous);
     },
     sessions: listSessions,
     settings: async () => (await settingsNow()).sync,
@@ -968,7 +1006,10 @@ export function startBackground(): void {
               layout: pins.layoutOf(id),
             } satisfies WorkerMessage);
           }
-          port.postMessage({ type: 'setups', setups: pins.setups() } satisfies WorkerMessage);
+          port.postMessage(
+            setupsForPanel(pins.setups(), incognito === false ? msg.windowId : null),
+          );
+          if (incognito === false) pins.showCapacityNotice(msg.windowId);
           if (pendingFocus.delete(msg.windowId))
             port.postMessage({ type: 'focusSearch' } satisfies WorkerMessage);
         } catch {
@@ -980,6 +1021,7 @@ export function startBackground(): void {
       await windowsReady;
       const sub = subs.get(port);
       const kind = sub ? (sub.incognito ?? windowIncognito(sub.windowId)) : null;
+      if (msg.type === 'setupAssociate' && msg.windowId !== home) return;
       if (
         crossesKind(
           msg,
@@ -1131,4 +1173,14 @@ export function startBackground(): void {
 
 function targetOf(tab: Browser.tabs.Tab): TargetTab {
   return { id: tab.id, windowId: tab.windowId, incognito: tab.incognito };
+}
+
+function setupsForPanel(setups: SetupSummary[], windowId: number | null): WorkerMessage {
+  return {
+    type: 'setups',
+    setups: setups.map(({ restore, ...setup }) => {
+      const choice = restore?.find((r) => r.windowId === windowId);
+      return choice ? { ...setup, restore: [choice] } : setup;
+    }),
+  };
 }

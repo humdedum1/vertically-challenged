@@ -37,7 +37,7 @@ export interface PublisherDeps {
   sync: Area;
   local: Area;
   /** Open windows' workspaces first, then setups by last use (never incognito). */
-  workspaces: () => Promise<SyncWorkspace[]>;
+  workspaces: (previous: readonly SyncWorkspace[]) => Promise<SyncWorkspace[]>;
   /** Saved sessions, newest first. */
   sessions: () => Promise<Session[]>;
   settings: () => Promise<SyncSettings>;
@@ -127,7 +127,8 @@ export function createSyncPublisher(deps: PublisherDeps) {
       return;
     }
 
-    const workspaces = prefs.workspaces ? await deps.workspaces() : [];
+    const previous = snap.docs.find((doc) => doc.device.id === me.id)?.workspaces ?? [];
+    const workspaces = prefs.workspaces ? await deps.workspaces(previous) : [];
     const sessions = prefs.sessions ? await deps.sessions() : [];
     const others = [...snap.deviceBytes]
       .filter(([id]) => id !== me.id && !stale.has(id))

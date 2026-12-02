@@ -17,18 +17,12 @@ const qname = `${ncName}(?::${ncName})?`;
 // For processing-instruction targets.
 const xmlName = `[:${ncStart}][:${ncRest}]*`;
 const attribute = `\\s+(${qname})\\s*=\\s*(?:"([^"<]*)"|'([^'<]*)')`;
-// XML 1.0 §2.2 Char, for both literal text and character references.
-const invalidChar = /[^\t\n\r\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
-
-function decode(value: string, strictChars = false): string {
+function decode(value: string): string {
   return value.replace(/&([^;]*);|&/g, (_, entity: string | undefined) => {
     if (entity && Object.hasOwn(entities, entity)) return entities[entity] ?? '';
     if (entity && /^#(?:\d+|x[\da-fA-F]+)$/.test(entity)) {
       const n = entity[1] === 'x' ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
-      if (n > 0 && n <= 0x10ffff) {
-        const char = String.fromCodePoint(n);
-        if (!strictChars || !invalidChar.test(char)) return char;
-      }
+      if (n > 0 && n <= 0x10ffff) return String.fromCodePoint(n);
     }
     throw new Error('Invalid XML entity');
   });
@@ -179,24 +173,6 @@ function s3Root(root: globalThis.Element | null): root is globalThis.Element {
   );
 }
 
-function legacyS3Keys(xml: string, parser: DOMParser): string[] {
-  // Older servers could return bare Key tags even in a malformed listing. Only a recognizable
-  // first page can offer these candidates, and they never establish completion or pagination.
-  const opening = /^[\t\n\r ]*(<ListBucketResult(?=[\t\n\r >])[^<>]*?)>/.exec(xml)?.[1];
-  if (
-    !opening ||
-    !s3Root(parser.parseFromString(`${opening}/>`, 'application/xml').documentElement)
-  )
-    return [];
-  return Array.from(xml.matchAll(/<Key>([^<]+)<\/Key>/g), ([, raw = '']) => {
-    try {
-      return invalidChar.test(raw) ? '' : decode(raw, true);
-    } catch {
-      return '';
-    }
-  }).filter(Boolean);
-}
-
 export function s3ListPage(bytes: Uint8Array, contentType: string | null, first: boolean) {
   let xml: string;
   try {
@@ -208,8 +184,7 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
   for (const [token] of xml.matchAll(markup)) {
     if (token === '<!DOCTYPE') throw s3Unreadable();
   }
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(xml, 'application/xml');
+  const doc = new DOMParser().parseFromString(xml, 'application/xml');
   const root = doc.documentElement;
   if (
     !s3Root(root) ||
@@ -219,21 +194,31 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
     ).length ||
     // Chromium can keep the partial listing root and insert an XHTML parse error into it.
     doc.getElementsByTagNameNS('http://www.w3.org/1999/xhtml', 'parsererror').length
-  ) {
-    const keys = first ? legacyS3Keys(xml.replace(markup, ' '), parser) : [];
-    if (keys.length) return { keys };
+  )
     throw s3Unreadable();
-  }
-  const own = (node: globalThis.Element, name: string, namespace = root.namespaceURI) =>
+
+  const own = (node: globalThis.Element, name: string, allowUnqualified = false) =>
     Array.from(node.children).filter(
-      (child) => child.namespaceURI === namespace && child.localName === name,
+      (child) =>
+        child.localName === name &&
+        (child.namespaceURI === root.namespaceURI ||
+          (allowUnqualified && child.namespaceURI === null)),
     );
   const field = (nodes: globalThis.Element[]) =>
     nodes.length === 1 && !nodes[0]?.children.length ? (nodes[0]?.textContent ?? '') : '';
-  const rows = own(root, 'Contents');
-  const keys = rows.map((row) => field(own(row, 'Key'))).filter(Boolean);
-  const bareKeys = [...own(root, 'Key'), ...(first && root.prefix ? own(root, 'Key', null) : [])];
-  const legacyRows = root.prefix ? own(root, 'Contents', null) : [];
+  const rows = own(root, 'Contents', true);
+  const bareKeys = own(root, 'Key', true);
+  const keys: string[] = [];
+  const legacy: string[] = [];
+  for (const row of rows) {
+    const fields = own(row, 'Key', true);
+    const key = fields[0];
+    const value = field(fields);
+    if (!key || !value || (row.namespaceURI === null && key.namespaceURI !== null)) continue;
+    if (row.namespaceURI === root.namespaceURI && key.namespaceURI === root.namespaceURI)
+      keys.push(value);
+    else if (first) legacy.push(value);
+  }
   const counts = own(root, 'KeyCount');
   const count = xmlSpace(field(counts));
   const truncated = xmlSpace(field(own(root, 'IsTruncated')));
@@ -241,7 +226,6 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
   const next = field(tokens);
   if (
     bareKeys.length ||
-    legacyRows.length ||
     keys.length !== rows.length ||
     Array.from(root.childNodes).some(
       (node) => (node.nodeType === 3 || node.nodeType === 4) && xmlSpace(node.nodeValue ?? ''),
@@ -251,14 +235,11 @@ export function s3ListPage(bytes: Uint8Array, contentType: string | null, first:
     tokens[0]?.children.length ||
     (truncated === 'false' && next)
   ) {
-    const legacy = first ? bareKeys.map((key) => field([key])) : [];
-    // Only page one may offer unqualified keys as restore candidates.
-    if (first && root.prefix) {
-      for (const row of [...rows, ...legacyRows]) {
-        if (!own(row, 'Key').length) legacy.push(field(own(row, 'Key', null)));
-      }
-    }
-    return { keys: [...keys, ...legacy.filter(Boolean)] };
+    return {
+      keys: first
+        ? [...keys, ...bareKeys.map((key) => field([key])).filter(Boolean), ...legacy]
+        : keys,
+    };
   }
   return { keys, truncated, next };
 }

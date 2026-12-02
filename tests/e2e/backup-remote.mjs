@@ -2,7 +2,8 @@
 
 import http from 'node:http';
 import { gzipSync } from 'node:zlib';
-import { check, extensionDir, finish, launch, sleep } from './harness.mjs';
+import { check, extensionDir, finish, launch, sleep, waitUntil } from './harness.mjs';
+import { s3PickerCases } from './s3-picker-fixtures.mjs';
 
 const first = 'vc-backup-20260101-000000-device.vcb';
 const second = 'vc-backup-20260102-000000-device.vcb';
@@ -15,6 +16,9 @@ const many = Array.from(
 let mode = 'repeated';
 let stalled;
 const davCalls = [];
+const s3Tokens = [];
+const pickerAlert = '[aria-labelledby="vc-bk-now"] ~ p.error[role="alert"]';
+const s3PickerAlert = '[aria-labelledby="vc-bk-now"] > p.error[role="alert"]';
 const css = '.remote-fixture {}';
 const payload = gzipSync(
   JSON.stringify({
@@ -64,41 +68,26 @@ const xml = (keys, token) =>
   (token ? `<NextContinuationToken>${token}</NextContinuationToken>` : '') +
   keys.map(row).join('') +
   '</ListBucketResult>';
-// Chromium can return a partial tree containing the final marker before the parse error.
-const brokenS3 = {
-  comment: [`${row(first)}<!-- a -- b -->${row(second)}`, [second, first]],
-  reference: [`${row(first)}${row('bad&#1;')}${row(second)}`, [second, first]],
-  mismatched: [`${row(first)}<Contents><Key>files/${second}</Kee></Contents>`, [first]],
-  'control-in-key': [`${row(first)}${row('notes\x01.txt')}${row(second)}`, [second, first]],
-  'control-in-field': [
-    `${row(first)}<Contents><Key>files/${second}</Key><Owner>x\x01</Owner></Contents>${row(third)}`,
-    [third, second, first],
-  ],
-};
 const srv = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://127.0.0.1');
   cors(res);
   if (req.method === 'OPTIONS') return res.writeHead(204).end();
+  const fixture = s3PickerCases.find(({ name }) => name === mode);
+  if (fixture?.restore && u.pathname === `/s3/bucket/files/${fixture.rows[0]}`)
+    return req.method === 'GET' ? res.end(payload) : res.writeHead(405).end();
   if (mode === 'more' && u.pathname === `/s3/bucket/files/${first}`)
     return req.method === 'GET' ? res.end(payload) : res.writeHead(405).end();
   const page2 = u.searchParams.has('continuation-token');
   if (u.pathname.startsWith('/s3/') && u.searchParams.get('list-type') === '2') {
-    const [invalid, page] = mode.split(':');
-    if (Object.hasOwn(brokenS3, invalid))
-      return res.end(
-        page === 'next' && !page2
-          ? xml([third], 'p2')
-          : xml([]).replace('</ListBucketResult>', `${brokenS3[invalid][0]}</ListBucketResult>`),
-      );
+    if (fixture) {
+      s3Tokens.push(u.searchParams.get('continuation-token'));
+      return req.method === 'GET' && fixture.pages[s3Tokens.length - 1]
+        ? res.end(fixture.pages[s3Tokens.length - 1])
+        : res.writeHead(503).end();
+    }
     if (mode === 'empty-token')
       return res.end(
         xml([first]).replace('</ListBucketResult>', '<NextContinuationToken/></ListBucketResult>'),
-      );
-    if (mode === 'bare-page-two')
-      return res.end(
-        page2
-          ? xml([]).replace('</ListBucketResult>', `<Key>files/${second}</Key></ListBucketResult>`)
-          : xml(['notes.txt'], 'p2'),
       );
     if (mode === 'repeated') return res.end(xml([first], 'again'));
     if (mode === 'overlap')
@@ -222,11 +211,11 @@ try {
     await sleep(300);
     await button.click();
     await page.waitForFunction(
-      () =>
+      (alerts) =>
         document.querySelector('ul.remote li') ||
         document.body.textContent?.includes('No backups found') ||
-        [...document.querySelectorAll('[role="alert"]')].some((a) => a.textContent?.trim()),
-      undefined,
+        alerts.some((alert) => document.querySelector(alert)?.textContent?.trim()),
+      [pickerAlert, s3PickerAlert],
       { timeout: 30_000 },
     );
     await sleep(200);
@@ -270,7 +259,7 @@ try {
     await page.close();
   }
 
-  for (const m of ['empty', 'malformed', 'bare-page-two']) {
+  for (const m of ['empty', 'malformed']) {
     mode = m;
     const { page, errors } = await list(s3);
     const note = page.getByRole('list', { name: 'Server listing notes' });
@@ -294,25 +283,56 @@ try {
     await page.close();
   }
 
-  for (const [invalid, [, recovered]] of Object.entries(brokenS3)) {
-    for (const [placement, expected] of [
-      ['first', recovered],
-      ['next', [third]],
-    ]) {
-      mode = `${invalid}:${placement}`;
-      const { page } = await list(s3);
-      const rows = await page.locator('ul.remote li span').allTextContents();
+  for (const fixture of s3PickerCases) {
+    mode = fixture.name;
+    s3Tokens.length = 0;
+    const { page, errors } = await list(s3);
+    const rows = await page.locator('ul.remote li span').allTextContents();
+    const notes = await page.getByRole('list', { name: 'Server listing notes' }).allTextContents();
+    const alert = (await page.locator(`${s3PickerAlert}, ${pickerAlert}`).allTextContents())
+      .join('')
+      .trim();
+    const empty = await page.getByText(/No backups found/).allTextContents();
+    const detail = JSON.stringify({ rows, notes, alert, empty, errors, tokens: s3Tokens });
+    const partial = fixture.state === 'partial';
+    check(
+      !errors.length &&
+        JSON.stringify(rows) === JSON.stringify(fixture.rows) &&
+        JSON.stringify(s3Tokens) === JSON.stringify(fixture.tokens) &&
+        (partial
+          ? notes.length === 1 &&
+            !alert &&
+            (rows.length > 0 || empty[0]?.includes('part of the list'))
+          : notes.length === 0 &&
+            empty.length === 0 &&
+            /listing.*could not be read.*file browser.*Restore full backup/.test(alert)),
+      `S3 ${fixture.name} shows the expected rows and ${fixture.state} state`,
+      detail,
+    );
+    if (!partial && alert) {
       check(
-        JSON.stringify(rows) === JSON.stringify(expected),
-        `S3 malformed ${placement} page (${invalid}) keeps the usable backups`,
-        JSON.stringify(rows),
+        await inView(page, page.locator(s3PickerAlert)),
+        `S3 ${fixture.name} shows recovery guidance beside the picker`,
       );
-      check(
-        (await page.getByRole('list', { name: 'Server listing notes' }).count()) === 1,
-        `S3 malformed ${placement} page (${invalid}) warns that the list is incomplete`,
-      );
-      await page.close();
     }
+    if (process.env.VC_S3_PICKER_SCREENSHOTS && fixture === s3PickerCases[0]) {
+      await page.locator('ul.remote').scrollIntoViewIfNeeded();
+      await page.screenshot({ path: `${process.env.VC_S3_PICKER_SCREENSHOTS}/legacy-picker.png` });
+    }
+    if (process.env.VC_S3_PICKER_SCREENSHOTS && fixture === s3PickerCases[5]) {
+      await page.screenshot({ path: `${process.env.VC_S3_PICKER_SCREENSHOTS}/listing-error.png` });
+    }
+    if (fixture.restore && rows.includes(fixture.rows[0])) {
+      await page.locator('ul.remote li button').click();
+      await page.locator('.confirm button', { hasText: 'Restore' }).click();
+      await waitUntil(
+        page,
+        async (expected) => (await chrome.storage.local.get('customCss')).customCss === expected,
+        css,
+      );
+      check(true, `S3 ${fixture.name} restores the legacy backup`);
+    }
+    await page.close();
   }
 
   for (const m of ['typed', 'untyped']) {

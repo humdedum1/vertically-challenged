@@ -589,7 +589,7 @@ describe('s3', () => {
 
   it.each([
     ['no IsTruncated', ''],
-    ['a prefixed IsTruncated true', '<s3:IsTruncated>true</s3:IsTruncated>'],
+    ['a foreign IsTruncated true', '<s3:IsTruncated xmlns:s3="urn:foreign">true</s3:IsTruncated>'],
     [
       'a continuation token',
       '<IsTruncated>false</IsTruncated><NextContinuationToken>n</NextContinuationToken>',

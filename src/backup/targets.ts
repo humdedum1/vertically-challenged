@@ -508,7 +508,10 @@ export function s3Target(
             : err instanceof Error
               ? err.message
               : 'S3 listing failed';
-        if (!pages) throw new Error(why);
+        if (!pages)
+          throw new Error(
+            `S3 listing error: ${why}. Use the provider’s file browser to download a backup, then choose Restore full backup… to restore it locally.`,
+          );
         warn?.(
           `This list may be incomplete because ${why}. Use the provider’s file browser to find older backups, or choose a narrower prefix.`,
         );

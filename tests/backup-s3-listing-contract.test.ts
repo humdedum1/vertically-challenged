@@ -17,8 +17,12 @@ const end = '<IsTruncated>false</IsTruncated>';
 const truncated = (token: string) =>
   `<IsTruncated>true</IsTruncated><NextContinuationToken>${token}</NextContinuationToken>`;
 const listing = (content: string) => `<ListBucketResult>${content}</ListBucketResult>`;
+const s3Namespace = 'http://s3.amazonaws.com/doc/2006-03-01/';
 const prefixedListing = (content: string) =>
-  `<s:ListBucketResult xmlns:s="http://s3.amazonaws.com/doc/2006-03-01/">${content}</s:ListBucketResult>`;
+  `<s:ListBucketResult xmlns:s="${s3Namespace}" xmlns:a="${s3Namespace}">${content}</s:ListBucketResult>`;
+const defaultListing = (content: string) =>
+  `<ListBucketResult xmlns="${s3Namespace}" xmlns:a="${s3Namespace}">${content}</ListBucketResult>`;
+const alias = (xml: string) => xml.replaceAll(/<(\/?)([A-Z])/g, '<$1a:$2');
 const page1 = () => new Response(listing(row(first) + truncated('tok&#x2B;/=&amp;')));
 const utf16 = (xml: string, littleEndian: boolean) => {
   const text = `\ufeff${xml}`;
@@ -71,53 +75,71 @@ it('reads AWS default-namespace pages and decodes key references once', async ()
   expect(warn).not.toHaveBeenCalled();
 });
 
-it('includes a legacy unqualified key under a prefixed S3 root on page one with a warning', async () => {
-  const { names, tokens, warn } = run(
-    () =>
-      new Response(
-        prefixedListing(`<s:IsTruncated>false</s:IsTruncated><Key>files/${first}</Key>`),
-      ),
+const legacyKey = `<Key xmlns="">files/${later}</Key>`;
+const legacyShapes = [
+  ['unqualified bare key', legacyKey],
+  ['same-namespace bare key', `<a:Key>files/${later}</a:Key>`],
+  ['unqualified row and key', row(later).replace('<Contents>', '<Contents xmlns="">')],
+  ['qualified row with unqualified key', `<a:Contents>${legacyKey}</a:Contents>`],
+] as const;
+
+for (const [label, root] of [
+  ['default', defaultListing],
+  ['prefixed', prefixedListing],
+] as const) {
+  it.each(legacyShapes)(
+    `offers a first-page %s under a ${label} S3 root and stops`,
+    async (_, legacy) => {
+      const { names, tokens, warn } = run(
+        () => new Response(root(alias(truncated('unused') + row(first)) + legacy)),
+      );
+      expect(await names).toEqual([first, later]);
+      expect(tokens).toEqual([null]);
+      expect(warn).toHaveBeenCalledOnce();
+    },
   );
-  expect(await names).toEqual([first]);
+
+  it.each(legacyShapes)(
+    `skips a continuation %s under a ${label} S3 root and warns`,
+    async (_, legacy) => {
+      const { names, tokens, warn } = run(
+        page1,
+        () => new Response(root(alias(end + row('neighbor.txt')) + legacy)),
+      );
+      expect(await names).toEqual([first, 'neighbor.txt']);
+      expect(tokens).toEqual([null, 'tok+/=&']);
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
+    },
+  );
+}
+
+it('recognizes an all-unqualified legacy body under a prefixed root', async () => {
+  const { names, tokens, warn } = run(() => new Response(prefixedListing(end + row(later))));
+  expect(await names).toEqual([later]);
   expect(tokens).toEqual([null]);
   expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
 });
 
 it.each([
-  ['unqualified Contents and Key', `<s:IsTruncated>false</s:IsTruncated>${row(first)}`],
-  ['all children unqualified', end + row(first)],
+  ['missing', '<Contents/>'],
+  ['empty', '<Contents><Key/></Contents>'],
+  ['duplicate', `<Contents><Key>files/${later}</Key><Key>files/duplicate.txt</Key></Contents>`],
+  ['child-bearing', `<Contents><Key>files/${later}<Extra/></Key></Contents>`],
+  ['foreign-only', `<Contents><Key xmlns="urn:foreign">files/${later}</Key></Contents>`],
+  ['wrapped', `<Contents><Extra><Key>files/${later}</Key></Extra></Contents>`],
   [
-    'qualified Contents and unqualified Key',
-    `<s:IsTruncated>false</s:IsTruncated><s:Contents><Key>files/${first}</Key></s:Contents>`,
+    'crossed',
+    `<Contents xmlns=""><a:Key xmlns:a="${s3Namespace}">files/${later}</a:Key></Contents>`,
   ],
-])('lists first-page legacy S3 rows with %s and warns', async (_label, content) => {
-  const { names, tokens, warn } = run(() => new Response(prefixedListing(content)));
-  expect(await names).toEqual([first]);
-  expect(tokens).toEqual([null]);
-  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
-});
-
-it('still ignores an unqualified key under a prefixed S3 root on a continuation page', async () => {
-  const { names, tokens, warn } = run(
-    page1,
-    () =>
-      new Response(
-        prefixedListing(`<s:IsTruncated>false</s:IsTruncated><Key>files/${later}</Key>`),
-      ),
-  );
-  expect(await names).toEqual([first]);
-  expect(tokens).toEqual([null, 'tok+/=&']);
-  expect(warn).not.toHaveBeenCalled();
-});
-
-it('warns about a legacy nested row on a continuation page without offering it for restore', async () => {
-  const { names, tokens, warn } = run(
-    page1,
-    () => new Response(prefixedListing(`<s:IsTruncated>false</s:IsTruncated>${row(later)}`)),
-  );
-  expect(await names).toEqual([first]);
-  expect(tokens).toEqual([null, 'tok+/=&']);
-  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
+  ['mixed', `<Contents><Key>files/${later}</Key>${legacyKey}</Contents>`],
+])('skips a recognized row with %s keys and retains valid neighbors', async (_label, bad) => {
+  const content = defaultListing(end + row(first) + bad + row('neighbor.txt'));
+  for (const earlier of [[], [page1]]) {
+    const { names, tokens, warn } = run(...earlier, () => new Response(content));
+    expect(await names).toEqual([first, 'neighbor.txt']);
+    expect(tokens).toEqual(earlier.length ? [null, 'tok+/=&'] : [null]);
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
+  }
 });
 
 it.each([
@@ -184,14 +206,26 @@ it.each([
 
 it.each([
   ['bad KeyCount', `<KeyCount>1</KeyCount>${end}`],
+  ['nondecimal KeyCount', `<KeyCount>+2</KeyCount>${end}`],
+  ['child-bearing KeyCount', `<KeyCount>2<Value/></KeyCount>${end}`],
   ['duplicate KeyCount', `<KeyCount>2</KeyCount><KeyCount>2</KeyCount>${end}`],
   ['missing IsTruncated', ''],
   ['duplicate IsTruncated', end + end],
+  [
+    'uppercase true',
+    '<IsTruncated>TRUE</IsTruncated><NextContinuationToken>unused</NextContinuationToken>',
+  ],
+  ['uppercase false', '<IsTruncated>False</IsTruncated>'],
+  ['non-XML whitespace', '<IsTruncated>\u00a0false</IsTruncated>'],
+  ['child-bearing marker', '<IsTruncated>false<Value/></IsTruncated>'],
+  ['foreign marker', '<IsTruncated xmlns="urn:foreign">false</IsTruncated>'],
+  ['direct text', `${end}junk`],
   [
     'contradictory continuation token',
     `${end}<NextContinuationToken>extra</NextContinuationToken>`,
   ],
   ['a nested final token', `${end}<NextContinuationToken><Value/></NextContinuationToken>`],
+  ['a whitespace-only final token', `${end}<NextContinuationToken> \t </NextContinuationToken>`],
   ['duplicate empty final tokens', `${end}<NextContinuationToken/><NextContinuationToken/>`],
   ['a missing continuation token', '<IsTruncated>true</IsTruncated>'],
   ['an empty continuation token', truncated('')],
@@ -227,13 +261,16 @@ it('counts keys before checking the prefix and reads only direct rows and keys i
       new Response(
         listing(
           end +
-            '<KeyCount>2</KeyCount>' +
+            '<KeyCount> \t 3 \n</KeyCount>' +
+            row(first).replace('</Key>', '<!-- no value --><?ignored value?></Key>') +
             row(first) +
             '<Contents><Key>other/readme.txt</Key></Contents>' +
             '<Extra>' +
             row(later) +
             '</Extra>' +
-            '<Contents xmlns="urn:foreign"><Key>files/ignore.vcb</Key></Contents>',
+            '<Contents xmlns="urn:foreign"><Key>files/ignore.vcb</Key></Contents>' +
+            `<Contents xmlns="${s3Namespace}"><Key>files/ignore.vcb</Key></Contents>` +
+            '<Extra><IsTruncated>true</IsTruncated></Extra>',
         ),
       ),
   );
@@ -241,7 +278,7 @@ it('counts keys before checking the prefix and reads only direct rows and keys i
   expect(warn).not.toHaveBeenCalled();
 });
 
-it('distinguishes an empty final page, usable legacy keys, and a broken first page', async () => {
+it('distinguishes an empty final page from usable legacy keys', async () => {
   const empty = run(() => new Response(listing(`${end}<KeyCount>0</KeyCount>`)));
   expect(await empty.names).toEqual([]);
   expect(empty.warn).not.toHaveBeenCalled();
@@ -249,14 +286,70 @@ it('distinguishes an empty final page, usable legacy keys, and a broken first pa
   const legacy = run(() => new Response(listing(`<Key>files/${first}</Key>`)));
   expect(await legacy.names).toEqual([first]);
   expect(legacy.warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
+});
 
-  const partlyMalformed = run(() => new Response(listing(end + row(first) + row('&#1;'))));
-  expect(await partlyMalformed.names).toContain(first);
-  expect(partlyMalformed.warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
+it.each([
+  ['malformed XML with a valid-looking row', listing(end + row(first) + row('&#1;'))],
+  ['an undeclared prefix', listing(`<s3:IsTruncated>true</s3:IsTruncated>${row(first)}`)],
+  ['the wrong root', `<html><Key>files/${first}</Key></html>`],
+])('rejects a first page with %s and explains local recovery', async (_label, body) => {
+  const { names, tokens, warn } = run(() => new Response(body));
+  await expect(names).rejects.toThrow(
+    /listing.*could not be read.*file browser.*Restore full backup/,
+  );
+  expect(tokens).toEqual([null]);
+  expect(warn).not.toHaveBeenCalled();
+});
 
-  const broken = run(() => new Response(`<html><Key>files/${first}</Key></html>`));
-  await expect(broken.names).rejects.toThrow(/could not be read/);
-  expect(broken.warn).not.toHaveBeenCalled();
+it('keeps an XML-decoded whitespace-only continuation token literal', async () => {
+  const { names, tokens, warn } = run(
+    () =>
+      new Response(
+        listing(
+          '<IsTruncated> \ttrue\n</IsTruncated>' +
+            '<NextContinuationToken> &#x9; </NextContinuationToken>',
+        ),
+      ),
+    () => new Response(listing(row(later) + end)),
+  );
+  expect(await names).toEqual([later]);
+  expect(tokens).toEqual([null, ' \t ']);
+  expect(warn).not.toHaveBeenCalled();
+});
+
+it('signs and sends the exact decoded continuation token', async () => {
+  const fetcher = vi.fn<typeof fetch>(async (url) =>
+    new URL(String(url)).searchParams.has('continuation-token')
+      ? new Response(listing(row(later) + end))
+      : page1(),
+  );
+  const target = s3Target(s3, fetcher, () => new Date('2026-01-01T00:00:00Z'));
+  expect(await target.list?.()).toEqual([first, later]);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  const [url, init] = fetcher.mock.calls[1] ?? [];
+  expect(url).toBe(
+    'https://s3.invalid/b/?list-type=2&prefix=files%2F&continuation-token=tok%2B%2F%3D%26',
+  );
+  expect(new Headers(init?.headers).get('Authorization')).toMatch(
+    /Signature=f43b1864dfd998845c39cf2e30f59b7f9c35fb85220c02c5ac95e47fcac10343$/,
+  );
+});
+
+it.each([
+  ['HTTP 206', { status: 206 }],
+  ['HTTP 200 with Content-Range', { headers: { 'Content-Range': 'bytes 0-99/200' } }],
+  ['HTTP 201', { status: 201 }],
+  ['unsupported charset alias', { headers: { 'Content-Type': 'application/xml; charset=utf8' } }],
+] as const)('rejects %s as a page failure in either position', async (_label, init) => {
+  const partial = () => new Response(listing(end + row(later)), init);
+  const firstPage = run(partial);
+  await expect(firstPage.names).rejects.toThrow(/file browser.*Restore full backup/);
+  expect(firstPage.tokens).toEqual([null]);
+  expect(firstPage.warn).not.toHaveBeenCalled();
+  const laterPage = run(page1, partial);
+  expect(await laterPage.names).toEqual([first]);
+  expect(laterPage.tokens).toEqual([null, 'tok+/=&']);
+  expect(laterPage.warn).toHaveBeenCalledWith(expect.stringMatching(/incomplete/));
 });
 
 it('aborts a first page that stalls after headers', async () => {

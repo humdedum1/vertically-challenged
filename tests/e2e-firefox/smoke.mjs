@@ -12,6 +12,7 @@ import { gzipSync } from 'node:zlib';
 import { Browser, Builder, By, Key } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
 import { Command, Name } from 'selenium-webdriver/lib/command.js';
+import { s3PickerCases } from '../e2e/s3-picker-fixtures.mjs';
 
 // Without this Firefox refuses WebDriver navigation to moz-extension:// pages.
 process.env.MOZ_REMOTE_ALLOW_SYSTEM_ACCESS = '1';
@@ -27,6 +28,8 @@ const OXI_FILE = 'vc-backup-20260101-000000-smoke.vcb';
 const OXI_CSS = '.firefox-restore {}';
 let changedDrive = false;
 const oxiRequests = [];
+const s3Tokens = [];
+let s3Fixture;
 const oxiPayload = gzipSync(
   JSON.stringify({
     format: 'vc-full-backup',
@@ -56,6 +59,13 @@ const site = http
     const url = new URL(q.url, `http://${q.headers.host}`);
     if (url.hostname === OXI_HOST) {
       const at = url.pathname;
+      if (s3Fixture && at === '/s3/bucket/' && q.method === 'GET') {
+        s3Tokens.push(url.searchParams.get('continuation-token'));
+        const body = s3Fixture.pages[s3Tokens.length - 1];
+        return body
+          ? r.writeHead(200, { 'Content-Type': 'application/xml' }).end(body)
+          : r.writeHead(503).end();
+      }
       oxiRequests.push(`${q.method} ${at}`);
       const collection = '<resourcetype><collection/></resourcetype>';
       const row = (href, props) =>
@@ -1266,23 +1276,96 @@ try {
       }, original);
     }
   });
+  // Use the existing loopback proxy and a throwaway extension profile for the synthetic origin.
+  const setFixtureGrant = async (method) => {
+    const result =
+      await inChrome(`const { ExtensionPermissions } = ChromeUtils.importESModule('resource://gre/modules/ExtensionPermissions.sys.mjs');
+    await ExtensionPermissions.${method}(ext.id, { permissions: [], origins: ['http://${OXI_HOST}/*'] }, ext);
+    return true;`);
+    assert.equal(result, true, JSON.stringify(result));
+  };
+  await setFixtureGrant('add');
+  try {
+    for (const fixture of s3PickerCases) {
+      await check(`S3 picker: ${fixture.name}`, async () => {
+        s3Fixture = fixture;
+        s3Tokens.length = 0;
+        await driver.get(PANEL);
+        await inPanel(async (host) => {
+          await browser.storage.local.set({
+            'vc:backup:config': {
+              target: 's3',
+              s3: {
+                endpoint: `http://${host}/s3`,
+                region: 'us-east-1',
+                bucket: 'bucket',
+                prefix: 'files',
+                accessKey: 'fixture',
+                secretKey: 'fixture',
+              },
+            },
+          });
+        }, OXI_HOST);
+        await driver.findElement(By.css('#vc-tab-settings')).click();
+        await driver
+          .findElement(By.xpath('//summary[contains(normalize-space(.), "Data")]'))
+          .click();
+        const button = await driver.findElement(
+          By.xpath('//button[normalize-space(.)="Restore from server…"]'),
+        );
+        await waitFor(() => button.isEnabled());
+        await button.click();
+        const result = await waitFor(() =>
+          inPanel(() => {
+            const rows = Array.from(
+              document.querySelectorAll('ul.remote li span'),
+              (node) => node.textContent,
+            );
+            const notes = document.querySelector(
+              '[aria-label="Server listing notes"]',
+            )?.textContent;
+            const alert =
+              document
+                .querySelector('[aria-labelledby="vc-bk-now"] > p.error[role="alert"]')
+                ?.textContent.trim() ?? '';
+            const empty = Array.from(
+              document.querySelectorAll('p.hint[role="status"]'),
+              (node) => node.textContent,
+            ).find((text) => text.startsWith('No backups found'));
+            return rows.length || empty || alert ? { rows, notes, alert, empty } : null;
+          }),
+        );
+        assert.deepEqual(result.rows, fixture.rows);
+        assert.deepEqual(s3Tokens, fixture.tokens);
+        if (fixture.state === 'partial') {
+          assert.match(result.notes ?? '', /incomplete/);
+          assert.equal(result.alert, '');
+          if (!result.rows.length) assert.match(result.empty ?? '', /part of the list/);
+        } else {
+          assert.ok(!result.notes && !result.empty);
+          assert.match(
+            result.alert,
+            /listing.*could not be read.*file browser.*Restore full backup/,
+          );
+        }
+      });
+    }
+  } finally {
+    s3Fixture = undefined;
+    await setFixtureGrant('remove');
+    await inPanel(() => browser.storage.local.remove('vc:backup:config'));
+  }
+
   await check(
     'sidebar mode: OxiCloud checks the personal drive again and restores only after it is verified',
     async () => {
       await driver.get(PANEL);
-      const setGrant = async (method) => {
-        const result =
-          await inChrome(`const { ExtensionPermissions } = ChromeUtils.importESModule('resource://gre/modules/ExtensionPermissions.sys.mjs');
-        await ExtensionPermissions.${method}(ext.id, { permissions: [], origins: ['http://${OXI_HOST}/*'] }, ext);
-        return true;`);
-        assert.equal(result, true, JSON.stringify(result));
-      };
       const css = await inPanel(
         async () => (await browser.storage.local.get('customCss')).customCss ?? null,
       );
       const clickText = (tag, label) =>
         driver.findElement(By.xpath(`//${tag}[normalize-space(.)="${label}"]`)).click();
-      await setGrant('add');
+      await setFixtureGrant('add');
       try {
         assert.equal(
           await inPanel(async (host) => {
@@ -1343,7 +1426,7 @@ try {
         ]);
       } finally {
         changedDrive = false;
-        await setGrant('remove');
+        await setFixtureGrant('remove');
         await inPanel(async (previous) => {
           await browser.storage.local.remove('vc:backup:config');
           if (previous === null) await browser.storage.local.remove('customCss');

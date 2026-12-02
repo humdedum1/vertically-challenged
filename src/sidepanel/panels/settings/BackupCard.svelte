@@ -51,6 +51,7 @@ $effect(() => {
     if (!change) return;
     saved = parseConfig(change.newValue);
     remoteNames = null; // These names belong to the destination they were listed from.
+    s3ListError = '';
   };
   browser.storage.onChanged.addListener(on);
   return () => browser.storage.onChanged.removeListener(on);
@@ -94,6 +95,7 @@ let remoteShown = $state(10);
 /** Why `remoteNames` may be incomplete, shown beside the picker so it is seen. */
 let remoteNotes = $state<string[]>([]);
 let remoteBusy = $state(false);
+let s3ListError = $state('');
 // OxiCloud reads need its origin grant, which the framed popup can't check.
 const remoteFramed = $derived(FRAMED && saved?.target === 'oxicloud');
 
@@ -115,7 +117,9 @@ async function showRemote(): Promise<void> {
     remoteNotes = notes;
   } catch (err) {
     remoteNames = null;
-    error = err instanceof Error ? err.message : 'Couldn’t reach the server';
+    const message = err instanceof Error ? err.message : 'Couldn’t reach the server';
+    if (cfg.target === 's3') s3ListError = message;
+    else error = message;
   } finally {
     remoteBusy = false;
   }
@@ -216,6 +220,7 @@ let fileInput: HTMLInputElement | undefined = $state();
 function clear(): void {
   status = '';
   error = '';
+  s3ListError = '';
   warnings = [];
 }
 
@@ -331,6 +336,7 @@ function reset(): void {
         <Button disabled={!saved || remoteFramed || remoteBusy || applying} onclick={showRemote}>{remoteBusy ? 'Contacting server…' : 'Restore from server…'}</Button>
       </div>
       {#if remoteFramed}<p class="hint">{FRAMED_NOTE}</p>{/if}
+      {#if s3ListError}<p class="error" role="alert">{s3ListError}</p>{/if}
       {#if remoteNames}
         {#if remoteNotes.length > 0}
           <ul class="notes" aria-label="Server listing notes">

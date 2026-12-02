@@ -16,6 +16,7 @@ const api = vi.hoisted(() => {
   });
   return {
     tabs: {
+      create: vi.fn(),
       get: vi.fn(),
       query: vi.fn(),
       update: vi.fn(async () => {}),
@@ -36,6 +37,7 @@ const api = vi.hoisted(() => {
     },
     windows: {
       getAll: vi.fn(async () => [{ id: 1, incognito: false, focused: true }]),
+      update: vi.fn(async () => {}),
       onCreated: event(),
       onRemoved: event(),
       onFocusChanged: event(),
@@ -87,12 +89,19 @@ const tab = (id: number, index = 0) => ({
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  api.tabs.create.mockReset();
   api.tabs.get.mockReset();
   api.tabs.move.mockReset();
 });
 afterEach(() => vi.useRealTimers());
 
-async function reviewFixture({ dormantUrl }: { dormantUrl?: string } = {}) {
+async function reviewFixture({
+  dormantUrl,
+  dormantInOtherWindow = false,
+}: {
+  dormantUrl?: string;
+  dormantInOtherWindow?: boolean;
+} = {}) {
   const id = 'l0000000001';
   const boot = [tab(10), tab(11, 1), tab(12, 2)];
   const row = (t: ReturnType<typeof tab>, homeUrl = t.url) => ({
@@ -103,6 +112,7 @@ async function reviewFixture({ dormantUrl }: { dormantUrl?: string } = {}) {
     lastUrl: t.url,
     title: t.url,
   });
+  const dormant = dormantUrl ? [{ ...row({ ...tab(90), url: dormantUrl }), tabId: null }] : [];
   const initial: LayoutStore = {
     v: 1,
     bindings: [{ layoutId: id, windowId: 1 }],
@@ -123,11 +133,30 @@ async function reviewFixture({ dormantUrl }: { dormantUrl?: string } = {}) {
             collapsed: false,
             children: boot.map((t) => row(t, t.id === 10 ? home : t.url)),
           },
-          ...(dormantUrl ? [{ ...row({ ...tab(90), url: dormantUrl }), tabId: null }] : []),
+          ...(dormantInOtherWindow ? [] : dormant),
         ],
       },
     ],
   };
+  if (dormantInOtherWindow) {
+    const otherId = 'l0000000002';
+    const otherTab = { ...tab(40), windowId: 2 };
+    api.windows.getAll.mockResolvedValueOnce([
+      { id: 1, incognito: false, focused: true },
+      { id: 2, incognito: false, focused: false },
+    ]);
+    initial.bindings.push({ layoutId: otherId, windowId: 2 });
+    initial.layouts.push({
+      id: otherId,
+      name: null,
+      incognito: false,
+      lastUsed: 0,
+      essentials: [],
+      collapsed: [],
+      pinned: [row(otherTab), ...dormant],
+    });
+    boot.push(otherTab);
+  }
   api.storage.local.get.mockImplementation(async (key) =>
     key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: initial } : {},
   );
@@ -224,6 +253,56 @@ it('rebinds from a scoped read after the lookup fails without another tab event'
   );
   expectFolder(savedLayout(), expected);
   expect(flattenItems(savedLayout())).toHaveLength(3);
+  expect(api.tabs.move).not.toHaveBeenCalled();
+});
+
+it('rereads a replacement invalidated while another window holds the pin queue', async () => {
+  const dormantUrl = 'https://saved.test/pin';
+  const w = await reviewFixture({ dormantUrl, dormantInOtherWindow: true });
+  const created = Promise.withResolvers<{ id: number }>();
+  api.tabs.create.mockReturnValueOnce(created.promise);
+  const opening = w.send({ type: 'pinOpen', windowId: 2, itemId: itemId(90) });
+  await advance(10);
+  expect(api.tabs.create).toHaveBeenCalledWith({
+    windowId: 2,
+    url: dormantUrl,
+    pinned: true,
+    active: true,
+  });
+
+  const tail = tab(20);
+  let strip = [tail, tab(11, 1), tab(12, 2)];
+  const otherStrip = [{ ...tab(40), windowId: 2 }];
+  api.tabs.get.mockResolvedValueOnce(tail);
+  api.tabs.query
+    .mockClear()
+    .mockImplementation(async ({ windowId }) => (windowId === 2 ? otherStrip : strip));
+  w.replace(20, 10);
+  await advance(400);
+  expect(api.tabs.query).toHaveBeenCalledExactlyOnceWith({ windowId: 1 });
+
+  const ordinaryTab = { ...tab(60, 3), pinned: false, url: 'https://new.test/' };
+  strip = [...strip, ordinaryTab];
+  // Child placement would make an unrelated window read on tab creation.
+  api.storage.sync.get.mockResolvedValueOnce({ settings: { tabs: { childTabs: false } } });
+  w.emit(api.tabs.onCreated, ordinaryTab);
+  const opened = { ...tab(50, 1), windowId: 2, url: dormantUrl };
+  otherStrip.push(opened);
+  w.emit(api.tabs.onCreated, opened);
+  created.resolve({ id: opened.id });
+  await opening;
+  await advance(6000);
+
+  const expected: [number, number][] = [
+    [10, 20],
+    [11, 11],
+    [12, 12],
+  ];
+  for (const layout of [w.layout(), savedLayout()]) {
+    expectFolder(layout, expected);
+    expect(flattenItems(layout)).toHaveLength(3);
+  }
+  expect(api.tabs.query.mock.calls.filter(([params]) => params.windowId === 1)).toHaveLength(2);
   expect(api.tabs.move).not.toHaveBeenCalled();
 });
 

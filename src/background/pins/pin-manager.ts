@@ -81,6 +81,7 @@ export interface PinManagerDeps {
   broadcast: (windowId: number | null, msg: WorkerMessage) => void;
   notice: (windowId: number, text: string) => void;
   closingWindow?: (tabId: number, windowId: number) => Promise<boolean>;
+  requestResync?: (windowId: number) => void;
   /** Clock for the late-restore grace period; Date.now unless a test injects one. */
   now?: () => number;
   /** A normal (non-incognito) layout or setup changed; sync publishes from these. */
@@ -874,7 +875,12 @@ export class PinManager {
   ): Set<number> {
     const changed = new Set<number>();
     if (!this.replacements.size) return changed;
-    const usable = [...reads].filter(([w]) => current(w) && !this.closed.has(w));
+    const usable = [...reads].filter(([w]) => {
+      if (this.closed.has(w)) return false;
+      if (current(w)) return true;
+      if (this.isReplacing(w)) this.deps.requestResync?.(w);
+      return false;
+    });
     // Competing window reads must invalidate a claim before either one can bind it.
     for (const [, tabs] of usable) {
       for (const tab of tabs) {

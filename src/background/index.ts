@@ -614,6 +614,7 @@ export function startBackground(): void {
       ]);
       return closed && tab?.id === tabId && tab.windowId === windowId;
     },
+    requestResync: markResync,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
     onChange: () => publisher.schedule(),
   });

@@ -185,6 +185,9 @@ export function startBackground(): void {
   };
   const store = new TabStore();
   let pending = new ChangeSet();
+  // A later event can arrive before the store has applied the earlier batch.
+  let applying: ChangeSet | undefined;
+  const uncertainOrder = new Set<number>();
   let coherentReads = new Set<number>();
   /**
    * Open panels: the window each one lives in, and whether that window is incognito. A
@@ -217,13 +220,13 @@ export function startBackground(): void {
   /** Set by the "focus search" shortcut when the panel isn't connected yet. */
   const pendingFocus = new Set<number>();
 
-  async function queryWindow(windowId: number): Promise<TabInfo[] | undefined> {
+  async function queryWindow(windowId: number) {
     try {
-      const tabs = await browser.tabs.query({ windowId });
-      return tabs
-        .sort((a, b) => a.index - b.index)
-        .map(toTabInfo)
-        .filter((t): t is TabInfo => t !== null);
+      const raw = (await browser.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
+      const tabs = raw.map(toTabInfo).filter((t): t is TabInfo => t !== null);
+      const completeOrder =
+        raw.length === tabs.length && raw.every((t, i) => t.windowId === windowId && t.index === i);
+      return { tabs, completeOrder };
     } catch {
       // Window closed between the event and the query.
       return undefined;
@@ -289,16 +292,20 @@ export function startBackground(): void {
     pending = new ChangeSet();
     coherentReads = new Set();
     if (changes.isEmpty) return;
+    applying = changes;
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
     const reads = new Map<number, TabInfo[]>();
+    const completeOrders = new Set<number>();
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
     querying = new Set(changes.resync);
     try {
       await Promise.all([
         ...[...changes.resync].map(async (w) => {
-          const tabs = await queryWindow(w);
-          if (tabs !== undefined) reads.set(w, tabs);
+          const result = await queryWindow(w);
+          if (!result) return;
+          reads.set(w, result.tabs);
+          if (result.completeOrder) completeOrders.add(w);
         }),
         ...[...changes.groupWindows].map(async (w) => groups.set(w, await queryGroups(w))),
       ]);
@@ -323,15 +330,20 @@ export function startBackground(): void {
     for (const w of changes.resync) {
       const tabs = reads.get(w);
       const replacing = pins.isReplacing(w);
-      if ((replacing || coherent.has(w)) && (!tabs || !current(w))) continue;
+      const fresh = tabs !== undefined && current(w);
+      uncertainOrder.add(w);
+      if ((replacing || coherent.has(w)) && !fresh) continue;
       if (replacing) replacementWindows.add(w);
       const accepted = (tabs ?? []).filter((t) => !pins.hasReplacementDeparture(t));
+      if (fresh && completeOrders.has(w) && accepted.length === tabs.length)
+        uncertainOrder.delete(w);
       for (const t of accepted) {
         if (!nativeArrivals.has(t.id) && t.pinned && !store.get(t.id)) queryOnly.add(t.id);
       }
       resynced.set(w, accepted);
     }
     const patches = store.apply(changes, resynced, groups);
+    applying = undefined;
     for (const patch of patches) {
       broadcast(patch.windowId, { type: 'patch', patch });
     }
@@ -405,6 +417,11 @@ export function startBackground(): void {
     batcher.schedule();
   }
 
+  function orderBeforeEvent(windowId: number): number[] | undefined {
+    if (querying === 'all' || uncertainOrder.has(windowId)) return undefined;
+    return store.orderBeforeEvent(windowId, applying ? [applying, pending] : [pending]);
+  }
+
   // 0.3s after the redirected page loads, move focus from the address bar to the page's
   // search box. Needs the optional site access; without it the script is refused and skipped.
   function focusPageSearch(tabId: number): void {
@@ -434,6 +451,7 @@ export function startBackground(): void {
   browser.tabs.onCreated.addListener((tab) => {
     const info = toTabInfo(tab);
     if (info) {
+      pins.onTabInserted(info.windowId, info.id, tab.index, info.incognito);
       noteNativeArrival(info.id);
       logOp({ kind: 'create', windowId: tab.windowId, tab: info, index: tab.index });
     } else markResync(tab.windowId);
@@ -483,8 +501,7 @@ export function startBackground(): void {
     batcher.schedule();
   });
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
-    pins.onTabRemoved(tabId, windowId);
-    if (isWindowClosing) pins.onWindowClosing(windowId);
+    pins.onTabRemoved(tabId, windowId, isWindowClosing);
     pins.keepAdoptedPin(tabId, null);
     suspender.onRemoved(tabId);
     void detachedReady.then(async () => {
@@ -508,12 +525,13 @@ export function startBackground(): void {
   // The new window is queried rather than given the tab's last known state: Chrome
   // changes a tab on the way (a pinned tab moved by the API arrives unpinned) and reports
   // that against the old window, before the detach.
-  browser.tabs.onAttached.addListener((id, { newWindowId }) => {
+  browser.tabs.onAttached.addListener((id, { newWindowId, newPosition }) => {
+    pins.onTabInserted(newWindowId, id, newPosition);
     noteNativeArrival(id);
     markResync(newWindowId);
   });
   browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) => {
-    pins.dropPlacement(oldWindowId, tabId);
+    pins.onTabDeparted(oldWindowId, tabId, oldPosition);
     pins.keepAdoptedPin(tabId, oldWindowId);
     logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition });
   });
@@ -635,10 +653,12 @@ export function startBackground(): void {
       return closed && tab?.id === tabId && tab.windowId === windowId;
     },
     requestResync: markResync,
+    orderBeforeEvent,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
     onChange: () => publisher.schedule(),
   });
   browser.windows.onRemoved.addListener((id) => {
+    uncertainOrder.delete(id);
     pins.onWindowRemoved(id);
     display.windowRemoved(id);
   });

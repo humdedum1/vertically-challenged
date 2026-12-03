@@ -16,6 +16,14 @@ export interface Match {
   bind: Map<string, number>;
 }
 
+export interface MatchWindow {
+  windowId: number;
+  incognito: boolean;
+  pinned: readonly PinnedTabLite[];
+  urls?: readonly string[];
+  held?: boolean;
+}
+
 /** Fragments change without the page changing, so they never count. Unparseable URLs stay raw. */
 function normalise(url: string): string {
   try {
@@ -74,13 +82,9 @@ export function pair(
  */
 export function matchLayouts(
   layouts: readonly WindowLayout[],
-  windows: readonly {
-    windowId: number;
-    incognito: boolean;
-    pinned: readonly PinnedTabLite[];
-    urls?: readonly string[];
-  }[],
+  windows: readonly MatchWindow[],
   rejectTies = false,
+  onHeldCandidate?: (layoutId: string, windowId: number) => void,
 ): Map<number, Match> {
   const flat = new Map(layouts.map((l) => [l.id, flattenItems(l)]));
   const candidates: {
@@ -90,6 +94,7 @@ export function matchLayouts(
     overlap: number;
   }[] = [];
   const urlCandidates: typeof candidates = [];
+  const held = new Set<string>();
   for (const w of windows) {
     const need = Math.ceil(w.pinned.length / 2);
     for (const layout of layouts) {
@@ -101,50 +106,47 @@ export function matchLayouts(
       const c = { windowId: w.windowId, layout, bind, overlap };
       if (bind.size > 0 && bind.size >= need) candidates.push(c);
       else if (layout.name && overlap > Math.max(saved.size, live.size) / 2) urlCandidates.push(c);
+      else continue;
+      if (w.held) {
+        held.add(layout.id);
+        onHeldCandidate?.(layout.id, w.windowId);
+      }
     }
   }
+  type Candidate = (typeof candidates)[number];
+  const score = (a: Candidate, b: Candidate) => a.bind.size - b.bind.size || a.overlap - b.overlap;
   candidates.sort(
-    (a, b) =>
-      b.bind.size - a.bind.size ||
-      b.overlap - a.overlap ||
-      b.layout.lastUsed - a.layout.lastUsed ||
-      a.windowId - b.windowId,
+    (a, b) => score(b, a) || b.layout.lastUsed - a.layout.lastUsed || a.windowId - b.windowId,
   );
 
   const out = new Map<number, Match>();
   const taken = new Set<string>();
+  const available = (c: Candidate) => !out.has(c.windowId) && !taken.has(c.layout.id);
+  const competes = (c: Candidate, other: Candidate) =>
+    other !== c &&
+    available(other) &&
+    (other.windowId === c.windowId || other.layout.id === c.layout.id);
   for (const c of candidates) {
-    if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
+    // A held candidate still competes, but its layout stays available for a fresh read.
+    if (!available(c) || held.has(c.layout.id)) continue;
     if (
       (rejectTies || (c.layout.name && c.layout.tabUrls?.length)) &&
       candidates.some(
         (other) =>
-          other !== c &&
-          !out.has(other.windowId) &&
-          !taken.has(other.layout.id) &&
-          other.bind.size === c.bind.size &&
-          other.overlap === c.overlap &&
-          (other.windowId === c.windowId || other.layout.id === c.layout.id),
+          competes(c, other) && (rejectTies ? score(other, c) >= 0 : score(other, c) === 0),
       )
     )
       continue;
     out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
     taken.add(c.layout.id);
   }
-  const available = urlCandidates.filter((c) => !out.has(c.windowId) && !taken.has(c.layout.id));
-  available.sort((a, b) => b.overlap - a.overlap);
-  for (const c of available) {
-    if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
+  urlCandidates.sort((a, b) => b.overlap - a.overlap);
+  for (const c of urlCandidates) {
+    if (!available(c) || held.has(c.layout.id)) continue;
     // Identical evidence cannot identify a window safely; never choose a name by id or recency.
     if (
-      available.some(
-        (other) =>
-          other !== c &&
-          !out.has(other.windowId) &&
-          !taken.has(other.layout.id) &&
-          other.overlap >= c.overlap &&
-          (other.windowId === c.windowId || other.layout.id === c.layout.id),
-      )
+      (rejectTies && candidates.some((other) => competes(c, other))) ||
+      urlCandidates.some((other) => competes(c, other) && other.overlap >= c.overlap)
     )
       continue;
     out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });

@@ -1093,6 +1093,21 @@ it.each([
   'coherent read retry interrupted by removal',
   'coherent read retry interrupted by detach',
   'pinned notification before automatic append',
+  'creation before acknowledgement-first append',
+  'creation before move-first append',
+  'pinned creation before acknowledgement-first append',
+  'pinned creation before move-first append',
+  'creation then removal before acknowledgement-first append',
+  'creation then removal before move-first append',
+  'batched creation, move and removal before acknowledgement-first append',
+  'detach before acknowledgement-first append',
+  'detach before move-first append',
+  'attach before acknowledgement-first append',
+  'attach before move-first append',
+  'removal with unavailable order before acknowledgement-first append',
+  'removal with stale order before acknowledgement-first append',
+  'creation in another window before acknowledgement-first append',
+  'native drag of inserted pin after creation and ack-first append',
   'append after release',
   'panel append',
   'native drag of another pin',
@@ -1102,7 +1117,22 @@ it.each([
   'superseding panel move',
   'failed pin',
 ] as const)('settles a panel pin destination across replacement (%s)', async (scenario) => {
-  const w = await reviewFixture();
+  const otherWindow = scenario === 'creation in another window before acknowledgement-first append';
+  const removeAfterCreate = scenario.startsWith('creation then removal');
+  const batched = scenario.startsWith('batched creation');
+  const detachAhead = scenario.startsWith('detach before');
+  const attachAhead = scenario.startsWith('attach before');
+  const unavailable = scenario.startsWith('removal with unavailable order');
+  const stale = scenario.startsWith('removal with stale order');
+  const pinnedAhead = scenario.startsWith('pinned creation before');
+  const createAhead =
+    scenario.startsWith('creation before') ||
+    pinnedAhead ||
+    removeAfterCreate ||
+    batched ||
+    detachAhead ||
+    scenario === 'native drag of inserted pin after creation and ack-first append';
+  const w = await reviewFixture({ peer: otherWindow ? 'normal' : undefined });
   const extra = { ...tab(60, 4), pinned: false, url: 'https://new.test/pin' };
   const rest = { ...tab(61, 3), pinned: false, url: 'https://plain.test/' };
   let strip = [tab(10), tab(11, 1), tab(12, 2), rest, extra];
@@ -1122,12 +1152,18 @@ it.each([
   };
   api.tabs.move.mockImplementation(async (id, { index }) => move(id, index));
   const pin = () => {
-    const pinned = { ...extra, index: 3, pinned: true };
+    const pinned = { ...extra, index: pinnedAhead ? 4 : 3, pinned: true };
     const ackFirst =
       scenario === 'pinned notification before automatic append' ||
+      scenario.endsWith('acknowledgement-first append') ||
+      scenario.endsWith('and ack-first append') ||
       scenario === 'native drag of inserted pin after ack-first append';
+    if (createAhead || otherWindow || attachAhead) {
+      const shifted = createAhead || attachAhead;
+      expect(strip[shifted && !removeAfterCreate && !detachAhead && !batched ? 5 : 4]?.id).toBe(60);
+    }
     if (ackFirst) w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
-    move(60, 3);
+    move(60, pinned.index);
     strip = strip.map((t) => (t.id === 60 ? pinned : t));
     api.tabs.query.mockResolvedValue(strip);
     if (!ackFirst) w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
@@ -1144,6 +1180,69 @@ it.each([
   const row = flattenItems(w.layout()).find((item) => item.tabId === 60);
   if (scenario === 'failed pin') expect(row).toBeUndefined();
   else expect(w.layout().pinned.at(append ? -1 : 0)?.id).toBe(row?.id);
+  const create = (id: number, index: number, windowId = 1, pinned = false) => {
+    const created = { ...tab(id, index), windowId, pinned, url: 'https://created.test/' };
+    if (windowId === 1) {
+      strip.splice(index, 0, created);
+      strip = strip.map((t, index) => ({ ...t, index }));
+      api.tabs.query.mockResolvedValue(strip);
+    }
+    w.emit(api.tabs.onCreated, created);
+    return created;
+  };
+  const remove = (id: number, detach = false) => {
+    const index = strip.findIndex((t) => t.id === id);
+    strip = strip.filter((t) => t.id !== id).map((t, index) => ({ ...t, index }));
+    api.tabs.query.mockResolvedValue(strip);
+    if (detach) w.emit(api.tabs.onDetached, id, { oldWindowId: 1, oldPosition: index });
+    else w.emit(api.tabs.onRemoved, id, { windowId: 1, isWindowClosing: false });
+  };
+  if (createAhead || otherWindow) {
+    const created = create(
+      62,
+      pinnedAhead ? 1 : otherWindow ? 3 : 4,
+      otherWindow ? 2 : 1,
+      pinnedAhead,
+    );
+    if (batched) {
+      move(61, 5);
+      remove(61);
+      create(63, 4);
+      remove(62);
+    } else {
+      await advance();
+      expect(w.messages()).toContainEqual(
+        expect.objectContaining({
+          type: 'patch',
+          patch: expect.objectContaining({
+            windowId: created.windowId,
+            order: createAhead ? [...strip.map((t) => t.id), 99] : [40, 41, 42, created.id],
+          }),
+        }),
+      );
+      expect(w.layout().pinned[0]?.id).toBe(row?.id);
+      expect(api.tabs.move).not.toHaveBeenCalled();
+      if (removeAfterCreate || detachAhead) {
+        remove(61, detachAhead);
+        await advance();
+      }
+    }
+  }
+  if (attachAhead || unavailable) {
+    const arriving = { ...rest, id: 62, index: unavailable ? 5 : 4 };
+    strip.splice(arriving.index, 0, arriving);
+    strip = strip.map((t, index) => ({ ...t, index }));
+    api.tabs.query.mockResolvedValue(strip);
+    w.emit(api.tabs.onAttached, arriving.id, { newWindowId: 1, newPosition: arriving.index });
+    if (unavailable) remove(arriving.id);
+    else await advance();
+  }
+  if (stale) {
+    // The store missed tab 98's arrival, so the source of 99's move cannot be replayed.
+    strip.push({ ...rest, id: 98, index: 5 }, { ...rest, id: 99, index: 6 });
+    move(99, 5);
+    remove(99);
+  }
   if (scenario !== 'append after release' && scenario !== 'failed pin') pin();
   await advance();
   if (scenario === 'native drag of another pin') {
@@ -1326,20 +1425,23 @@ it.each([
   }
   const first =
     !dragInserted &&
+    !unavailable &&
+    !stale &&
     ![
       'panel append',
       'failed pin',
       'superseding panel move',
       'native drag after confirmation',
     ].includes(scenario);
-  const folderPins = scenario === 'native drag of another pin' ? [20, 12, 11] : [20, 11, 12];
+  const otherPins = scenario === 'native drag of another pin' ? [20, 12, 11] : [20, 11, 12];
+  if (pinnedAhead) otherPins.splice(1, 0, 62);
   const expected = dragInserted
     ? [20, 11, 60, 12]
     : first
-      ? [60, ...folderPins]
+      ? [60, ...otherPins]
       : scenario === 'failed pin'
-        ? folderPins
-        : [...folderPins, 60];
+        ? otherPins
+        : [...otherPins, 60];
   expect(strip.filter((t) => t.pinned).map((t) => t.id)).toEqual(expected);
   expect(api.tabs.move.mock.calls).toEqual(
     first || scenario === 'native drag after confirmation' ? [[60, { index: 0 }]] : [],
@@ -1349,6 +1451,8 @@ it.each([
     if (scenario === 'failed pin') continue;
     if (
       dragInserted ||
+      unavailable ||
+      stale ||
       ['superseding panel move', 'native drag after confirmation'].includes(scenario)
     ) {
       expect(findNode(layout, row?.id ?? '')?.parent?.id).toBe(folderId);

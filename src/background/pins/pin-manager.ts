@@ -31,7 +31,7 @@ import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
 import type { TabStore } from '../tab-store';
 import { isMissingTabError } from '../tab-tools';
-import { type Match, matchLayouts, pair } from './match';
+import { type Match, type MatchWindow, matchLayouts, type PinnedTabLite, pair } from './match';
 import { appendLayout, insertItems, removeItem } from './ops';
 import { type ReconcileResult, reconcile } from './reconcile';
 
@@ -83,6 +83,7 @@ export interface PinManagerDeps {
   closingWindow?: (tabId: number, windowId: number) => Promise<boolean>;
   /** Returns the pending batch that will perform this read, when supported. */
   requestResync?: (windowId: number, coherent?: true) => object;
+  orderBeforeEvent?: (windowId: number) => readonly number[] | undefined;
   /** Clock for the late-restore grace period; Date.now unless a test injects one. */
   now?: () => number;
   /** A normal (non-incognito) layout or setup changed; sync publishes from these. */
@@ -172,7 +173,7 @@ interface PinPlacement {
   incognito: boolean;
   rows: Map<
     number,
-    { itemId: string; fromIndex: number; pinIndex?: number; readsLeft: number; batch?: object }
+    { itemId: string; fromIndex?: number; pinIndex?: number; readsLeft: number; batch?: object }
   >;
 }
 
@@ -182,10 +183,10 @@ interface CoherentRead {
 }
 
 interface DeferredRestore {
-  windowId: number;
-  binding: string | undefined;
+  bindings: Map<number, string | undefined>;
   layout: WindowLayout;
-  layoutIds: readonly string[];
+  layouts: readonly WindowLayout[];
+  holds: ReadonlySet<number>;
   batch?: object;
 }
 
@@ -453,25 +454,27 @@ export class PinManager {
       (l) => l.name || l.essentials.length > 0 || l.pinned.some((n) => n.kind === 'folder'),
     );
     if (!structured.length) return;
-    const matches = this.matchImported(structured, (w) => this.deps.store.snapshot(w).tabs);
-    const bound: number[] = [];
-    const layoutIds = structured.map((l) => l.id);
-    for (const [windowId, m] of matches) {
-      if (this.windowHasReplacement(windowId)) {
-        const layout = this.setupLayout(m.layoutId);
-        if (layout)
-          this.deferredRestores.add({
-            windowId,
-            binding: this.bindings.get(windowId),
-            layout,
-            layoutIds,
-          });
-      } else {
-        this.bindMatch(windowId, m);
-        bound.push(windowId);
+    const heldLayouts = new Map<string, Set<number>>();
+    const matches = this.matchImported(
+      structured,
+      (w) => this.deps.store.snapshot(w).tabs,
+      (layoutId, w) => {
+        const holds = heldLayouts.get(layoutId);
+        if (holds) holds.add(w);
+        else heldLayouts.set(layoutId, new Set([w]));
+      },
+    );
+    if (heldLayouts.size) {
+      const bindings = new Map(
+        this.plainImportWindows().map(({ id }) => [id, this.bindings.get(id)]),
+      );
+      for (const layout of structured) {
+        const holds = heldLayouts.get(layout.id);
+        if (holds) this.deferredRestores.add({ bindings, layout, layouts: structured, holds });
       }
     }
-    if (bound.length) this.publish(this.pass(bound, 0, null));
+    for (const [windowId, m] of matches) this.bindMatch(windowId, m);
+    if (matches.size) this.publish(this.pass([...matches.keys()], 0, null));
   }
 
   private plainImportWindows(): WindowInfo[] {
@@ -491,25 +494,48 @@ export class PinManager {
   private matchImported(
     layouts: readonly WindowLayout[],
     read: (windowId: number) => readonly TabInfo[] | undefined,
+    onHeldCandidate?: (layoutId: string, windowId: number) => void,
   ): Map<number, Match> {
-    const windows = [];
+    const windows: MatchWindow[] = [];
     const seenPins = new Set<number>();
     for (const { id } of this.plainImportWindows()) {
       const tabs = read(id);
-      // An unread peer or a held pin can change the result for the whole import.
-      if (!tabs?.length || tabs.some((t) => t.windowId !== id || t.incognito)) return new Map();
+      if (!tabs || tabs.some((t) => t.windowId !== id || t.incognito)) return new Map();
       const pinned = tabs.filter((t) => t.pinned);
-      if (
-        pinned.some((t) => !t.url || seenPins.has(t.id) || this.replacements.has(t.id)) ||
-        this.boundLayout(id)?.pinned.some(
-          (n) => n.kind === 'item' && n.tabId !== null && this.replacements.has(n.tabId),
-        )
-      )
-        return new Map();
+      if (pinned.some((t) => !t.url || seenPins.has(t.id))) return new Map();
       for (const t of pinned) seenPins.add(t.id);
-      windows.push({ windowId: id, incognito: false, pinned });
+      const previous = new Map<Replacement, PinnedTabLite>();
+      const layout = this.boundLayout(id);
+      if (layout) {
+        for (const chain of new Set(this.replacements.values())) {
+          const source =
+            layout.pinned.find(
+              (n) =>
+                n.kind === 'item' && n.tabId !== null && this.replacements.get(n.tabId) === chain,
+            ) ?? this.dormantReplacementSource(chain, layout, id);
+          const tabId = chain.ids[0];
+          if (source?.kind === 'item' && tabId !== undefined)
+            previous.set(chain, { id: tabId, url: source.lastUrl, title: source.title });
+        }
+      }
+      // The last bound source and a visible replacement are both evidence until release.
+      const held = previous.size > 0 || this.isReplacing(id) || this.hasReplacingTabs(tabs);
+      if (!tabs.length && (!onHeldCandidate || !previous.size)) return new Map();
+      windows.push({ windowId: id, incognito: false, pinned, held });
+      if (previous.size) {
+        const otherPins = pinned.filter((t) => {
+          const chain = this.replacements.get(t.id);
+          return !chain || !previous.has(chain);
+        });
+        windows.push({
+          windowId: id,
+          incognito: false,
+          pinned: [...otherPins, ...previous.values()],
+          held,
+        });
+      }
     }
-    return matchLayouts(layouts, windows, true);
+    return matchLayouts(layouts, windows, true, onHeldCandidate);
   }
 
   private windowHasReplacement(windowId: number): boolean {
@@ -520,11 +546,12 @@ export class PinManager {
 
   private scheduleRestoreRetries(): void {
     for (const retry of this.deferredRestores) {
-      if (retry.batch || this.windowHasReplacement(retry.windowId)) continue;
+      if (retry.batch || [...retry.holds].some((w) => this.windowHasReplacement(w))) continue;
       const windows = this.plainImportWindows();
       if (
-        !windows.some((w) => w.id === retry.windowId) ||
-        this.bindings.get(retry.windowId) !== retry.binding ||
+        !windows.some(
+          ({ id }) => retry.bindings.has(id) && this.bindings.get(id) === retry.bindings.get(id),
+        ) ||
         this.setupLayout(retry.layout.id) !== retry.layout
       ) {
         this.deferredRestores.delete(retry);
@@ -543,20 +570,25 @@ export class PinManager {
     read: (windowId: number) => readonly TabInfo[] | undefined,
   ): number[] {
     if (!batch) return [];
+    const byImport = new Map<readonly WindowLayout[], Map<number, Match>>();
     const matches: [number, Match][] = [];
     for (const retry of this.deferredRestores) {
       if (retry.batch !== batch) continue;
       this.deferredRestores.delete(retry);
-      const { windowId, binding, layout, layoutIds } = retry;
-      if (
-        this.windowHasReplacement(windowId) ||
-        this.bindings.get(windowId) !== binding ||
-        this.setupLayout(layout.id) !== layout
-      )
-        continue;
-      const layouts = layoutIds.flatMap((id) => this.setupLayout(id) ?? []);
-      const m = this.matchImported(layouts, read).get(windowId);
-      if (m?.layoutId === layout.id) matches.push([windowId, m]);
+      const { bindings, layout, layouts } = retry;
+      if (this.setupLayout(layout.id) !== layout) continue;
+      let fresh = byImport.get(layouts);
+      if (!fresh) {
+        fresh = this.matchImported(
+          layouts.flatMap((l) => this.setupLayout(l.id) ?? []),
+          read,
+        );
+        byImport.set(layouts, fresh);
+      }
+      for (const [w, m] of fresh) {
+        if (m.layoutId === layout.id && bindings.has(w) && this.bindings.get(w) === bindings.get(w))
+          matches.push([w, m]);
+      }
     }
     const bound: number[] = [];
     for (const [w, m] of matches) {
@@ -1178,8 +1210,9 @@ export class PinManager {
     });
   }
 
-  onTabRemoved(tabId: number, windowId: number): void {
-    this.dropPlacement(windowId, tabId);
+  onTabRemoved(tabId: number, windowId: number, isWindowClosing = false): void {
+    if (isWindowClosing) this.onWindowClosing(windowId);
+    else this.onTabDeparted(windowId, tabId);
     const pin = this.closingPins.get(tabId);
     if (!pin) return;
     pin.removed = true;
@@ -1200,6 +1233,36 @@ export class PinManager {
     if (placement?.rows.delete(tabId) && !placement.rows.size) this.placements.delete(windowId);
   }
 
+  onTabInserted(windowId: number, tabId: number, index: number, incognito?: boolean): void {
+    const placement = this.placements.get(windowId);
+    if (!placement || (incognito !== undefined && placement.incognito !== incognito)) return;
+    if (!Number.isInteger(index) || index < 0) return;
+    for (const [id, row] of placement.rows) {
+      if (
+        id !== tabId &&
+        row.pinIndex === undefined &&
+        row.fromIndex !== undefined &&
+        index <= row.fromIndex
+      )
+        row.fromIndex++;
+    }
+  }
+
+  onTabDeparted(windowId: number, tabId: number, position?: number): void {
+    this.dropPlacement(windowId, tabId);
+    const placement = this.placements.get(windowId);
+    if (!placement) return;
+    const order = position === undefined ? this.deps.orderBeforeEvent?.(windowId) : undefined;
+    const removed = position ?? order?.indexOf(tabId) ?? -1;
+    for (const [id, row] of placement.rows) {
+      if (row.pinIndex !== undefined || row.fromIndex === undefined) continue;
+      // An unlocated departure can shift the source. Keep it unknown until a move reports it.
+      if (!Number.isInteger(removed) || removed < 0 || (order && order[row.fromIndex] !== id))
+        row.fromIndex = undefined;
+      else if (removed < row.fromIndex) row.fromIndex--;
+    }
+  }
+
   onPinUpdated(tab: TabInfo, index: number): void {
     const placement = this.placements.get(tab.windowId);
     const row = placement?.rows.get(tab.id);
@@ -1212,7 +1275,8 @@ export class PinManager {
     const placement = this.placements.get(windowId);
     if (!placement) return;
     for (const [id, pending] of placement.rows) {
-      if (id === tabId || pending.pinIndex !== undefined) continue;
+      if (id === tabId || pending.pinIndex !== undefined || pending.fromIndex === undefined)
+        continue;
       const index = pending.fromIndex;
       if (fromIndex < index && index <= toIndex) pending.fromIndex--;
       else if (toIndex <= index && index < fromIndex) pending.fromIndex++;
@@ -1366,8 +1430,9 @@ export class PinManager {
   }
 
   private keepEditedPins(before: WindowLayout, after: WindowLayout, movedNodeId?: string): void {
-    for (const retry of this.deferredRestores)
-      if (retry.binding === before.id) this.deferredRestores.delete(retry);
+    for (const { bindings } of this.deferredRestores)
+      for (const [windowId, binding] of bindings)
+        if (binding === before.id) bindings.delete(windowId);
     // A removed or explicitly rebound source cannot regain its earlier ownership.
     const lostOwnership = (pin: PinIdentity) => {
       if (pin.layoutId !== before.id) return false;
@@ -1579,6 +1644,9 @@ export class PinManager {
       }
       const chrome: number[] = [];
       const held = this.windowHasReplacement(windowId);
+      const order = held
+        ? (this.deps.orderBeforeEvent ?? ((w) => this.deps.store.order(w)))(windowId)
+        : undefined;
       for (const id of [...picked.map((i) => i.tabId), ...strays]) {
         if (id === null) continue;
         this.keepAdoptedPin(id);
@@ -1591,8 +1659,12 @@ export class PinManager {
             incognito: target.incognito,
             rows: new Map(),
           };
-          const fromIndex = this.deps.store.snapshot(windowId).tabs.findIndex((t) => t.id === id);
-          placement.rows.set(id, { itemId: row.id, fromIndex, readsLeft: 2 });
+          const fromIndex = order?.indexOf(id) ?? -1;
+          placement.rows.set(id, {
+            itemId: row.id,
+            fromIndex: fromIndex < 0 ? undefined : fromIndex,
+            readsLeft: 2,
+          });
           this.placements.set(windowId, placement);
         }
         this.expect(id, windowId);

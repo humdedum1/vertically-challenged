@@ -42,6 +42,32 @@ describe('tabsEqual', () => {
 });
 
 describe('TabStore', () => {
+  it('projects close contents only with known order, membership, pin state and privacy', () => {
+    const store = new TabStore();
+    const tabs = [tab(1), tab(2)];
+    load(store, [[1, tabs]]);
+    const older = new ChangeSet();
+    older.upserts.set(2, tab(2, { url: 'https://older.test/' }));
+    const latest = new ChangeSet();
+    const updated = tab(2, { url: 'https://latest.test/' });
+    latest.upserts.set(2, updated);
+    expect(store.closeSnapshot(1, older, latest)).toEqual([tabs[0], updated]);
+    expect(store.snapshot(1).tabs).toEqual(tabs);
+    for (const change of [
+      tab(3),
+      tab(2, { windowId: 2 }),
+      tab(2, { incognito: true }),
+      tab(2, { pinned: true }),
+    ]) {
+      const pending = new ChangeSet();
+      pending.upserts.set(change.id, change);
+      expect(store.closeSnapshot(1, older, pending)).toBeNull();
+    }
+    latest.ops.push({ kind: 'move', windowId: 1, tabId: 2, from: 1, to: 0 });
+    expect(store.closeSnapshot(1, older, latest)).toBeNull();
+    expect(store.closeSnapshot(3, older, latest)).toBeUndefined();
+  });
+
   it('initial load yields upserts and order per window', () => {
     const store = new TabStore();
     const w1 = [tab(1), tab(2)];

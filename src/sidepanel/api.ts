@@ -93,6 +93,16 @@ export const api = {
   sessions: {
     getRecentlyClosed: (filter?: Browser.sessions.Filter) =>
       call<Browser.sessions.Session[]>('sessions.getRecentlyClosed', filter ? [filter] : []),
-    restore: (sessionId: string) => call<Browser.sessions.Session>('sessions.restore', [sessionId]),
+    restore: async (sessionId: string, normalWindow: boolean) => {
+      if (import.meta.env.FIREFOX || !normalWindow) {
+        await call<Browser.sessions.Session>('sessions.restore', [sessionId]);
+        return;
+      }
+      const reply: RelayResponse = await browser.runtime.sendMessage({
+        type: 'reopenClosedWindow',
+        sessionId,
+      });
+      if (!reply.ok) throw new Error(reply.error);
+    },
   },
 };

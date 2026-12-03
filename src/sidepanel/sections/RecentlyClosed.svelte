@@ -23,6 +23,7 @@ let error = $state<string | null>(null);
 let status = $state('');
 let collapsed = $state(readCollapsed());
 let open = $state.raw<ReadonlySet<string>>(new Set());
+const windowRestorePending = $derived(!import.meta.env.FIREFOX && tabState.incognito === null);
 
 function readCollapsed(): boolean {
   try {
@@ -84,9 +85,10 @@ onMount(() => {
   };
 });
 
-async function restore(sessionId: string, what: string): Promise<void> {
+async function restore(sessionId: string, what: 'tab' | 'window'): Promise<void> {
+  if (what === 'window' && windowRestorePending) return;
   try {
-    await api.sessions.restore(sessionId);
+    await api.sessions.restore(sessionId, what === 'window' && tabState.incognito === false);
     status = `Restored ${what}.`;
   } catch (e) {
     status = e instanceof Error ? e.message : 'Could not restore that item.';
@@ -161,6 +163,7 @@ const tabLabel = (t: { title: string; url: string }): string => t.title || t.url
                   <button
                     type="button"
                     class="item"
+                    disabled={windowRestorePending}
                     onclick={() => void restore(c.sessionId, 'window')}
                   >
                     <Icon name="windows" size={16} />
@@ -270,11 +273,16 @@ const tabLabel = (t: { title: string; url: string }): string => t.title || t.url
     padding-left: 4px;
   }
 
-  .item:hover {
+  .item:disabled {
+    color: var(--mOnSurfaceVariant);
+    cursor: default;
+  }
+
+  .item:enabled:hover {
     background: var(--state-hover);
   }
 
-  .item:active {
+  .item:enabled:active {
     background: var(--state-pressed);
   }
 

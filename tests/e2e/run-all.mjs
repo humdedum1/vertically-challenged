@@ -9,6 +9,7 @@ const SCRIPTS = [
   'tab-sync.mjs',
   'reconnect.mjs',
   'panel-recovery.mjs',
+  'recently-closed.mjs',
   'settings-load.mjs',
   'themes-row.mjs',
   'snooze-welcome.mjs',

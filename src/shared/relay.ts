@@ -25,6 +25,25 @@ export interface RelayRequest {
 
 export type RelayResponse = { ok: true; value: unknown } | { ok: false; error: string };
 
+interface SessionTab {
+  id?: number;
+  sessionId?: string;
+  incognito?: boolean;
+}
+
+export interface SessionEntry {
+  tab?: SessionTab;
+  window?: SessionTab & { tabs?: readonly SessionTab[] };
+}
+
+export function isPrivateSession(entry: SessionEntry): boolean {
+  return (
+    entry.tab?.incognito === true ||
+    entry.window?.incognito === true ||
+    (entry.window?.tabs?.some((t) => t.incognito) ?? false)
+  );
+}
+
 /** Browser events the background forwards to the framed popup, which can't listen itself. */
 export const RELAY_EVENTS = [
   'sessions.onChanged',

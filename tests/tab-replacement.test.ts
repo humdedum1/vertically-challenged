@@ -841,6 +841,128 @@ it.each(['fast lookup', 'pending lookup with another flush', 'overlapping native
   },
 );
 
+it.each(['first read', 'retry', 'exhaustion', 'later panel edit'] as const)(
+  'keeps an accepted panel reorder while another pin waits for a placement read (%s)',
+  async (scenario) => {
+    const w = await reviewFixture();
+    const extra = { ...tab(60, 3), pinned: false, url: 'https://new.test/pin' };
+    let strip = [tab(10), tab(11, 1), tab(12, 2), extra];
+    w.attach(strip);
+    await advance();
+    const tail = tab(20);
+    const lookup = Promise.withResolvers<typeof tail>();
+    api.tabs.get.mockReturnValueOnce(lookup.promise);
+    const move = (id: number, index: number) => {
+      const { next, event } = moveTab(strip, id, index);
+      strip = next;
+      api.tabs.query.mockResolvedValue(strip);
+      w.emit(api.tabs.onMoved, id, event);
+    };
+    api.tabs.move.mockImplementation(async (id, { index }) => move(id, index));
+    w.replace(20, 10);
+    strip = [tail, ...strip.slice(1)];
+    api.tabs.query.mockResolvedValue(strip);
+    await advance();
+
+    await w.send({
+      type: 'pinMove',
+      windowId: 1,
+      toWindowId: 1,
+      nodeId: itemId(12),
+      dest: { zone: 'pinned', folderId, index: 1 },
+    });
+    const order = (layout: WindowLayout) => flattenItems(layout).map((row) => row.tabId);
+    expect(order(w.layout())).toEqual([10, 12, 11]);
+
+    await w.send({
+      type: 'pinTabs',
+      windowId: 1,
+      tabIds: [60],
+      dest: { zone: 'pinned', folderId: null, index: 0 },
+    });
+    expect(api.tabs.update).toHaveBeenCalledWith(60, { pinned: true });
+    const pinned = { ...extra, pinned: true };
+    strip = [tail, tab(11, 1), tab(12, 2), pinned];
+    api.tabs.query.mockResolvedValue(strip);
+    w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
+    await advance();
+    expect(order(w.layout())).toEqual([60, 10, 12, 11]);
+    expect(api.tabs.move).not.toHaveBeenCalled();
+
+    if (scenario === 'first read') lookup.resolve(tail);
+    else {
+      const firstRead = Promise.withResolvers<typeof strip>();
+      const retryRead = Promise.withResolvers<typeof strip>();
+      api.tabs.query
+        .mockClear()
+        .mockResolvedValueOnce(strip)
+        .mockReturnValueOnce(firstRead.promise)
+        .mockReturnValueOnce(retryRead.promise);
+      lookup.resolve(tail);
+      await advance();
+      expect(api.tabs.query).toHaveBeenCalledTimes(2);
+
+      const updateTitle = (title: string) => {
+        const updated = { ...tail, title };
+        strip = [updated, ...strip.slice(1)];
+        api.tabs.query.mockResolvedValue(strip);
+        w.emit(api.tabs.onUpdated, 20, { title }, updated);
+      };
+      const firstSnapshot = strip;
+      updateTitle('Loading');
+      firstRead.resolve(firstSnapshot);
+      await advance();
+      expect(api.tabs.query).toHaveBeenCalledTimes(3);
+      expect(api.tabs.move).not.toHaveBeenCalled();
+
+      const retrySnapshot = strip;
+      if (scenario === 'exhaustion') updateTitle('Loaded');
+      if (scenario === 'later panel edit') {
+        await w.send({
+          type: 'pinMove',
+          windowId: 1,
+          toWindowId: 1,
+          nodeId: itemId(12),
+          dest: { zone: 'pinned', folderId, index: 0 },
+        });
+        expect(order(w.layout())).toEqual([60, 12, 20, 11]);
+        expect(api.tabs.move).not.toHaveBeenCalled();
+      }
+      retryRead.resolve(retrySnapshot);
+    }
+    await advance(6000);
+    const intended = scenario === 'later panel edit' ? [60, 12, 20, 11] : [60, 20, 12, 11];
+    const exhausted = scenario === 'exhaustion';
+    expect.soft(order(w.layout()), 'panel').toEqual(intended);
+    expect.soft(order(savedLayout()), 'storage').toEqual(intended);
+    expect
+      .soft(
+        strip.map((t) => t.id),
+        'browser',
+      )
+      .toEqual(exhausted ? [20, 12, 11, 60] : intended);
+    if (exhausted) {
+      expect(api.tabs.query).toHaveBeenCalledTimes(3);
+      expect(api.tabs.move.mock.calls.every(([id]) => id !== 60)).toBe(true);
+    }
+
+    // Once the accepted edit is applied, a subsequent browser drag is authoritative.
+    api.tabs.move.mockClear();
+    move(11, exhausted ? 1 : 2);
+    await advance(6000);
+    const dragged = scenario === 'later panel edit' ? [60, 12, 11, 20] : [60, 20, 11, 12];
+    expect.soft(order(w.layout()), 'panel after drag').toEqual(dragged);
+    expect.soft(order(savedLayout()), 'storage after drag').toEqual(dragged);
+    expect
+      .soft(
+        strip.map((t) => t.id),
+        'browser after drag',
+      )
+      .toEqual(exhausted ? [20, 11, 12, 60] : dragged);
+    expect(api.tabs.move).not.toHaveBeenCalled();
+  },
+);
+
 it.each(['no edit', 'rename', 'dormant move', 'append'])(
   'accepts native order during a replacement with %s',
   async (edit) => {

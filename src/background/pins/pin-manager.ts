@@ -231,7 +231,7 @@ export class PinManager {
   private readonly stale = new Map<number, number[]>();
   /** Windows that had moves outstanding when the previous worker went away. */
   private readonly resume = new Set<number>();
-  /** Panel reorders waiting for a replacement hold to release. */
+  /** Panel reorders accepted during a replacement and still waiting to be applied. */
   private readonly deferredReorders = new Set<number>();
   private readonly placements = new Map<number, PinPlacement>();
   /** Restart matching waits for a window list; see tryMatch. */
@@ -1953,9 +1953,7 @@ export class PinManager {
     if (replacing.size && beforeEdit && reorderedLivePins(beforeEdit, layout))
       this.deferredReorders.add(windowId);
     // The held reorder takes precedence over a native drag until we can issue moves.
-    const deferred = replacing.size
-      ? this.deferredReorders.has(windowId)
-      : this.deferredReorders.delete(windowId);
+    const deferred = this.deferredReorders.has(windowId);
     const placement = this.placements.get(windowId);
     let place: Set<number> | undefined;
     let exhausted: Set<number> | undefined;
@@ -2022,8 +2020,10 @@ export class PinManager {
       this.layouts.set(layout.id, r.layout);
     }
     if (!replacing.size && !waiting) {
+      const idle = !this.inFlight.has(windowId);
+      if (idle) this.deferredReorders.delete(windowId);
       if (r.moves.length === 0) this.retries.delete(windowId);
-      else if (!stale && !this.inFlight.has(windowId)) this.issueMoves(windowId, r.moves);
+      else if (!stale && idle) this.issueMoves(windowId, r.moves);
     }
     if (resumed) void this.writeMoving();
     return flipped || late || urlsChanged ? { ...r, changed: true } : r;

@@ -185,6 +185,7 @@ export function startBackground(): void {
   };
   const store = new TabStore();
   let pending = new ChangeSet();
+  let coherentReads = new Set<number>();
   /**
    * Open panels: the window each one lives in, and whether that window is incognito. A
    * panel sees every window of its own kind; a panel whose kind isn't
@@ -284,7 +285,9 @@ export function startBackground(): void {
   const batcher = createBatcher(async () => {
     await ready;
     const changes = pending;
+    const coherent = coherentReads;
     pending = new ChangeSet();
+    coherentReads = new Set();
     if (changes.isEmpty) return;
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
     const reads = new Map<number, TabInfo[]>();
@@ -302,16 +305,25 @@ export function startBackground(): void {
     } finally {
       querying = new Set();
     }
+    const invalidReads = new Set<number>();
+    for (const w of coherent) {
+      const tabs = reads.get(w);
+      const incognito = windowIncognito(w);
+      if (!tabs?.length || tabs.some((t) => t.windowId !== w || t.incognito !== incognito))
+        invalidReads.add(w);
+    }
     const current = (w: number) =>
+      !invalidReads.has(w) &&
       !pending.resync.has(w) &&
       !pending.unlogged.has(w) &&
-      !pending.ops.some((op) => op.windowId === w);
+      !pending.ops.some((op) => op.windowId === w) &&
+      (!coherent.has(w) || ![...pending.upserts.values()].some((t) => t.windowId === w));
     const queryOnly = new Set<number>();
     const replacementWindows = new Set<number>();
     for (const w of changes.resync) {
       const tabs = reads.get(w);
       const replacing = pins.isReplacing(w);
-      if (replacing && (!tabs || !current(w))) continue;
+      if ((replacing || coherent.has(w)) && (!tabs || !current(w))) continue;
       if (replacing) replacementWindows.add(w);
       const accepted = (tabs ?? []).filter((t) => !pins.hasReplacementDeparture(t));
       for (const t of accepted) {
@@ -325,10 +337,11 @@ export function startBackground(): void {
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
     await pins.afterFlush(
-      [...patches.map((p) => p.windowId), ...replacementWindows],
+      [...patches.map((p) => p.windowId), ...replacementWindows, ...coherent],
       reads,
       queryOnly,
       current,
+      changes,
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   });
@@ -363,9 +376,11 @@ export function startBackground(): void {
     }
   }
 
-  function markResync(windowId: number): void {
+  function markResync(windowId: number, coherent?: true): ChangeSet {
+    if (coherent) coherentReads.add(windowId);
     pending.resync.add(windowId);
     batcher.schedule();
+    return pending;
   }
 
   function noteNativeArrival(tabId: number): void {
@@ -456,7 +471,10 @@ export function startBackground(): void {
       );
     const info = toTabInfo(tab);
     if (!info) return;
-    if (changeInfo.pinned !== undefined) noteNativeArrival(info.id);
+    if (changeInfo.pinned !== undefined) {
+      pins.onPinUpdated(info, tab.index);
+      noteNativeArrival(info.id);
+    }
     if (changeInfo.favIconUrl) noteIcons([info]);
     pending.upserts.set(info.id, info);
     // Pinning reorders the tab strip; group changes may too.
@@ -483,9 +501,10 @@ export function startBackground(): void {
     pending.activations.set(windowId, tabId);
     batcher.schedule();
   });
-  browser.tabs.onMoved.addListener((tabId, { windowId, fromIndex, toIndex }) =>
-    logOp({ kind: 'move', windowId, tabId, from: fromIndex, to: toIndex }),
-  );
+  browser.tabs.onMoved.addListener((tabId, { windowId, fromIndex, toIndex }) => {
+    if (fromIndex !== toIndex) pins.onPinMoved(windowId, tabId, fromIndex, toIndex);
+    logOp({ kind: 'move', windowId, tabId, from: fromIndex, to: toIndex });
+  });
   // The new window is queried rather than given the tab's last known state: Chrome
   // changes a tab on the way (a pinned tab moved by the API arrives unpinned) and reports
   // that against the old window, before the detach.
@@ -494,6 +513,7 @@ export function startBackground(): void {
     markResync(newWindowId);
   });
   browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) => {
+    pins.dropPlacement(oldWindowId, tabId);
     pins.keepAdoptedPin(tabId, oldWindowId);
     logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition });
   });

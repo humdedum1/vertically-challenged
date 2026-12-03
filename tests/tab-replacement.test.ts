@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
-import { ALIVE_KEY } from '../src/background/pins/pin-manager';
+import { ALIVE_KEY, LATE_KEY } from '../src/background/pins/pin-manager';
 import {
+  findNode,
   flattenItems,
   LAYOUTS_KEY,
   type LayoutStore,
@@ -50,6 +51,7 @@ const api = vi.hoisted(() => {
       onMoved: event(),
     },
     runtime: {
+      id: 'fixture-extension',
       getManifest: () => ({ version: '1.0.0' }),
       onStartup: event(),
       onInstalled: event(),
@@ -92,15 +94,25 @@ beforeEach(() => {
   api.tabs.create.mockReset();
   api.tabs.get.mockReset();
   api.tabs.move.mockReset();
+  api.tabs.update.mockReset();
+  api.windows.getAll.mockReset().mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
 });
 afterEach(() => vi.useRealTimers());
 
 async function reviewFixture({
   dormantUrl,
   dormantInOtherWindow = false,
+  grace = false,
+  plain = false,
+  peer,
+  restoredStore,
 }: {
   dormantUrl?: string;
   dormantInOtherWindow?: boolean;
+  grace?: boolean;
+  plain?: boolean;
+  peer?: 'normal' | 'private' | 'unread';
+  restoredStore?: LayoutStore;
 } = {}) {
   const id = 'l0000000001';
   const boot = [tab(10), tab(11, 1), tab(12, 2)];
@@ -124,20 +136,32 @@ async function reviewFixture({
         lastUsed: 0,
         essentials: [],
         collapsed: [],
-        pinned: [
-          {
-            kind: 'folder',
-            id: folderId,
-            name: 'Saved',
-            icon: 'folder',
-            collapsed: false,
-            children: boot.map((t) => row(t, t.id === 10 ? home : t.url)),
-          },
-          ...(dormantInOtherWindow ? [] : dormant),
-        ],
+        pinned: plain
+          ? boot.map((t) => row(t))
+          : [
+              {
+                kind: 'folder',
+                id: folderId,
+                name: 'Saved',
+                icon: 'folder',
+                collapsed: false,
+                children: boot.map((t) => row(t, t.id === 10 ? home : t.url)),
+              },
+              ...(dormantInOtherWindow ? [] : dormant),
+            ],
       },
     ],
   };
+  if (peer) {
+    api.windows.getAll.mockResolvedValue([
+      { id: 1, incognito: false, focused: true },
+      { id: 2, incognito: peer === 'private', focused: false },
+    ]);
+    if (peer !== 'unread')
+      boot.push(
+        ...boot.map((t) => ({ ...t, id: t.id + 30, windowId: 2, incognito: peer === 'private' })),
+      );
+  }
   if (dormantInOtherWindow) {
     const otherId = 'l0000000002';
     const otherTab = { ...tab(40), windowId: 2 };
@@ -158,11 +182,14 @@ async function reviewFixture({
     boot.push(otherTab);
   }
   api.storage.local.get.mockImplementation(async (key) =>
-    key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: initial } : {},
+    key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: restoredStore ?? initial } : {},
   );
-  api.storage.session.get.mockImplementation(async (key) =>
-    key === ALIVE_KEY ? { [ALIVE_KEY]: true } : {},
-  );
+  api.storage.session.get.mockImplementation(async (key) => {
+    if (key === ALIVE_KEY) return { [ALIVE_KEY]: true };
+    if (key === LATE_KEY && grace)
+      return { [LATE_KEY]: { until: Date.now() + 60_000, candidates: [], matched: [1] } };
+    return {};
+  });
   api.tabs.query.mockReset().mockResolvedValue(boot);
   api.tabGroups.query.mockReset().mockResolvedValue([]);
   const emit = (event: { addListener: ReturnType<typeof vi.fn> }, ...args: unknown[]) => {
@@ -174,7 +201,7 @@ async function reviewFixture({
   await vi.advanceTimersByTimeAsync(300);
   const panel = {
     name: 'vc-panel',
-    sender: {},
+    sender: { id: 'fixture-extension' },
     postMessage: vi.fn(),
     onMessage: { addListener: vi.fn() },
     onDisconnect: { addListener: vi.fn() },
@@ -183,12 +210,17 @@ async function reviewFixture({
   const send = (message: unknown) => emit(panel.onMessage, message);
   await send({ type: 'subscribe', windowId: 1 });
   const messages = () => panel.postMessage.mock.calls.map(([m]) => m);
-  const layout = () => {
+  const currentLayout = () => {
     const current = messages()
       .filter((m) => m.type === 'layout' && m.windowId === 1)
       .at(-1)?.layout;
-    if (!current || current.id !== id) throw new Error('Original layout is not bound');
+    if (!current) throw new Error('No current panel layout');
     return current as LayoutStore['layouts'][number];
+  };
+  const layout = () => {
+    const current = currentLayout();
+    if (current.id !== id) throw new Error('Original layout is not bound');
+    return current;
   };
   const rows = () => flattenItems(layout()).map((i) => [i.id.replace(/^i0+/, 'i'), i.tabId]);
   const attach = (tabs: ReturnType<typeof tab>[]) => {
@@ -197,7 +229,7 @@ async function reviewFixture({
     emit(api.tabs.onAttached, 99, { newWindowId: 1 });
   };
   const replace = (added: number, removed: number) => emit(api.tabs.onReplaced, added, removed);
-  return { layout, rows, emit, send, attach, replace, messages };
+  return { layout, currentLayout, rows, emit, send, attach, replace, messages };
 }
 
 const advance = (ms = 300) => vi.advanceTimersByTimeAsync(ms);
@@ -389,7 +421,195 @@ it.each(['native', 'panel'])('keeps an intermediate row with %s provenance', asy
   }
 });
 
-it.each(['expired', 'closed', 'ambiguous', 'wrong scope'])(
+const stablePins = () => [tab(11), tab(12, 1)];
+const originalRow = (layout: WindowLayout) => findNode(layout, itemId(10))?.node;
+
+it.each([
+  { claim: 'pending', competitor: true },
+  { claim: 'pending', competitor: false },
+  { claim: 'none', competitor: true },
+  { claim: 'expired', competitor: true },
+])(
+  '9697 pairs restart arrivals with a $claim claim (same URL arrival: $competitor)',
+  async ({ claim, competitor }) => {
+    const otherUrl = 'https://unrelated.test/pin';
+    const w = await reviewFixture({ dormantUrl: otherUrl, grace: true });
+    w.attach(stablePins());
+    await advance();
+    expect(w.rows()).toContainEqual(['i10', null]);
+    const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+    if (claim !== 'none') {
+      api.tabs.get.mockReturnValueOnce(lookup.promise);
+      w.replace(20, 10);
+      await advance(claim === 'expired' ? 5100 : 300);
+    }
+
+    const arrivals = [
+      ...stablePins(),
+      ...(competitor ? [tab(60, 2)] : []),
+      { ...tab(70, competitor ? 3 : 2), url: otherUrl },
+    ];
+    w.attach(arrivals);
+    await advance();
+    expect(w.rows()).toContainEqual(['i90', 70]);
+    if (claim === 'pending') {
+      const tail = tab(20);
+      api.tabs.query.mockResolvedValue([
+        tail,
+        ...arrivals.map((t) => ({ ...t, index: t.index + 1 })),
+      ]);
+      lookup.resolve(tail);
+      await advance();
+      expect(w.rows()).toContainEqual(['i10', 20]);
+      expect(w.rows().filter(([, id]) => id === 20)).toEqual([['i10', 20]]);
+      if (competitor) expect(w.rows().filter(([, id]) => id === 60)).toHaveLength(1);
+    } else expect(w.rows()).toContainEqual(['i10', 60]);
+    for (const layout of [w.layout(), savedLayout()]) {
+      expect(originalRow(layout)).toMatchObject({
+        id: itemId(10),
+        homeUrl: home,
+        tabId: claim === 'pending' ? 20 : 60,
+      });
+      expect(findNode(layout, itemId(90))?.node).toMatchObject({ tabId: 70 });
+    }
+  },
+);
+
+it.each([
+  { timing: 'before loss expiry', wait: 900 },
+  { timing: 'after loss expiry', wait: 1100 },
+  { timing: 'after source deletion', wait: 1100 },
+  { timing: 'after chain expiry', wait: 5100 },
+])('9710 verifies the tail $timing', async ({ timing, wait }) => {
+  const w = await reviewFixture();
+  w.attach(stablePins());
+  await advance(4000);
+  expect(originalRow(w.layout())).toMatchObject({ tabId: null });
+  const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(lookup.promise);
+  w.replace(20, 10);
+  await advance(wait);
+  const deleted = timing === 'after source deletion';
+  if (deleted) {
+    await w.send({ type: 'pinRemove', windowId: 1, itemId: itemId(10), mode: 'unpin' });
+    expect(originalRow(w.layout())).toBeUndefined();
+  }
+  const tail = tab(20);
+  api.tabs.query.mockClear().mockResolvedValue([tail, tab(11, 1), tab(12, 2)]);
+  lookup.resolve(tail);
+  await advance();
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 1 });
+  for (const layout of [w.layout(), savedLayout()]) {
+    const separate = deleted || timing === 'after chain expiry';
+    if (deleted) expect(originalRow(layout)).toBeUndefined();
+    else expect(originalRow(layout)).toMatchObject({ tabId: separate ? null : 20, homeUrl: home });
+    const tailRows = flattenItems(layout).filter((row) => row.tabId === 20);
+    expect(tailRows).toHaveLength(1);
+    if (separate) expect(tailRows[0]?.id).not.toBe(itemId(10));
+  }
+});
+
+it('does not reclaim a source row that the user reopened during verification', async () => {
+  const w = await reviewFixture();
+  w.attach(stablePins());
+  await advance();
+  const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(lookup.promise);
+  w.replace(20, 10);
+  await advance();
+
+  const reopened = tab(50, 2);
+  api.tabs.create.mockResolvedValueOnce(reopened);
+  await w.send({ type: 'pinOpen', windowId: 1, itemId: itemId(10) });
+  w.attach([...stablePins(), reopened]);
+  await advance();
+  expect(originalRow(w.layout())).toMatchObject({ tabId: 50 });
+  w.attach(stablePins());
+  await advance();
+  expect(originalRow(w.layout())).toMatchObject({ tabId: null });
+
+  const tail = tab(20);
+  api.tabs.query.mockResolvedValue([tail, tab(11, 1), tab(12, 2)]);
+  lookup.resolve(tail);
+  await advance();
+  for (const layout of [w.layout(), savedLayout()]) {
+    expect(originalRow(layout)).toMatchObject({ tabId: null });
+    const tailRows = flattenItems(layout).filter((row) => row.tabId === 20);
+    expect(tailRows).toHaveLength(1);
+    expect(tailRows[0]?.id).not.toBe(itemId(10));
+  }
+});
+
+it.each([
+  'untouched',
+  'remove unrelated',
+  'reorder candidate',
+  'reparent candidate',
+  'lift candidate',
+  'set candidate home',
+  'pin candidate in place',
+  'native pin event',
+])('9723 checks query-adoption evidence (%s)', async (edit) => {
+  const w = await reviewFixture({ dormantUrl: 'https://unrelated.test/pin' });
+  const tail = tab(20, 2);
+  w.attach([...stablePins(), tail]);
+  await advance();
+  expect(originalRow(w.layout())).toMatchObject({ tabId: null });
+  const copy = flattenItems(w.layout()).find((row) => row.tabId === 20);
+  if (!copy) throw new Error('Missing query-adopted row');
+  expect(w.layout().pinned.map((node) => node.id)).toEqual([folderId, itemId(90), copy.id]);
+
+  const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+  api.tabs.get.mockReturnValueOnce(lookup.promise);
+  w.replace(20, 10);
+  await advance();
+  const dest =
+    edit === 'lift candidate'
+      ? { zone: 'essentials', index: 0 }
+      : { zone: 'pinned', folderId: edit === 'reparent candidate' ? folderId : null, index: 1 };
+  const moved = edit.endsWith('candidate');
+  const newHome = 'https://same.test/changed-home';
+  if (edit === 'remove unrelated') {
+    await w.send({ type: 'pinRemove', windowId: 1, itemId: itemId(90), mode: 'unpin' });
+    expect(w.layout().pinned.map((node) => node.id)).toEqual([folderId, copy.id]);
+  } else if (moved) {
+    await w.send({ type: 'pinMove', windowId: 1, toWindowId: 1, nodeId: copy.id, dest });
+  } else if (edit === 'set candidate home') {
+    w.emit(api.tabs.onUpdated, 20, { url: newHome }, { ...tail, url: newHome });
+    await advance();
+    await w.send({ type: 'pinSetHome', windowId: 1, itemId: copy.id });
+  } else if (edit === 'pin candidate in place') {
+    await w.send({
+      type: 'pinTabs',
+      windowId: 1,
+      tabIds: [20],
+      dest: { zone: 'pinned', folderId: null, index: 2 },
+    });
+  } else if (edit === 'native pin event') {
+    w.emit(api.tabs.onUpdated, 20, { pinned: true }, tail);
+    await advance();
+  }
+  lookup.resolve(tail);
+  await advance();
+  const separate = edit !== 'untouched' && edit !== 'remove unrelated';
+  for (const layout of [w.layout(), savedLayout()]) {
+    expect(originalRow(layout)).toMatchObject({ tabId: separate ? null : 20, homeUrl: home });
+    const hit = findNode(layout, copy.id);
+    if (separate) {
+      expect(hit?.node).toMatchObject({
+        tabId: 20,
+        homeUrl: edit === 'set candidate home' ? newHome : url,
+      });
+    } else expect(hit).toBeNull();
+    if (moved) {
+      expect(hit?.zone).toBe(dest.zone);
+      expect(hit?.parent?.id ?? null).toBe('folderId' in dest ? dest.folderId : null);
+      if (edit === 'reorder candidate') expect(layout.pinned[1]?.id).toBe(copy.id);
+    }
+  }
+});
+
+it.each(['expired', 'closed', 'ambiguous'])(
   'cannot claim the original row with a %s tail',
   async (kind) => {
     const w = await reviewFixture();
@@ -407,7 +627,7 @@ it.each(['expired', 'closed', 'ambiguous', 'wrong scope'])(
       api.tabs.query.mockResolvedValue([tab(20), tab(11, 1), tab(12, 2)]);
       w.emit(api.tabs.onAttached, 99, { newWindowId: 1 });
     }
-    result.resolve({ ...tab(20), incognito: kind === 'wrong scope' });
+    result.resolve(tab(20));
     await advance(5500);
     for (const layout of [w.layout(), savedLayout()]) {
       const folder = layout.pinned[0];
@@ -419,7 +639,34 @@ it.each(['expired', 'closed', 'ambiguous', 'wrong scope'])(
         { id: itemId(11), tabId: 11 },
         { id: itemId(12), tabId: 12 },
       ]);
-      if (kind === 'closed' || kind === 'wrong scope') expect(flattenItems(layout)).toHaveLength(3);
+      if (kind === 'closed') expect(flattenItems(layout)).toHaveLength(3);
+    }
+  },
+);
+
+it.each([true, false])(
+  'checks lookup scope against a viable fresh pinned read (conflict: %s)',
+  async (conflict) => {
+    const w = await reviewFixture();
+    const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+    api.tabs.get.mockReturnValueOnce(lookup.promise);
+    w.replace(20, 10);
+    api.tabs.query.mockResolvedValue(stablePins());
+    await advance(100);
+
+    const tail = tab(20);
+    const privateUrl = 'https://private.fixture.test/';
+    api.tabs.query.mockClear().mockResolvedValue([tail, tab(11, 1), tab(12, 2)]);
+    lookup.resolve(conflict ? { ...tail, url: privateUrl, incognito: true } : tail);
+    await advance(5500);
+    expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 1 });
+    expect(JSON.stringify(w.messages())).not.toContain(privateUrl);
+    expect(JSON.stringify(savedLayout())).not.toContain(privateUrl);
+    for (const layout of [w.layout(), savedLayout()]) {
+      expect(originalRow(layout)).toMatchObject({ tabId: conflict ? null : 20, homeUrl: home });
+      const tailRows = flattenItems(layout).filter((row) => row.tabId === 20);
+      expect(tailRows).toHaveLength(1);
+      if (conflict) expect(tailRows[0]?.id).not.toBe(itemId(10));
     }
   },
 );
@@ -647,3 +894,517 @@ it.each(['no edit', 'rename', 'dormant move', 'append'])(
     }
   },
 );
+
+function persisted(): LayoutStore {
+  const saved = api.storage.local.set.mock.calls
+    .map(([value]) => value[LAYOUTS_KEY] as LayoutStore | undefined)
+    .filter((value): value is LayoutStore => value !== undefined)
+    .at(-1);
+  if (!saved) throw new Error('Expected durable layouts');
+  return saved;
+}
+
+const requestRestore = (w: Awaited<ReturnType<typeof reviewFixture>>, ...layouts: WindowLayout[]) =>
+  new Promise((resolve) => {
+    expect(
+      w.emit(
+        api.runtime.onMessage,
+        { type: 'restoreBackupLayouts', layouts },
+        { id: 'fixture-extension', url: 'chrome-extension://fixture-extension/sidepanel.html' },
+        resolve,
+      ),
+    ).toBe(true);
+  });
+
+it.each([
+  'quiet',
+  'release',
+  'plain edit',
+  'delete',
+  'close',
+  'restart',
+  'binding changed',
+  'invalidated read',
+  'failed read',
+  'held peer',
+  'late tied peer',
+  'failed peer read',
+  'unread peer',
+  'private peer',
+] as const)('imports a layout through the public backup endpoint (%s)', async (scenario) => {
+  const peer = ['held peer', 'late tied peer', 'failed peer read'].includes(scenario)
+    ? 'normal'
+    : scenario === 'unread peer'
+      ? 'unread'
+      : scenario === 'private peer'
+        ? 'private'
+        : undefined;
+  const w = await reviewFixture({ plain: true, peer });
+  const existing = w.layout();
+  const [first, ...rest] = flattenItems(existing);
+  if (!first) throw new Error('Expected existing plain pins');
+  const backup: WindowLayout = {
+    ...existing,
+    id: 'l0000000099',
+    name: 'Imported',
+    essentials: [{ ...first, tabId: null }],
+    pinned: rest.map((item) => ({ ...item, tabId: null })),
+  };
+  const pins = [tab(10), tab(11, 1), tab(12, 2)];
+  const matchingPeer = pins.map((t) => ({
+    ...t,
+    id: t.id + 30,
+    windowId: 2,
+    incognito: peer === 'private',
+  }));
+  const otherPins =
+    peer === 'private'
+      ? matchingPeer
+      : matchingPeer.map((t, i) => (i === 0 ? t : { ...t, url: `https://peer.test/${i}` }));
+  const source = { ...tab(50, 3), pinned: false, url: 'https://swap.test/' };
+  const tail = { ...source, id: 51 };
+  const peerSource = { ...source, windowId: 2, id: 70 };
+  const peerTail = { ...peerSource, id: 71 };
+  const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+  const windows = new Map([
+    [1, [...pins, source]],
+    [2, [...otherPins, peerSource]],
+  ]);
+  const read = async ({ windowId }: { windowId?: number } = {}) => windows.get(windowId ?? 1) ?? [];
+  api.tabs.query.mockImplementation(read);
+  w.emit(api.tabs.onAttached, 50, { newWindowId: 1 });
+  if (peer === 'normal') w.emit(api.tabs.onAttached, 70, { newWindowId: 2 });
+  await advance();
+  const hold = !['quiet', 'unread peer', 'private peer'].includes(scenario);
+  if (hold) {
+    api.tabs.get.mockReturnValueOnce(lookup.promise);
+    windows.set(1, [...pins, tail]);
+    w.replace(51, 50);
+    await advance();
+  }
+  if (scenario === 'held peer') {
+    api.tabs.get.mockReturnValueOnce(new Promise(() => {}));
+    windows.set(2, [...otherPins, peerTail]);
+    w.replace(71, 70);
+    await advance();
+  }
+  expect(await requestRestore(w, backup)).toEqual({ ok: true, count: 1 });
+  const saved = persisted().layouts.find((l) => l.name === backup.name);
+  const essential = saved?.essentials[0];
+  if (!saved || !essential) throw new Error('The import must be durable before it reports success');
+  expect(saved.id).not.toBe(existing.id);
+  expect(saved.id).not.toBe(backup.id);
+  expect(essential.tabId).toBeNull();
+  if (hold) {
+    expect(w.layout().id).toBe(existing.id);
+    expect(w.messages()).toContainEqual(
+      expect.objectContaining({
+        type: 'setups',
+        setups: expect.arrayContaining([expect.objectContaining({ id: saved.id })]),
+      }),
+    );
+  }
+  if (scenario === 'restart') {
+    const restoredStore = persisted();
+    vi.clearAllTimers();
+    vi.clearAllMocks();
+    const resumed = await reviewFixture({ plain: true, restoredStore });
+    await advance(5600);
+    expect(resumed.layout().id).toBe(existing.id);
+    expect(resumed.messages()).toContainEqual(
+      expect.objectContaining({
+        type: 'setups',
+        setups: expect.arrayContaining([expect.objectContaining({ id: saved.id })]),
+      }),
+    );
+    expect(restoredStore.layouts.find((l) => l.id === saved.id)?.essentials).toMatchObject([
+      { id: essential.id, tabId: null },
+    ]);
+    return;
+  }
+  if (scenario === 'plain edit') {
+    await w.send({ type: 'setWindowLook', windowId: 1, density: 'compact' });
+    expect(w.layout()).toMatchObject({ name: null, density: 'compact', essentials: [] });
+  }
+  if (scenario === 'delete') await w.send({ type: 'setupDelete', setupId: saved.id });
+  if (scenario === 'close')
+    for (const [listener] of api.windows.onRemoved.addListener.mock.calls) listener(1);
+  if (hold) {
+    lookup.resolve(tail);
+    await advance();
+  }
+  if (scenario === 'held peer' || scenario === 'late tied peer')
+    windows.set(2, [...matchingPeer, scenario === 'held peer' ? peerTail : peerSource]);
+  let retryRead = false;
+  if (
+    ['binding changed', 'invalidated read', 'failed read', 'failed peer read'].includes(scenario)
+  ) {
+    api.tabs.query.mockImplementation(async (query) => {
+      const target = scenario === 'failed peer read' ? 2 : 1;
+      if (query.windowId !== target || retryRead) return read(query);
+      retryRead = true;
+      if (scenario === 'binding changed') {
+        const second = await requestRestore(w, { ...backup, name: 'Newer import' });
+        expect(second).toEqual({ ok: true, count: 1 });
+      } else if (scenario === 'invalidated read') {
+        w.emit(api.tabs.onAttached, 51, { newWindowId: 1 });
+      } else {
+        throw new Error('Window read failed');
+      }
+      return read(query);
+    });
+  }
+  await advance(5600);
+  if (['binding changed', 'invalidated read', 'failed read', 'failed peer read'].includes(scenario))
+    expect(retryRead).toBe(true);
+  w.emit(api.tabs.onAttached, 51, { newWindowId: 1 });
+  await advance(500);
+  const final = persisted();
+  const binding = final.bindings.find((b) => b.windowId === 1)?.layoutId;
+  const binds = w.messages().filter((m) => m.type === 'layout' && m.layout.id === saved.id);
+  const imported = final.layouts.find((l) => l.id === saved.id);
+  if (['release', 'quiet', 'private peer'].includes(scenario)) {
+    expect(binding).toBe(saved.id);
+    expect(binds).toHaveLength(1);
+    for (const layout of [w.currentLayout(), imported])
+      expect(layout?.essentials).toMatchObject([{ id: essential.id, tabId: 10 }]);
+  } else {
+    expect(binding).not.toBe(saved.id);
+    expect(binds).toHaveLength(0);
+    if (scenario === 'delete') {
+      expect(imported).toBeUndefined();
+    } else {
+      expect(imported?.essentials).toMatchObject([{ id: essential.id, tabId: null }]);
+      expect(final.bindings.some((b) => b.layoutId === saved.id)).toBe(false);
+      if (scenario === 'binding changed') expect(w.currentLayout().name).toBe('Newer import');
+    }
+  }
+});
+
+it.each([
+  'append before release',
+  'coherent read invalidated once',
+  'coherent read retry exhausted',
+  'coherent read retry exhausted before unrelated reorder',
+  'coherent read retry succeeded before unrelated reorder',
+  'coherent read retry exhausted before new pin',
+  'coherent read retry superseded by native move',
+  'coherent read retry superseded by panel move',
+  'coherent read retry interrupted by removal',
+  'coherent read retry interrupted by detach',
+  'pinned notification before automatic append',
+  'append after release',
+  'panel append',
+  'native drag of another pin',
+  'native drag of inserted pin during hold',
+  'native drag of inserted pin after ack-first append',
+  'native drag after confirmation',
+  'superseding panel move',
+  'failed pin',
+] as const)('settles a panel pin destination across replacement (%s)', async (scenario) => {
+  const w = await reviewFixture();
+  const extra = { ...tab(60, 4), pinned: false, url: 'https://new.test/pin' };
+  const rest = { ...tab(61, 3), pinned: false, url: 'https://plain.test/' };
+  let strip = [tab(10), tab(11, 1), tab(12, 2), rest, extra];
+  w.attach(strip);
+  await advance();
+  const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+  const tail = tab(20);
+  api.tabs.get.mockReturnValueOnce(lookup.promise);
+  w.replace(20, 10);
+  strip = [tail, ...strip.slice(1)];
+  w.attach(strip);
+  await advance();
+  const move = (id: number, index: number) => {
+    const moved = moveTab(strip, id, index);
+    strip = moved.next;
+    w.emit(api.tabs.onMoved, id, moved.event);
+  };
+  api.tabs.move.mockImplementation(async (id, { index }) => move(id, index));
+  const pin = () => {
+    const pinned = { ...extra, index: 3, pinned: true };
+    const ackFirst =
+      scenario === 'pinned notification before automatic append' ||
+      scenario === 'native drag of inserted pin after ack-first append';
+    if (ackFirst) w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
+    move(60, 3);
+    strip = strip.map((t) => (t.id === 60 ? pinned : t));
+    api.tabs.query.mockResolvedValue(strip);
+    if (!ackFirst) w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
+  };
+  if (scenario === 'failed pin') api.tabs.update.mockRejectedValueOnce(new Error('Cannot pin'));
+  const append = scenario === 'panel append';
+  await w.send({
+    type: 'pinTabs',
+    windowId: 1,
+    tabIds: [60],
+    dest: { zone: 'pinned', folderId: null, index: append ? 1 : 0 },
+  });
+  expect(api.tabs.update).toHaveBeenCalledWith(60, { pinned: true });
+  const row = flattenItems(w.layout()).find((item) => item.tabId === 60);
+  if (scenario === 'failed pin') expect(row).toBeUndefined();
+  else expect(w.layout().pinned.at(append ? -1 : 0)?.id).toBe(row?.id);
+  if (scenario !== 'append after release' && scenario !== 'failed pin') pin();
+  await advance();
+  if (scenario === 'native drag of another pin') {
+    move(12, 1);
+    await advance();
+  }
+  const dragInserted = scenario.startsWith('native drag of inserted pin');
+  if (dragInserted) {
+    move(60, 2);
+    await advance();
+  }
+  const moveIntoFolder = () =>
+    w.send({
+      type: 'pinMove',
+      windowId: 1,
+      toWindowId: 1,
+      nodeId: row?.id,
+      dest: { zone: 'pinned', folderId, index: 3 },
+    });
+  if (scenario === 'superseding panel move') await moveIntoFolder();
+  const pinnedOrder = () => strip.filter((t) => t.pinned).map((t) => t.id);
+  const moveUnrelatedPin = async () => {
+    await w.send({
+      type: 'pinMove',
+      windowId: 1,
+      toWindowId: 1,
+      nodeId: itemId(12),
+      dest: { zone: 'pinned', folderId, index: 0 },
+    });
+    await advance(6000);
+    const afterEdit = pinnedOrder();
+    expect(flattenItems(w.layout()).map((i) => i.tabId)).toEqual([60, 12, 20, 11]);
+    strip = strip.filter((t) => t.id !== 61).map((t, index) => ({ ...t, index }));
+    w.emit(api.tabs.onRemoved, 61, { windowId: 1, isWindowClosing: false });
+    await advance(6000);
+    for (const layout of [w.layout(), savedLayout()]) {
+      expect(layout.pinned.map((node) => node.id)).toEqual([row?.id, folderId]);
+      expect(flattenItems(layout).map((i) => i.tabId)).toEqual([60, 12, 20, 11]);
+    }
+    expect(pinnedOrder()).toEqual(afterEdit);
+    return afterEdit;
+  };
+  if (scenario.startsWith('coherent read')) {
+    const firstRead = Promise.withResolvers<typeof strip>();
+    const retryRead = Promise.withResolvers<typeof strip>();
+    let reads = 0;
+    api.tabs.query.mockClear().mockImplementation(async () => {
+      reads++;
+      if (reads === 2) return firstRead.promise;
+      if (reads === 3) return retryRead.promise;
+      return strip;
+    });
+    lookup.resolve(tail);
+    await advance();
+    expect(reads).toBe(2);
+
+    const updateTitle = (title: string) => {
+      const updated = { ...rest, index: 4, title };
+      strip = strip.map((t) => (t.id === 61 ? updated : t));
+      w.emit(api.tabs.onUpdated, 61, { title }, updated);
+    };
+    const firstSnapshot = strip;
+    updateTitle('Loading');
+    firstRead.resolve(firstSnapshot);
+    await advance();
+    expect(api.tabs.move).not.toHaveBeenCalled();
+    expect(w.layout().pinned.map((node) => node.id)).toEqual([row?.id, folderId]);
+    expect(reads).toBe(3);
+
+    const retrySnapshot = strip;
+    const removed = scenario === 'coherent read retry interrupted by removal';
+    const detached = scenario === 'coherent read retry interrupted by detach';
+    const exhausted = scenario.startsWith('coherent read retry exhausted');
+    const clean =
+      scenario === 'coherent read invalidated once' ||
+      scenario === 'coherent read retry succeeded before unrelated reorder';
+    const native = scenario === 'coherent read retry superseded by native move';
+    if (exhausted) updateTitle('Finished loading');
+    if (native) move(60, 2);
+    if (scenario === 'coherent read retry superseded by panel move') await moveIntoFolder();
+    if (removed || detached) {
+      strip = strip.filter((t) => t.id !== 60).map((t, index) => ({ ...t, index }));
+      if (removed) w.emit(api.tabs.onRemoved, 60, { windowId: 1, isWindowClosing: false });
+      else w.emit(api.tabs.onDetached, 60, { oldWindowId: 1, oldPosition: 3 });
+    }
+    retryRead.resolve(retrySnapshot);
+    if (!clean) {
+      await advance(6000);
+      if (exhausted) {
+        updateTitle('Another update after exhaustion');
+        await advance(6000);
+      }
+      // A move or detach during a query schedules the store's ordinary structural resync.
+      expect(api.tabs.query).toHaveBeenCalledTimes(native || detached ? 4 : 3);
+      expect(api.tabs.move).not.toHaveBeenCalled();
+      for (const layout of [w.layout(), savedLayout()]) {
+        const hit = findNode(layout, row?.id ?? '');
+        if (removed || detached) expect(hit?.node).toMatchObject({ tabId: null });
+        else if (exhausted)
+          expect(layout.pinned.map((node) => node.id)).toEqual([row?.id, folderId]);
+        else {
+          expect(hit?.parent?.id).toBe(folderId);
+          expect(flattenItems(layout).map((i) => i.tabId)).toEqual(
+            native ? [20, 11, 60, 12] : [20, 11, 12, 60],
+          );
+        }
+      }
+      if (scenario === 'coherent read retry exhausted before unrelated reorder') {
+        expect(await moveUnrelatedPin()).toEqual([12, 20, 11, 60]);
+        expect(api.tabs.move.mock.calls).toEqual([[12, { index: 0 }]]);
+        expect(api.tabs.query).toHaveBeenCalledTimes(3);
+      }
+      if (scenario === 'coherent read retry exhausted before new pin') {
+        const nextLookup = Promise.withResolvers<ReturnType<typeof tab>>();
+        const nextTail = tab(30);
+        api.tabs.get.mockReturnValueOnce(nextLookup.promise);
+        w.replace(30, 20);
+        strip = [nextTail, ...strip.slice(1)];
+        w.attach(strip);
+        await advance();
+        await w.send({
+          type: 'pinTabs',
+          windowId: 1,
+          tabIds: [61],
+          dest: { zone: 'pinned', folderId: null, index: 1 },
+        });
+        expect(api.tabs.update).toHaveBeenCalledWith(61, { pinned: true });
+        const nextPin = { ...rest, index: 4, pinned: true };
+        strip = strip.map((t) => (t.id === 61 ? nextPin : t));
+        api.tabs.query.mockResolvedValue(strip);
+        w.emit(api.tabs.onUpdated, 61, { pinned: true }, nextPin);
+        await advance();
+
+        const nextRead = Promise.withResolvers<typeof strip>();
+        const nextRetry = Promise.withResolvers<typeof strip>();
+        api.tabs.query
+          .mockClear()
+          .mockResolvedValueOnce(strip)
+          .mockReturnValueOnce(nextRead.promise)
+          .mockReturnValueOnce(nextRetry.promise);
+        nextLookup.resolve(nextTail);
+        await advance();
+        const nextSnapshot = strip;
+        const changed = { ...tab(11, 1), title: 'Another title during the new pin read' };
+        strip = strip.map((t) => (t.id === 11 ? changed : t));
+        api.tabs.query.mockResolvedValue(strip);
+        w.emit(api.tabs.onUpdated, 11, { title: changed.title }, changed);
+        expect(api.tabs.move).not.toHaveBeenCalled();
+        nextRead.resolve(nextSnapshot);
+        await advance();
+        expect(api.tabs.query).toHaveBeenCalledTimes(3);
+        expect(api.tabs.move).not.toHaveBeenCalled();
+        nextRetry.resolve(strip);
+        await advance(6000);
+        expect(api.tabs.query).toHaveBeenCalledTimes(3);
+        expect(api.tabs.move.mock.calls).toEqual([[61, { index: 0 }]]);
+        expect(pinnedOrder()).toEqual([61, 30, 11, 12, 60]);
+        for (const layout of [w.layout(), savedLayout()]) {
+          expect(flattenItems(layout).map((i) => i.tabId)).toEqual([60, 61, 30, 11, 12]);
+          expect(layout.pinned[0]?.id).toBe(row?.id);
+        }
+      }
+      return;
+    }
+  } else lookup.resolve(tail);
+  await advance();
+  if (scenario === 'append after release') pin();
+  await advance(300);
+  if (scenario === 'native drag after confirmation') {
+    expect(strip.filter((t) => t.pinned).map((t) => t.id)).toEqual([60, 20, 11, 12]);
+    move(60, 3);
+    await advance();
+  }
+  await advance(5300);
+  if (scenario === 'coherent read retry succeeded before unrelated reorder') {
+    expect(pinnedOrder()).toEqual([60, 20, 11, 12]);
+    expect(api.tabs.move.mock.calls).toEqual([[60, { index: 0 }]]);
+    expect(await moveUnrelatedPin()).toEqual([60, 12, 20, 11]);
+    return;
+  }
+  const first =
+    !dragInserted &&
+    ![
+      'panel append',
+      'failed pin',
+      'superseding panel move',
+      'native drag after confirmation',
+    ].includes(scenario);
+  const folderPins = scenario === 'native drag of another pin' ? [20, 12, 11] : [20, 11, 12];
+  const expected = dragInserted
+    ? [20, 11, 60, 12]
+    : first
+      ? [60, ...folderPins]
+      : scenario === 'failed pin'
+        ? folderPins
+        : [...folderPins, 60];
+  expect(strip.filter((t) => t.pinned).map((t) => t.id)).toEqual(expected);
+  expect(api.tabs.move.mock.calls).toEqual(
+    first || scenario === 'native drag after confirmation' ? [[60, { index: 0 }]] : [],
+  );
+  for (const layout of [w.layout(), savedLayout()]) {
+    expect(flattenItems(layout).map((i) => i.tabId)).toEqual(expected);
+    if (scenario === 'failed pin') continue;
+    if (
+      dragInserted ||
+      ['superseding panel move', 'native drag after confirmation'].includes(scenario)
+    ) {
+      expect(findNode(layout, row?.id ?? '')?.parent?.id).toBe(folderId);
+    } else {
+      expect(layout.pinned.at(first ? 0 : -1)?.id).toBe(row?.id);
+    }
+    expect(flattenItems(layout).find((i) => i.tabId === 20)?.id).toBe(itemId(10));
+  }
+});
+
+it('keeps the order of multiple panel insertions when the first append shifts the next tab', async () => {
+  const w = await reviewFixture();
+  const ordinary = (id: number, index: number) => ({
+    ...tab(id, index),
+    pinned: false,
+    url: `https://ordinary.test/${id}`,
+  });
+  let strip = [tab(10), tab(11, 1), tab(12, 2), ordinary(61, 3), ordinary(60, 4), ordinary(62, 5)];
+  w.attach(strip);
+  await advance();
+  const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+  const tail = tab(20);
+  api.tabs.get.mockReturnValueOnce(lookup.promise);
+  w.replace(20, 10);
+  strip = [tail, ...strip.slice(1)];
+  w.attach(strip);
+  await advance();
+  const move = (id: number, index: number) => {
+    const moved = moveTab(strip, id, index);
+    strip = moved.next;
+    w.emit(api.tabs.onMoved, id, moved.event);
+  };
+  api.tabs.move.mockImplementation(async (id, { index }) => move(id, index));
+  await w.send({
+    type: 'pinTabs',
+    windowId: 1,
+    tabIds: [62, 60],
+    dest: { zone: 'pinned', folderId: null, index: 0 },
+  });
+  for (const [id, index] of [
+    [62, 3],
+    [60, 4],
+  ] as const) {
+    const pinned = { ...ordinary(id, index), pinned: true };
+    w.emit(api.tabs.onUpdated, id, { pinned: true }, pinned);
+    move(id, index);
+    strip = strip.map((t) => (t.id === id ? pinned : t));
+  }
+  api.tabs.query.mockResolvedValue(strip);
+  await advance();
+  lookup.resolve(tail);
+  await advance(1000);
+  expect(strip.filter((t) => t.pinned).map((t) => t.id)).toEqual([62, 60, 20, 11, 12]);
+  expect(flattenItems(w.layout()).map((item) => item.tabId)).toEqual([62, 60, 20, 11, 12]);
+  expect(api.tabs.move.mock.calls).toEqual([
+    [60, { index: 0 }],
+    [62, { index: 0 }],
+  ]);
+});

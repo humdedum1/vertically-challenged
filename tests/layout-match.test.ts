@@ -32,6 +32,21 @@ const win = (windowId: number, pinned: ReturnType<typeof tabs>, incognito = fals
 });
 
 describe('matchLayouts', () => {
+  it('leaves equally strong import candidates unmatched on either side of the assignment', () => {
+    const common = 'https://shared.test/';
+    const unique = 'https://specific.test/';
+    const one = layout('l1', [item(common)]);
+    const two = layout('l2', [item(common)], { lastUsed: 1 });
+    const three = layout('l3', [item(unique)]);
+    const matches = matchLayouts(
+      [one, two, three],
+      [win(1, tabs(common)), win(2, tabs(common)), win(3, tabs(unique))],
+      true,
+    );
+    expect([...matches.keys()]).toEqual([3]);
+    expect(matches.get(3)?.layoutId).toBe(three.id);
+  });
+
   it('binds exact URL matches in order', () => {
     const a = item('https://a.com/');
     const b = item('https://b.com/');

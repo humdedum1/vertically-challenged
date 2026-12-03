@@ -46,6 +46,9 @@ export function reconcile(
      */
     pending?: ReadonlyMap<number, number | null>;
     replacing?: ReadonlySet<number>;
+    place?: ReadonlySet<number>;
+    /** Placements that still own their layout slot but have no coherent browser order. */
+    exhausted?: ReadonlySet<number>;
   },
 ): ReconcileResult {
   const pending = opts.pending ?? new Map<number, number | null>();
@@ -128,20 +131,109 @@ export function reconcile(
     flattenItems(l).filter((i) => i.tabId !== null && pinnedIds.has(i.tabId));
 
   // Rule 3: the user reordered in Chrome's strip; adopt that order.
-  if (!opts.inFlight) out = adoptChromeOrder(out, windowTabs, liveItems(out));
+  if (!opts.inFlight) {
+    const live = liveItems(out);
+    out = adoptChromeOrder(
+      out,
+      windowTabs,
+      opts.place ? live.filter((i) => !opts.place?.has(i.tabId as number)) : live,
+    );
+  }
 
   // Rule 4: whatever still differs is put right in Chrome.
-  const firstUnpinned = windowTabs.find((t) => !t.pinned);
-  const moves = opts.replacing?.size
-    ? []
-    : planMoves(
-        windowTabs.map((t) => t.id),
-        liveItems(out).map((i) => i.tabId as number),
-        firstUnpinned?.id ?? null,
-      );
+  const order = windowTabs.map((t) => t.id);
+  const desired = liveItems(out).map((i) => i.tabId as number);
+  const firstUnpinned = windowTabs.find((t) => !t.pinned)?.id ?? null;
+  const exhausted = opts.exhausted;
+  let moves: SingleMove[] = [];
+  if (!opts.replacing?.size) {
+    if (exhausted && opts.place) {
+      const movable = new Set(desired.filter((id) => !exhausted.has(id)));
+      const active = new Set([...opts.place].filter((id) => movable.has(id)));
+      const target = keepPlacementSlots(order, movable, firstUnpinned, active);
+      moves =
+        planPlacements(order, target, firstUnpinned, active) ??
+        planPlacements(order, target, firstUnpinned, movable) ??
+        [];
+    } else {
+      moves =
+        (opts.place && planPlacements(order, desired, firstUnpinned, opts.place)) ??
+        planMoves(order, desired, firstUnpinned);
+    }
+  }
 
   const changed = out !== layout || transfers.length > 0;
   return { layout: changed ? out : layout, transfers, moves, changed };
+}
+
+/** Fill the other pin slots in layout order without relocating rows whose placement is unproven. */
+function keepPlacementSlots(
+  order: readonly number[],
+  movable: ReadonlySet<number>,
+  before: number | null,
+  active: ReadonlySet<number>,
+): number[] {
+  const pinned = order.slice(0, before === null ? order.length : order.indexOf(before));
+  const desired = [...movable];
+  const target: number[] = [];
+  let next = 0;
+  for (const id of pinned) {
+    if (active.has(id)) continue;
+    if (!movable.has(id)) target.push(id);
+    else {
+      while (active.has(desired[next] as number)) target.push(desired[next++] as number);
+      target.push(desired[next++] as number);
+    }
+  }
+  return [...target, ...desired.slice(next)];
+}
+
+/** Keep the other pins stationary when correcting the browser's automatic insertion. */
+function planPlacements(
+  order: readonly number[],
+  desired: readonly number[],
+  before: number | null,
+  place: ReadonlySet<number>,
+): SingleMove[] | undefined {
+  const current = order.slice(0, before === null ? order.length : order.indexOf(before));
+  const fixed = desired.filter((id) => !place.has(id));
+  const existing = current.filter((id) => !place.has(id));
+  if (existing.length !== fixed.length || !existing.every((id, i) => id === fixed[i]))
+    return undefined;
+  // In each gap between stationary pins, keep the longest already ordered run of insertions.
+  const gaps = (ids: readonly number[]) => {
+    const result = new Map<number, number>();
+    let gap = 0;
+    for (const id of ids) {
+      if (place.has(id)) result.set(id, gap);
+      else gap++;
+    }
+    return result;
+  };
+  const wantGap = gaps(desired);
+  const haveGap = gaps(current);
+  const rank = new Map(desired.map((id, i) => [id, i]));
+  const keep = new Set(
+    longestIncreasing(
+      current.filter((id) => place.has(id) && haveGap.get(id) === wantGap.get(id)),
+      (id) => rank.get(id) as number,
+    ),
+  );
+  const sim = [...order];
+  const moves: SingleMove[] = [];
+  let anchor = before;
+  for (const id of [...desired].reverse()) {
+    if (place.has(id) && !keep.has(id)) {
+      const from = sim.indexOf(id);
+      if (from === -1) return undefined;
+      sim.splice(from, 1);
+      const index = anchor === null ? sim.length : sim.indexOf(anchor);
+      sim.splice(index, 0, id);
+      if (from !== index) moves.push({ tabId: id, index });
+    }
+    anchor = id;
+  }
+  return moves;
 }
 
 function setFields(l: WindowLayout, id: string, patch: Partial<PinItem>): void {

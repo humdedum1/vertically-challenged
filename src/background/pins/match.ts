@@ -80,6 +80,7 @@ export function matchLayouts(
     pinned: readonly PinnedTabLite[];
     urls?: readonly string[];
   }[],
+  rejectTies = false,
 ): Map<number, Match> {
   const flat = new Map(layouts.map((l) => [l.id, flattenItems(l)]));
   const candidates: {
@@ -115,8 +116,7 @@ export function matchLayouts(
   for (const c of candidates) {
     if (out.has(c.windowId) || taken.has(c.layout.id)) continue;
     if (
-      c.layout.name &&
-      c.layout.tabUrls?.length &&
+      (rejectTies || (c.layout.name && c.layout.tabUrls?.length)) &&
       candidates.some(
         (other) =>
           other !== c &&

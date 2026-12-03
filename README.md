@@ -58,6 +58,12 @@ Workspaces from other computers show up under **Sessions → Other devices**. No
 
 Uninstalling the extension deletes its local data, so export a backup first.
 
+### Upgrading sync and full backups
+
+Save a v1 full backup before upgrading and keep a copy if you may need to roll back. Update every device on your sync account before relying on **Other devices**. Updated builds read both v1 and v2 workspace and session snapshots. Older builds skip v2 snapshots, so a device that has upgraded can still see older devices while those devices stop seeing it after its next publish.
+
+Updated builds restore v1 and v2 full backups. Older builds refuse v2 full backups. If you run an older build with the same local data, saving, renaming, or deleting a session can strip window names and appearance from all saved sessions, including sessions you leave alone. Export and keep a v2 full backup before downgrading, and avoid editing sessions in the older build. To recover those sessions from a v2 backup, restore it in an updated build with a fresh profile. Full restore keeps existing sessions with the same ID.
+
 ## Privacy
 
 There are no analytics and no project server. Data only leaves your computer through your browser's own sync, or a backup destination you set up. Firefox loads favicons from each site directly. The extension asks for no website access at install. Read the full [privacy policy](docs/PRIVACY.md).

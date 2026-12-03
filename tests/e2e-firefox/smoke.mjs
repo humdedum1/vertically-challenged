@@ -8,6 +8,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { Browser, Builder, By, Key } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
 import { Command, Name } from 'selenium-webdriver/lib/command.js';
@@ -1311,6 +1312,70 @@ try {
         else await browser.storage.sync.set({ settings: s });
       }, original);
     }
+  });
+
+  await check('a full backup restores a styled session through Settings', async () => {
+    await driver.get(PANEL);
+    const session = {
+      id: 'firefox-full-restore',
+      name: 'Saved reading',
+      createdAt: 1,
+      windows: [
+        {
+          tabs: [
+            { url: `http://127.0.0.1:${port}/reading`, title: 'Reading', pinned: false, group: 0 },
+          ],
+          groups: [{ title: 'Later', color: 'blue', collapsed: false }],
+          look: {
+            name: 'Reading room',
+            themeId: 'nord',
+            icon: 'book',
+            density: 'compact',
+            accent: 'pink',
+          },
+        },
+      ],
+    };
+    const bytes = gzipSync(
+      JSON.stringify({
+        format: 'vc-full-backup',
+        version: 2,
+        backup: { format: 'vertically-challenged', version: 1, kind: 'backup', themes: [] },
+        sessions: [session],
+      }),
+    ).toString('base64');
+    await driver
+      .findElement(By.xpath('//button[@role="tab" and normalize-space(.)="Settings"]'))
+      .click();
+    const data = By.xpath('//summary[.//strong[.="Data"]]');
+    await waitFor(async () => (await driver.findElements(data))[0]).then((summary) =>
+      summary.click(),
+    );
+    await inPanel((b64) => {
+      const input = document.querySelector('[aria-label="Full backup file"]');
+      const bytes = Uint8Array.from(atob(b64), (char) => char.charCodeAt(0));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([bytes], 'fixture.vcb'));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, bytes);
+    const confirm = By.css('[aria-label="Restore full backup"] button');
+    await waitFor(async () => (await driver.findElements(confirm))[0]).then((button) =>
+      button.click(),
+    );
+    const result = await waitFor(() =>
+      inPanel(() =>
+        [...document.querySelectorAll('[role="status"], [role="alert"]')]
+          .map((node) => node.textContent)
+          .find((message) => /Restored settings|cloned/.test(message)),
+      ),
+    );
+    assert.match(result, /1 new sessions/);
+    const restored = await inPanel(
+      async (id) => (await browser.storage.local.get('sessions')).sessions.find((s) => s.id === id),
+      session.id,
+    );
+    assert.deepEqual(restored, session);
   });
 } finally {
   await driver.quit();

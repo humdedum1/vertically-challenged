@@ -1,3 +1,4 @@
+import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { flattenItems, type PinItem, type WindowLayout } from '../src/shared/layout';
 import type { Session } from '../src/shared/sessions';
@@ -14,10 +15,12 @@ import {
   SYNC_ITEM_QUOTA,
   SYNC_QUOTA,
   SYNC_RESERVE,
+  SYNC_VERSION,
   type SyncDoc,
   type SyncWorkspace,
   savedFromLayout,
 } from '../src/shared/sync';
+import { readSync } from '../src/shared/sync-store';
 
 const item = (id: string, url: string, tabId: number | null = 5): PinItem => ({
   kind: 'item',
@@ -71,7 +74,7 @@ const session = (id: string, tabs: number): Session => ({
   ],
 });
 const doc = (over: Partial<SyncDoc> = {}): SyncDoc => ({
-  v: 1,
+  v: SYNC_VERSION,
   device,
   updatedAt: 100,
   workspaces: [workspace('lbbbbbbbbbb')],
@@ -111,6 +114,41 @@ describe('layout <-> saved window', () => {
     expect(back.id).not.toBe(layout.id);
   });
 
+  it('keeps an unnamed window unnamed, not named after its display fallback', () => {
+    const w = savedFromLayout({ ...layout, name: null });
+    // The publisher shows unnamed windows under their first pin's title.
+    expect(layoutFromSaved(w, 'T ia').name).toBeNull();
+  });
+
+  it('carries the window name and appearance', () => {
+    const styled: WindowLayout = {
+      ...layout,
+      themeId: 'custom-abc',
+      icon: 'code',
+      density: 'compact',
+      accent: 'blue',
+    };
+    const synced = parseSyncDoc(
+      JSON.parse(JSON.stringify(doc({ workspaces: [workspace('lcccccccccc', styled)] }))),
+    );
+    const back = layoutFromSaved(
+      synced?.workspaces[0]?.window as ReturnType<typeof savedFromLayout>,
+      'ignored',
+    );
+    expect(back).toMatchObject({
+      name: 'Work',
+      themeId: 'custom-abc',
+      icon: 'code',
+      density: 'compact',
+      accent: 'blue',
+    });
+  });
+
+  it('uses the workspace name for a document from an older version (no look)', () => {
+    const { look: _, ...old } = savedFromLayout({ ...layout, name: null });
+    expect(layoutFromSaved(old, 'Work').name).toBe('Work');
+  });
+
   it('drops items on URLs a layout cannot hold', () => {
     const w = savedFromLayout(layout);
     w.tabs[0] = { ...w.tabs[0], url: 'javascript:alert(1)' } as (typeof w.tabs)[0];
@@ -127,9 +165,59 @@ describe('parseSyncDoc', () => {
   });
 
   it('rejects other versions and bad device ids', () => {
-    expect(parseSyncDoc({ ...doc(), v: 2 })).toBeNull();
+    for (const v of [3, 0, -1, 1.5, NaN, '1', '2', undefined]) {
+      expect(parseSyncDoc({ ...doc(), v }), String(v)).toBeNull();
+    }
     expect(parseSyncDoc({ ...doc(), device: { ...device, id: '../evil' } })).toBeNull();
     expect(parseSyncDoc('nope')).toBeNull();
+  });
+
+  it('reads v1 chunks alongside v2 without losing legacy names, tabs, groups, pins or look', async () => {
+    const legacyWorkspace = workspace('lbbbbbbbbbb');
+    const { look: _, ...pinnedWindow } = legacyWorkspace.window;
+    const window = {
+      ...pinnedWindow,
+      tabs: [
+        ...pinnedWindow.tabs,
+        { url: 'https://ordinary.test/', title: 'Ordinary', pinned: false, group: 0 },
+      ],
+      groups: [{ title: 'Project', color: 'blue', collapsed: true }],
+    } as const;
+    const look = {
+      name: 'Styled',
+      themeId: 'nord',
+      icon: 'code',
+      density: 'compact',
+      accent: 'pink',
+    };
+    const v1 = {
+      ...doc(),
+      v: 1,
+      workspaces: [
+        { ...legacyWorkspace, name: 'Legacy name', window },
+        { ...legacyWorkspace, id: 'lcccccccccc', window: { ...window, look } },
+      ],
+      sessions: [{ ...session('saved', 1), windows: [window, { ...window, look }] }],
+    };
+    const v2 = doc({ device: { ...device, id: 'current000' }, updatedAt: 101 });
+    const future = { ...v2, v: 3, device: { ...device, id: 'future0000' } };
+    const storage = Object.fromEntries(
+      [v1, { ...v2, v: 2 }, future].flatMap((raw) => {
+        const prefix = `dev:${raw.device.id}`;
+        return [
+          [prefix, { n: 1, updatedAt: raw.updatedAt, name: raw.device.name }],
+          [`${prefix}:0`, deflateRawSync(JSON.stringify(raw)).toString('base64')],
+        ];
+      }),
+    );
+    const received = await readSync(storage);
+    expect(received.docs).toEqual([
+      { ...v2, v: 2 },
+      { ...v1, v: 2 },
+    ]);
+    const legacy = received.docs[1]?.workspaces[0];
+    expect(legacy && layoutFromSaved(legacy.window, legacy.name).name).toBe('Legacy name');
+    expect(received.deviceBytes.get(future.device.id)).toBeGreaterThan(0);
   });
 
   it('drops invalid workspaces and unsafe URLs, keeps the rest', () => {
@@ -175,12 +263,28 @@ describe('encoding', () => {
     const received = parseSyncDoc(doc({ workspaces: [{ ...workspace('laaaaaaaaaa'), window }] }));
     expect(received?.workspaces[0]?.window).toEqual(window);
   });
-  it('round-trips through deflate and base64', async () => {
-    const d = doc({ sessions: [session('s1', 300)] });
+  it('round-trips v2 through deflate and base64, including every look field and an empty look', async () => {
+    const styled = workspace('lcccccccccc', {
+      ...layout,
+      themeId: 'custom-abc',
+      icon: 'code',
+      density: 'compact',
+      accent: 'blue',
+    });
+    const unnamed = workspace('laaaaaaaaaa', { ...layout, name: null });
+    const d = doc({
+      workspaces: [styled, unnamed],
+      sessions: [session('s1', 300), { ...session('styled', 1), windows: [styled.window] }],
+    });
     const e = await encodeDoc(d);
     expect(e).toMatch(/^[A-Za-z0-9+/=]+$/);
     expect(e.length).toBeLessThan(JSON.stringify(d).length / 2);
-    expect(parseSyncDoc(await decodeDoc(e))).toEqual(d);
+    const wire = await decodeDoc(e);
+    expect(wire).toMatchObject({ v: 2 });
+    const decoded = parseSyncDoc(wire);
+    expect(decoded).toEqual(d);
+    const received = decoded?.workspaces[1];
+    expect(received && layoutFromSaved(received.window, received.name).name).toBeNull();
   });
 
   it('refuses garbage and documents that inflate past the cap', async () => {
@@ -196,7 +300,7 @@ describe('encoding', () => {
 
 describe('fitDoc', () => {
   it('takes everything when it fits', async () => {
-    const { doc: d } = await fitDoc(
+    const { doc: d, encoded } = await fitDoc(
       { device, updatedAt: 1 },
       [workspace('lbbbbbbbbbb')],
       [session('s1', 5)],
@@ -205,6 +309,7 @@ describe('fitDoc', () => {
     expect(d.workspaces).toHaveLength(1);
     expect(d.sessions).toHaveLength(1);
     expect(d.omitted).toEqual({ workspaces: 0, sessions: 0 });
+    expect(await decodeDoc(encoded)).toMatchObject({ v: 2 });
   });
 
   it('keeps workspaces before sessions and lets smaller sessions fill the gap', async () => {

@@ -1,3 +1,4 @@
+import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ALIVE_KEY,
@@ -5,6 +6,7 @@ import {
   PinManager,
   type PinManagerDeps,
 } from '../src/background/pins/pin-manager';
+import { runSyncCommand, type SyncCommandDeps } from '../src/background/sync/commands';
 import { ChangeSet, TabStore } from '../src/background/tab-store';
 import {
   flattenItems,
@@ -17,6 +19,8 @@ import {
   type WindowLayout,
 } from '../src/shared/layout';
 import type { WorkerMessage } from '../src/shared/protocol';
+import type { SavedWindow } from '../src/shared/sessions';
+import { encodeDoc, SYNC_VERSION, type SyncDoc } from '../src/shared/sync';
 import type { TabInfo, WindowInfo } from '../src/shared/types';
 import { tab } from './helpers';
 
@@ -154,6 +158,175 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe('synced workspace commands', () => {
+  const plain: SavedWindow = {
+    tabs: [{ url: 'https://ordinary.test/', title: 'Ordinary', pinned: false, group: 0 }],
+    groups: [{ title: 'Project', color: 'blue', collapsed: true }],
+    layout: { essentials: [], pinned: [] },
+    look: {},
+  };
+  const privateRefusal = "Workspaces can't be added to an incognito window";
+
+  async function synced(window: SavedWindow = plain, version: 1 | 2 = 2) {
+    const t = setup({ windows: { 1: [], 2: [], 3: [] }, incognito: [3] });
+    const pins = new PinManager(t.deps);
+    const device = { id: 'remote0000', name: 'Synthetic device', os: 'linux' };
+    const workspace = {
+      id: 'lremote0000',
+      name: 'Display name',
+      kind: 'window',
+      lastUsed: 1,
+    } as const;
+    const doc: SyncDoc = {
+      v: SYNC_VERSION,
+      device,
+      updatedAt: 1,
+      workspaces: [{ ...workspace, window }],
+      sessions: [],
+      omitted: { workspaces: 0, sessions: 0 },
+    };
+    const encoded =
+      version === 1
+        ? deflateRawSync(JSON.stringify({ ...doc, v: 1 })).toString('base64')
+        : await encodeDoc(doc);
+    const deps = {
+      pins,
+      publisher: {
+        device: async () => ({ ...device, id: 'local00000' }),
+        auto: vi.fn(),
+        forget: vi.fn(),
+        now: vi.fn(),
+        rename: vi.fn(),
+        schedule: vi.fn(),
+        settled: vi.fn(),
+      },
+      syncArea: {
+        get: async () => ({
+          [`dev:${device.id}`]: { n: 1, updatedAt: 1, name: device.name },
+          [`dev:${device.id}:0`]: encoded,
+        }),
+      },
+      createWindow: vi.fn(async () => ({ id: 2 })),
+      restoreSession: vi.fn(async () => 'Restored 1 tab'),
+      keepSession: vi.fn(async () => {}),
+      restoreDiscarded: async () => false,
+    } satisfies SyncCommandDeps;
+    const act = (action: 'open' | 'apply' | 'keep', windowId = 1) =>
+      runSyncCommand(
+        { type: 'syncWorkspace', deviceId: device.id, workspaceId: workspace.id, action, windowId },
+        deps,
+      );
+    return { ...deps, act };
+  }
+
+  it.each([
+    ['open', 2, null],
+    ['apply', 1, 'Added “Display name” to this window'],
+  ] as const)(
+    '%s restores ordinary tabs and groups without a setup',
+    async (action, windowId, notice) => {
+      const t = await synced();
+      expect(await t.act(action)).toBe(notice);
+      expect(t.createWindow).toHaveBeenCalledTimes(action === 'open' ? 1 : 0);
+      expect(t.restoreSession).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ windows: [{ tabs: plain.tabs, groups: plain.groups }] }),
+        'currentWindow',
+        windowId,
+        false,
+        t.pins,
+      );
+      expect(t.pins.layoutOf(windowId).name).toBeNull();
+      expect(t.pins.setups()).toEqual([]);
+    },
+  );
+
+  it('keeps an ordinary-only workspace as a session with its unnamed look', async () => {
+    const t = await synced();
+    expect(await t.act('keep')).toBe('Kept “Display name” in Saved sessions');
+    expect(t.keepSession).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        name: 'Display name',
+        windows: [{ tabs: plain.tabs, groups: plain.groups, look: {} }],
+      }),
+    );
+    expect(t.pins.setups()).toEqual([]);
+  });
+
+  it('refuses an incognito or unknown destination with or without a setup', async () => {
+    for (const look of [{}, { name: 'Styled' }]) {
+      const t = await synced({ ...plain, look });
+      const importSetup = vi.spyOn(t.pins, 'importSetup');
+      expect(await t.act('apply', 3)).toBe(privateRefusal);
+      expect(await t.act('apply', 999)).toBe(privateRefusal);
+      expect(importSetup).not.toHaveBeenCalled();
+      expect(t.pins.layoutOf(3).name).toBeNull();
+      expect(t.pins.setups()).toEqual([]);
+      expect(t.restoreSession).not.toHaveBeenCalled();
+      expect(t.keepSession).not.toHaveBeenCalled();
+    }
+  });
+
+  it('opens a legacy workspace using its v1 display name as the window name', async () => {
+    const t = await synced({ tabs: plain.tabs, groups: plain.groups }, 1);
+    expect(await t.act('open')).toBeNull();
+    expect(t.pins.layoutOf(2).name).toBe('Display name');
+    expect(t.restoreSession).toHaveBeenCalledOnce();
+  });
+
+  it('opens, applies and keeps a styled workspace with pins and ordinary tabs', async () => {
+    const look = {
+      name: 'Research',
+      themeId: 'nord',
+      icon: 'code',
+      density: 'compact',
+      accent: 'blue',
+    } as const;
+    const t = await synced({
+      ...plain,
+      look,
+      tabs: [
+        { url: 'https://pinned.test/', title: 'Pinned', pinned: true, group: null },
+        ...plain.tabs,
+      ],
+      layout: { essentials: [0], pinned: [] },
+    });
+    expect(await t.act('open')).toBeNull();
+    expect(t.pins.layoutOf(2)).toMatchObject({
+      ...look,
+      essentials: [{ homeUrl: 'https://pinned.test/' }],
+    });
+    expect(await t.act('apply')).toBe('Added “Display name” to this window');
+    expect(t.pins.layoutOf(1)).toMatchObject({
+      ...look,
+      essentials: [{ homeUrl: 'https://pinned.test/' }],
+    });
+    expect(t.restoreSession).toHaveBeenCalledTimes(2);
+    expect(await t.act('keep')).toBe('Kept “Display name” in Window setups and Saved sessions');
+    expect(t.pins.setups()).toEqual([expect.objectContaining({ name: 'Research', itemCount: 1 })]);
+    expect(t.keepSession).toHaveBeenCalledOnce();
+  });
+
+  it('refuses an empty workspace or one with no importable pins and no ordinary tabs', async () => {
+    const empty = await synced({ ...plain, tabs: [] });
+    const noImportablePins = await synced({
+      ...plain,
+      tabs: [{ url: 'https://pinned.test/', title: 'Pinned', pinned: true, group: null }],
+    });
+    for (const action of ['open', 'apply', 'keep'] as const) {
+      expect(await empty.act(action)).toBe('That device no longer shares it');
+      expect(await noImportablePins.act(action)).toBe(
+        '“Display name” has nothing that can be opened here',
+      );
+    }
+    for (const t of [empty, noImportablePins]) {
+      expect(t.createWindow).not.toHaveBeenCalled();
+      expect(t.keepSession).not.toHaveBeenCalled();
+      expect(t.restoreSession).not.toHaveBeenCalled();
+      expect(t.pins.setups()).toEqual([]);
+    }
+  });
 });
 
 describe('PinManager loading', () => {
@@ -692,6 +865,32 @@ describe('PinManager restoreLayout', () => {
         .map((i) => i.tabId)
         .sort(),
     ).toEqual([10, 20, 21, 22, 99].sort());
+  });
+
+  it('names an unnamed window from the restored look, never renames a named one', async () => {
+    const t = setup({
+      windows: { 1: [tab(10, { windowId: 1 })], 2: [tab(20, { windowId: 2 })] },
+      local: {
+        [LAYOUTS_KEY]: stored(
+          [layout(2, [], { name: 'Mine' })],
+          [{ windowId: 2, layoutId: ID(2) }],
+        ),
+      },
+      session: { [ALIVE_KEY]: true },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+
+    const look = { name: 'Research', accent: 'green' as const };
+    for (const windowId of [1, 2])
+      await pins.restoreLayout(async (report) =>
+        report({ windowId, essentials: [], pinned: [], look }),
+      );
+    await settle();
+
+    expect(pins.layoutOf(1)).toMatchObject({ name: 'Research', accent: 'green' });
+    expect(pins.layoutOf(2)).toMatchObject({ name: 'Mine', accent: 'green' });
   });
 
   it('stops creating items at MAX_ITEMS; the rest stay plain tabs', async () => {

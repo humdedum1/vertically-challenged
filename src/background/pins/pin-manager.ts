@@ -24,6 +24,8 @@ import {
   parseBackupLayouts,
   parseLayoutStore,
   type WindowLayout,
+  type WindowLook,
+  withLook,
 } from '../../shared/layout';
 import type { SetupSummary, WorkerMessage } from '../../shared/protocol';
 import { isPrivateSession } from '../../shared/relay';
@@ -31,6 +33,7 @@ import { type SyncWorkspace, savedFromLayout } from '../../shared/sync';
 import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
 import type { TabStore } from '../tab-store';
+import { isMissingTabError } from '../tab-tools';
 import { type Match, matchLayouts, pair } from './match';
 import { appendLayout, insertItems, removeItem } from './ops';
 import { type ReconcileResult, reconcile } from './reconcile';
@@ -63,6 +66,8 @@ export interface RestoredLayout {
   windowId: number;
   essentials: RestoredItem[];
   pinned: RestoredNode[];
+  /** The saved window's name and appearance; applied only where the window has none. */
+  look?: WindowLook;
 }
 
 export interface PinManagerDeps {
@@ -85,8 +90,10 @@ export interface PinManagerDeps {
   };
   /** Chromium has no window session values. The panel can restore a selected session ID. */
   recentlyClosed?: () => Promise<Browser.sessions.Session[]>;
+  liveWindows?: () => Promise<readonly ClosePeer[]>;
   broadcast: (windowId: number | null, msg: WorkerMessage) => void;
   notice: (windowId: number, text: string) => void;
+  closingWindow?: (tabId: number, windowId: number) => Promise<boolean>;
   /** Clock for the late-restore grace period; Date.now unless a test injects one. */
   now?: () => number;
   /** A normal (non-incognito) layout or setup changed; sync publishes from these. */
@@ -133,9 +140,34 @@ export const LATE_RESTORE_MS = 60_000;
 const LATE_SETTLE_MS = 1500;
 const LATE_SETTLE_MAX_MS = 6000;
 
+interface CloseEvidence {
+  contents: string;
+  owners: (string | null)[];
+}
+
 interface ClosedWindow {
   windowId: number;
   sessionId?: string;
+  evidence?: CloseEvidence;
+}
+
+type CloseSnapshot = (windowId: number) => readonly TabInfo[] | null | undefined;
+type CloseTab = Pick<Browser.tabs.Tab, 'url' | 'pinned' | 'incognito'>;
+type ClosePeer = Pick<Browser.windows.Window, 'id' | 'incognito'> & {
+  tabs?: readonly CloseTab[];
+};
+
+function readCloseEvidence(raw: unknown): CloseEvidence | undefined {
+  if (!raw || typeof raw !== 'object') return;
+  const { contents, owners } = raw as Partial<CloseEvidence>;
+  if (
+    typeof contents === 'string' &&
+    contents.length <= 32_768 &&
+    Array.isArray(owners) &&
+    owners.length <= MAX_ITEMS &&
+    owners.every((id) => id === null || typeof id === 'string')
+  )
+    return { contents, owners };
 }
 
 function windowIdentity(windowId: number, layoutId: string): string {
@@ -143,12 +175,41 @@ function windowIdentity(windowId: number, layoutId: string): string {
 }
 
 /** Exact ordered contents, including ordinary tabs and duplicate URLs. */
-function windowContents(tabs: readonly { url?: string; pinned: boolean; incognito: boolean }[]) {
-  if (!tabs.length || tabs.length > MAX_ITEMS || tabs.some((t) => !t.url || t.incognito))
+function windowContents(tabs: readonly CloseTab[]) {
+  if (
+    !tabs.length ||
+    tabs.length > MAX_ITEMS ||
+    tabs.some((t) => !t.url || t.incognito !== false || typeof t.pinned !== 'boolean')
+  )
     return null;
   const contents = JSON.stringify(tabs.map((t) => [t.url, t.pinned]));
   // shortcut: bound evidence size in session storage, use a hash if larger windows need attribution.
   return contents.length <= 32_768 ? contents : null;
+}
+
+/** Missing URLs only veto when the rest of the peer could still match. */
+function couldMatch(tabs: readonly CloseTab[] | null | undefined, target: readonly CloseTab[]) {
+  return (
+    !tabs ||
+    (tabs.length === target.length &&
+      target.every((t, i) => {
+        const peer = tabs[i];
+        return (
+          peer?.incognito === false && peer.pinned === t.pinned && (!peer.url || peer.url === t.url)
+        );
+      }))
+  );
+}
+
+/** The browser's tab position carries the exact source item's ownership. */
+function captureClose(layout: WindowLayout, tabs: readonly TabInfo[]): CloseEvidence | null {
+  const contents = windowContents(tabs);
+  if (!contents || new Set(tabs.map((t) => t.id)).size !== tabs.length) return null;
+  const byTab = new Map<number, string | null>();
+  for (const { id, tabId } of flattenItems(layout)) {
+    if (tabId !== null) byTab.set(tabId, byTab.has(tabId) ? null : id);
+  }
+  return { contents, owners: tabs.map((t) => (t.pinned ? (byTab.get(t.id) ?? null) : null)) };
 }
 
 function closedSessionWindows(sessions: readonly Browser.sessions.Session[]) {
@@ -169,6 +230,15 @@ interface Settled {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface ClosingPin {
+  windowId: number;
+  layoutId: string;
+  itemId: string;
+  incognito: boolean;
+  removed: boolean;
+  done: Promise<void>;
+}
+
 export class PinManager {
   /** Storage read and restart matching done; every other operation queues behind it. */
   readonly loaded: Promise<void>;
@@ -177,6 +247,8 @@ export class PinManager {
   private readonly bindings = new Map<number, string>();
   /** Window ids are never reused, so a late flush for a closed window must not revive it. */
   private readonly closed = new Set<number>();
+  private readonly closingPins = new Map<number, ClosingPin>();
+  private readonly deferredWindowRemovals = new Map<number, () => Promise<void>>();
   /** Batches of our own Chrome moves per window that haven't been observed yet. */
   private readonly inFlight = new Map<number, number>();
   private settled: Settled[] = [];
@@ -209,7 +281,8 @@ export class PinManager {
   private readonly recentlyClosed = new Map<string, ClosedWindow>();
   private readonly reopened = new Map<number, number>();
   private readonly reopenTimers = new Map<number, ReturnType<typeof setTimeout>>();
-  private readonly closeContents = new Map<number, { layoutId: string; contents: string }>();
+  private readonly closeContents = new Map<number, CloseEvidence & { layoutId: string }>();
+  private readonly closingTabs = new Map<number, readonly TabInfo[] | null>();
   private readonly stamped = new Map<number, string>();
   private seenSessions: Set<string> | null = null;
   /** Set when the stored layouts couldn't be read: writing would replace them. */
@@ -812,48 +885,69 @@ export class PinManager {
     });
   }
 
-  /** Freeze the last complete layout before shutdown's tab-removal events are flushed. */
-  onWindowClosing(windowId: number): void {
-    this.closed.add(windowId);
+  isWindowClosing(windowId: number): boolean {
+    return this.closed.has(windowId);
   }
 
-  onWindowRemoved(windowId: number): void {
+  /** Freeze close evidence before shutdown's tab-removal events change the store. */
+  onWindowClosing(windowId: number, snapshot?: CloseSnapshot): void {
+    if (this.closed.has(windowId)) return;
     this.closed.add(windowId);
+    if (!this.deps.recentlyClosed || this.incognitoOf(windowId) === true) return;
+    const tabs = snapshot?.(windowId);
+    if (tabs !== undefined) this.closingTabs.set(windowId, tabs);
+  }
+
+  onWindowRemoved(windowId: number, snapshot?: CloseSnapshot): void {
+    this.onWindowClosing(windowId, snapshot);
     const closeSecond = Math.floor(this.now() / 1_000);
-    // In Chromium the browser publishes the closed session before onRemoved. Take
-    // the snapshot here so a later restore or close cannot change our evidence.
-    const entries = this.deps.recentlyClosed?.().catch(() => null);
-    void this.exclusive(async () => {
-      const layoutId = this.bindings.get(windowId);
-      const contents = this.closeContents.get(windowId);
+    // Take the browser's evidence at removal, before another close or restore can change it.
+    const entries =
+      this.incognitoOf(windowId) === true
+        ? undefined
+        : this.deps.recentlyClosed?.().catch(() => null);
+    // The panel census and tab store can lag independently, especially on worker wake.
+    const peers = entries ? this.deps.liveWindows?.().catch(() => null) : undefined;
+    const finish = async () => {
+      const layout = this.boundLayout(windowId);
+      const frozen = this.closingTabs.get(windowId);
+      const cached = this.closeContents.get(windowId);
+      let evidence: CloseEvidence | null = null;
+      if (layout && !layout.incognito && !isEmptyLayout(layout)) {
+        if (frozen) evidence = captureClose(layout, frozen);
+        else if (frozen === undefined && cached?.layoutId === layout.id) evidence = cached;
+      }
       this.unbind(windowId, true);
       this.closeContents.delete(windowId);
+      this.closingTabs.delete(windowId);
       this.stamped.delete(windowId);
       clearTimeout(this.reopenTimers.get(windowId));
       this.reopenTimers.delete(windowId);
       const hadReopened = this.reopened.delete(windowId);
-      if (layoutId !== undefined && this.lateCandidates.delete(layoutId)) this.lateDirty = true;
+      if (layout && this.lateCandidates.delete(layout.id)) this.lateDirty = true;
       const sessions = await entries;
+      const live = await peers;
       const closed = sessions ? closedSessionWindows(sessions) : [];
-      const matches = contents
-        ? closed.filter((w) => windowContents(w.tabs) === contents.contents)
+      const matches = evidence
+        ? closed.filter((w) => windowContents(w.tabs) === evidence.contents)
         : [];
       const unseen = closed.filter((w) => this.seenSessions?.has(w.sessionId) === false);
+      const match = matches.length === 1 ? matches[0] : undefined;
       const shared =
-        contents &&
-        ([...this.closeContents.values()].some((other) => other.contents === contents.contents) ||
-          this.deps
-            .windows()
-            .some(
-              (w) =>
-                w.id !== windowId &&
-                !w.incognito &&
-                windowContents(this.deps.store.snapshot(w.id).tabs) === contents.contents,
-            ));
-      const match = matches.length === 1 && !shared ? matches[0] : undefined;
+        match &&
+        evidence &&
+        (!live ||
+          live.some((w) => w.id !== windowId && !w.incognito && couldMatch(w.tabs, match.tabs)) ||
+          [...this.closingTabs.values()].some((tabs) => couldMatch(tabs, match.tabs)) ||
+          [...this.closeContents].some(
+            ([id, cached]) =>
+              this.closed.has(id) &&
+              !this.closingTabs.has(id) &&
+              cached.contents === evidence.contents,
+          ));
       const sessionId =
         match &&
-        contents?.layoutId === layoutId &&
+        !shared &&
         unseen.length === 1 &&
         unseen[0] === match &&
         Math.abs(match.lastModified - closeSecond) <= 1
@@ -861,15 +955,22 @@ export class PinManager {
           : undefined;
       if (entries) this.seenSessions = sessions ? new Set(closed.map((w) => w.sessionId)) : null;
       this.pruneClosed(this.seenSessions ?? undefined);
-      if (
-        layoutId !== undefined &&
-        this.setupLayout(layoutId) &&
-        (this.deps.windowIdentity || sessionId !== undefined)
-      ) {
-        this.recentlyClosed.set(layoutId, { windowId, sessionId });
+      if (layout && this.setupLayout(layout.id)) {
+        if (this.deps.windowIdentity) this.recentlyClosed.set(layout.id, { windowId });
+        else if (sessionId && evidence)
+          this.recentlyClosed.set(layout.id, {
+            windowId,
+            sessionId,
+            evidence: { contents: evidence.contents, owners: evidence.owners },
+          });
       }
       if (entries || this.deps.windowIdentity || hadReopened) this.markDirty(true);
       this.publishSetups();
+    };
+    void this.exclusive(() => {
+      // Settle the requested pin before recording the layout as recently closed.
+      if (!this.hasClosingPin(windowId)) return finish();
+      this.deferredWindowRemovals.set(windowId, finish);
     });
   }
 
@@ -880,28 +981,52 @@ export class PinManager {
   ): Promise<Browser.sessions.Session> {
     // Browser window/tab events queue their flushes behind the API result.
     return this.exclusive(async () => {
-      const entries = await this.deps.recentlyClosed?.();
-      const listed = new Set(closedSessionWindows(entries ?? []).map((w) => w.sessionId));
+      const entries = closedSessionWindows((await this.deps.recentlyClosed?.()) ?? []);
+      const listed = new Set(entries.map((w) => w.sessionId));
       this.pruneClosed(listed);
       if (!listed.has(sessionId)) throw new Error('That window is no longer in Recently closed.');
 
-      const restored = await restore();
       const candidates = [...this.recentlyClosed].filter(([, c]) => c.sessionId === sessionId);
+      const [candidate] = candidates;
+      const evidence = candidate?.[1].evidence;
+      const matches = evidence
+        ? entries.filter((w) => windowContents(w.tabs) === evidence.contents)
+        : [];
+      const exact = matches.length === 1 && matches[0]?.sessionId === sessionId;
+      const restored = await restore();
       // A successful browser restore consumes the entry even if its result cannot be bound.
       for (const [layoutId] of candidates) this.recentlyClosed.delete(layoutId);
       if (candidates.length) this.markDirty(true);
-      const [candidate] = candidates;
       const w = restored.window;
       if (
         candidates.length !== 1 ||
         !candidate ||
+        !evidence ||
+        !exact ||
         w?.id === undefined ||
+        w.incognito !== false ||
         isPrivateSession(restored) ||
-        (w.type !== undefined && w.type !== 'normal')
+        (w.type !== undefined && w.type !== 'normal') ||
+        !w.tabs ||
+        windowContents(w.tabs) !== evidence.contents ||
+        w.tabs.length !== evidence.owners.length
       )
         return restored;
+      const ids = w.tabs.map((t) => t.id);
+      if (
+        new Set(ids).size !== ids.length ||
+        w.tabs.some((t) => t.id === undefined || t.id < 0 || t.windowId !== w.id)
+      )
+        return restored;
+      const owners = evidence.owners.filter((id) => id !== null);
+      if (new Set(owners).size !== owners.length) return restored;
+      const bind = new Map<string, number>();
+      for (const [i, tab] of w.tabs.entries()) {
+        const owner = evidence.owners[i];
+        if (owner && tab.pinned && tab.id !== undefined) bind.set(owner, tab.id);
+      }
       const [layoutId, { windowId: source }] = candidate;
-      if (this.bindReopened(w.id, source, layoutId, w.tabs ?? [])) {
+      if (this.bindReopened(w.id, source, layoutId, w.tabs, bind)) {
         this.publish(new Set([w.id]));
         this.publishSetups();
       }
@@ -935,6 +1060,7 @@ export class PinManager {
     source: number,
     layoutId: string,
     tabs: readonly { id?: number; url?: string; title?: string; pinned: boolean }[],
+    bind?: Map<string, number>,
   ): boolean {
     const layout = this.setupLayout(layoutId);
     const current = this.boundLayout(windowId);
@@ -956,22 +1082,19 @@ export class PinManager {
     this.recentlyClosed.delete(layoutId);
     this.bindMatch(
       windowId,
-      { layoutId: layout.id, bind: pair(flattenItems(layout), pinned) },
+      { layoutId: layout.id, bind: bind ?? pair(flattenItems(layout), pinned) },
       this.now() + LATE_RESTORE_MS,
     );
     return true;
   }
 
   private trackReopenWindow(windowId: number): void {
+    if (this.closed.has(windowId)) return;
     const l = this.boundLayout(windowId);
-    if (
-      !l ||
-      l.incognito ||
-      isEmptyLayout(l) ||
-      this.closed.has(windowId) ||
-      this.incognitoOf(windowId) !== false
-    )
+    if (!l || l.incognito || isEmptyLayout(l) || this.incognitoOf(windowId) !== false) {
+      if (this.closeContents.delete(windowId)) this.markDirty(true);
       return;
+    }
     const api = this.deps.windowIdentity;
     if (api) {
       const tag = windowIdentity(windowId, l.id);
@@ -982,12 +1105,17 @@ export class PinManager {
       });
     }
     if (!this.deps.recentlyClosed) return;
-    const contents = windowContents(this.deps.store.snapshot(windowId).tabs);
+    const evidence = captureClose(l, this.deps.store.snapshot(windowId).tabs);
     const old = this.closeContents.get(windowId);
-    if (contents && (old?.contents !== contents || old.layoutId !== l.id)) {
-      this.closeContents.set(windowId, { layoutId: l.id, contents });
+    if (
+      evidence &&
+      (old?.contents !== evidence.contents ||
+        old.layoutId !== l.id ||
+        old.owners.some((id, i) => id !== evidence.owners[i]))
+    ) {
+      this.closeContents.set(windowId, { layoutId: l.id, ...evidence });
       this.markDirty(true);
-    } else if (!contents && this.closeContents.delete(windowId)) {
+    } else if (!evidence && this.closeContents.delete(windowId)) {
       this.markDirty(true);
     }
   }
@@ -1011,38 +1139,45 @@ export class PinManager {
   private resumeClosed(raw: unknown): void {
     if (!raw || typeof raw !== 'object') return;
     const { v, candidates, contents, reopened, seen } = raw as Record<string, unknown>;
-    if (v !== 1 && v !== 2) return;
-    if (v === 1) this.markDirty(true);
+    if (v !== 1 && v !== 2 && v !== 3) return;
+    if (v !== 3) this.markDirty(true);
     if (Array.isArray(seen))
       this.seenSessions = new Set(seen.filter((id) => typeof id === 'string'));
-    if (Array.isArray(contents)) {
+    if (v === 3 && Array.isArray(contents)) {
       for (const record of contents) {
         if (!record || typeof record !== 'object') continue;
-        const { windowId, layoutId, contents } = record;
+        const { windowId, layoutId } = record;
+        const evidence = readCloseEvidence(record);
         if (
           typeof windowId === 'number' &&
           typeof layoutId === 'string' &&
-          typeof contents === 'string' &&
+          evidence &&
           this.boundLayout(windowId)?.incognito === false &&
           this.bindings.get(windowId) === layoutId
         )
-          this.closeContents.set(windowId, { layoutId, contents });
+          this.closeContents.set(windowId, { layoutId, ...evidence });
       }
     }
     if (Array.isArray(candidates)) {
       for (const record of candidates) {
         if (!record || typeof record !== 'object') continue;
         const { windowId, layoutId, until, sessionId } = record;
+        const evidence = v === 3 ? readCloseEvidence(record.evidence) : undefined;
         if (
           typeof windowId === 'number' &&
           typeof layoutId === 'string' &&
-          (v === 2 || (typeof until === 'number' && Number.isFinite(until))) &&
+          (v !== 1 || (typeof until === 'number' && Number.isFinite(until))) &&
           this.setupLayout(layoutId)
         ) {
           if (this.deps.windowIdentity && sessionId === undefined)
             this.recentlyClosed.set(layoutId, { windowId });
-          else if (this.deps.recentlyClosed && typeof sessionId === 'string' && sessionId)
-            this.recentlyClosed.set(layoutId, { windowId, sessionId });
+          else if (
+            this.deps.recentlyClosed &&
+            typeof sessionId === 'string' &&
+            sessionId &&
+            evidence
+          )
+            this.recentlyClosed.set(layoutId, { windowId, sessionId, evidence });
         }
       }
     }
@@ -1059,6 +1194,112 @@ export class PinManager {
         )
           this.reopened.set(windowId, until);
       }
+    }
+  }
+
+  onTabRemoved(tabId: number, windowId: number): void {
+    const pin = this.closingPins.get(tabId);
+    if (!pin) return;
+    pin.removed = true;
+    const layout = this.boundLayout(windowId);
+    if (layout?.incognito === pin.incognito && this.pinIdForTab(windowId, tabId) === pin.itemId) {
+      pin.windowId = windowId;
+      pin.layoutId = layout.id;
+    }
+  }
+
+  pinIdForTab(windowId: number, tabId: number): string | undefined {
+    const layout = this.boundLayout(windowId);
+    return layout && flattenItems(layout).find((item) => item.tabId === tabId)?.id;
+  }
+
+  private hasClosingPin(windowId: number): boolean {
+    for (const [tabId, pin] of this.closingPins) {
+      if (pin.windowId === windowId || this.pinIdForTab(windowId, tabId) === pin.itemId)
+        return true;
+    }
+    return false;
+  }
+
+  /** Firefox can fulfill tabs.remove() after Stay. Use evidence from this request only. */
+  async closePin(
+    tabId: number,
+    windowId: number,
+    incognito: boolean,
+    itemId?: string,
+  ): Promise<void> {
+    const attempt = await this.exclusive(() => {
+      const active = this.closingPins.get(tabId);
+      if (active) return { done: active.done };
+      if (!itemId || this.closed.has(windowId)) return null;
+      const layoutId = [...this.bindings.values()].find((id) => {
+        const l = this.layouts.get(id);
+        if (!l || l.incognito !== incognito) return false;
+        const item = findNode(l, itemId)?.node;
+        return item?.kind === 'item' && item.tabId === tabId;
+      });
+      if (!layoutId) return null;
+      const pin: ClosingPin = {
+        windowId,
+        layoutId,
+        itemId,
+        incognito,
+        removed: false,
+        done: Promise.resolve().then(() => this.closeFirefoxTab(tabId, pin)),
+      };
+      this.closingPins.set(tabId, pin);
+      return { done: pin.done };
+    });
+    // The selected tab can outlive its saved row while an unpin is queued or a prompt is open.
+    return attempt ? attempt.done : this.closeFirefoxTab(tabId);
+  }
+
+  private async closeFirefoxTab(tabId: number, pin?: ClosingPin): Promise<void> {
+    let confirmed = false;
+    try {
+      const native = this.deps.tabsApi.remove([tabId]);
+      // Last-tab window removal can be reported after native fulfillment. Probe alongside it.
+      const windowId = pin?.windowId;
+      const windowClosed =
+        windowId !== undefined &&
+        this.deps.store
+          .order(windowId)
+          .every((id) => id === tabId || this.pending.get(id)?.windowId === null)
+          ? this.deps.closingWindow?.(tabId, windowId)
+          : undefined;
+      await native;
+      confirmed = pin?.removed === true || (await windowClosed) === true;
+    } catch (err) {
+      if (!isMissingTabError(err)) throw err;
+    } finally {
+      if (pin) {
+        await this.exclusive(async () => {
+          if (confirmed) this.forgetClosedPin(tabId, pin);
+          this.closingPins.delete(tabId);
+          for (const [windowId, finish] of this.deferredWindowRemovals) {
+            if (this.hasClosingPin(windowId)) continue;
+            this.deferredWindowRemovals.delete(windowId);
+            await finish();
+          }
+        });
+      }
+    }
+  }
+
+  private forgetClosedPin(tabId: number, pin: ClosingPin): void {
+    for (const [windowId, layoutId] of this.bindings) {
+      const layout = this.layouts.get(layoutId);
+      const item = layout && findNode(layout, pin.itemId)?.node;
+      if (!layout || layout.incognito !== pin.incognito || item?.kind !== 'item') continue;
+      if (item.tabId !== tabId && !(item.tabId === null && layoutId === pin.layoutId)) continue;
+      if (this.closed.has(windowId)) {
+        this.layouts.set(layoutId, removeItem(layout, pin.itemId));
+        this.markDirty(layout.incognito);
+      } else {
+        if (item.tabId === tabId) this.expectGone([tabId]);
+        this.edit(windowId, (l) => removeItem(l, pin.itemId));
+      }
+      return;
     }
   }
 
@@ -1184,12 +1425,16 @@ export class PinManager {
     };
     const essentials = r.essentials.map(bind).filter((i): i is PinItem => i !== null);
     const pinned = walk(r.pinned);
-    if (!essentials.length && !pinned.length) return;
-    this.edit(r.windowId, (l) => ({
-      ...l,
-      essentials: [...l.essentials, ...essentials],
-      pinned: [...l.pinned, ...pinned],
-    }));
+    if (!essentials.length && !pinned.length && !r.look) return;
+    this.edit(r.windowId, (l) => {
+      const next = withLook(l, r.look);
+      if (!essentials.length && !pinned.length) return next;
+      return {
+        ...next,
+        essentials: [...l.essentials, ...essentials],
+        pinned: [...l.pinned, ...pinned],
+      };
+    });
   }
 
   /**
@@ -1487,7 +1732,7 @@ export class PinManager {
     const reopenUntil = this.reopened.get(windowId) ?? 0;
     const reopening = reopenUntil > this.now();
     const deferBlank = reopening && this.deps.windowIdentity !== undefined;
-    if (reopening) late = this.pairDormant(windowId, tabs, deferBlank) || late;
+    if (deferBlank) late = this.pairDormant(windowId, tabs, true) || late;
     // A window without pinned tabs needs no layout until a panel asks for one.
     if (!this.bindings.has(windowId) && !tabs.some((t) => t.pinned)) return null;
     let layout = this.layoutOf(windowId);
@@ -1786,7 +2031,7 @@ export class PinManager {
     this.lateDirty = false;
     const data = { local: this.storeFor(false), session: this.storeFor(true) };
     const closed = {
-      v: 2,
+      v: 3,
       candidates: [...this.recentlyClosed].map(([layoutId, c]) => ({ layoutId, ...c })),
       // Bound session storage usage even when a profile has hundreds of open windows.
       contents: [...this.closeContents].slice(-MAX_SETUPS).map(([windowId, c]) => ({

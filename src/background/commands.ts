@@ -1,4 +1,4 @@
-import { browser } from 'wxt/browser';
+import { type Browser, browser } from 'wxt/browser';
 import { EXTENSION_SCHEME } from '../shared/browser-urls';
 import type { MoveTarget, PanelMessage, PinMessage } from '../shared/protocol';
 import { saveSummary } from '../shared/sessions';
@@ -7,7 +7,7 @@ import { planGroupMove, planMoves } from './move-plan';
 import type { SessionLayouts } from './sessions';
 import { deleteSession, renameSession, restoreSession, saveSession } from './sessions';
 import { deleteSnoozed, snoozeTabs, wakeNow } from './snooze';
-import { duplicateTabIds, sortMoves } from './tab-tools';
+import { duplicateTabIds, isMissingTabError, sortMoves } from './tab-tools';
 
 export interface CommandDeps {
   /** Store contents for windows, in strip order. */
@@ -310,19 +310,54 @@ export async function runCommand(
 }
 
 /** Choose a loaded survivor before Chrome can activate an unloaded neighbour. */
-async function closeTabs(tabIds: number[]): Promise<void> {
+export async function closeTabs(
+  tabIds: number[],
+  selection?: { incognito: boolean; remove(tab: Browser.tabs.Tab): Promise<void> },
+): Promise<void> {
   const closing = new Set(tabIds);
-  const tabs = await Promise.all(tabIds.map((id) => browser.tabs.get(id)));
-  for (const windowId of new Set(tabs.map((t) => t.windowId))) {
-    const windowTabs = await browser.tabs.query({ windowId });
-    if (!windowTabs.some((t) => t.active && t.id !== undefined && closing.has(t.id))) continue;
-    const next = windowTabs
+  const getSelectedTab = (id: number) =>
+    browser.tabs.get(id).catch((err: unknown) => {
+      if (isMissingTabError(err)) return null;
+      throw err;
+    });
+  const focusSurvivor = async (windowId: number) => {
+    const windowTabs = await browser.tabs.query({ windowId }).catch((err: unknown) => {
+      if (selection && err instanceof Error && err.message === `Invalid window ID: ${windowId}`)
+        return [];
+      throw err;
+    });
+    if (!windowTabs.some((t) => t.active && t.id !== undefined && closing.has(t.id))) return;
+    const survivors = windowTabs
       .filter(
         (t) => t.id !== undefined && !closing.has(t.id) && !t.discarded && t.status !== 'unloaded',
       )
-      .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0];
-    if (next?.id !== undefined) await browser.tabs.update(next.id, { active: true });
+      .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0));
+    for (const next of survivors) {
+      if (next.id === undefined) continue;
+      try {
+        await browser.tabs.update(next.id, { active: true });
+        return;
+      } catch (err) {
+        if (!selection || !isMissingTabError(err)) throw err;
+      }
+    }
+  };
+  if (selection) {
+    const tabs = await Promise.all([...closing].map(getSelectedTab));
+    if (tabs.some((tab) => tab && tab.incognito !== selection.incognito)) {
+      throw new Error("Can't close a selection across normal and incognito windows");
+    }
+    // A separate remove call per tab keeps a later prompt from obscuring an earlier Stay.
+    for (const id of closing) {
+      const tab = await getSelectedTab(id);
+      if (!tab || tab.incognito !== selection.incognito) continue;
+      if (tab.active) await focusSurvivor(tab.windowId);
+      await selection.remove(tab);
+    }
+    return;
   }
+  const tabs = await Promise.all(tabIds.map((id) => browser.tabs.get(id)));
+  for (const windowId of new Set(tabs.map((t) => t.windowId))) await focusSurvivor(windowId);
   await browser.tabs.remove(tabIds);
 }
 

@@ -185,6 +185,8 @@ export function startBackground(): void {
   };
   const store = new TabStore();
   let pending = new ChangeSet();
+  let applying: ChangeSet | null = null;
+  const closeSnapshot = (id: number) => store.closeSnapshot(id, applying, pending);
   /**
    * Open panels: the window each one lives in, and whether that window is incognito. A
    * panel sees every window of its own kind; a panel whose kind isn't
@@ -285,6 +287,7 @@ export function startBackground(): void {
     const changes = pending;
     pending = new ChangeSet();
     if (changes.isEmpty) return;
+    applying = changes;
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
@@ -296,10 +299,15 @@ export function startBackground(): void {
       ]);
     } finally {
       querying = new Set();
+      applying = null;
+    }
+    for (const id of resynced.keys()) {
+      if (pins.isWindowClosing(id)) resynced.set(id, []);
     }
     const patches = store.apply(changes, resynced, groups);
     for (const patch of patches) {
-      broadcast(patch.windowId, { type: 'patch', patch });
+      if (!pins.isWindowClosing(patch.windowId))
+        broadcast(patch.windowId, { type: 'patch', patch });
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
     await pins.afterFlush(patches.map((p) => p.windowId));
@@ -414,6 +422,9 @@ export function startBackground(): void {
   // Tab rules (Settings): kept in memory, refreshed from the settings below.
   let tabRules: TabRule[] = [];
   browser.tabs.onUpdated.addListener((_id, changeInfo, tab) => {
+    const unlinked = !import.meta.env.FIREFOX && changeInfo.groupId === -1;
+    // Chromium can unlink pins and groups from already detached tabs during removal.
+    if (tab.index < 0 && (changeInfo.pinned === false || unlinked)) return;
     if (changeInfo.url && tabRules.length)
       void applyTabRule(tab, tabRules).catch((err: unknown) =>
         console.debug('[vc] tab rule failed', err),
@@ -421,14 +432,25 @@ export function startBackground(): void {
     const info = toTabInfo(tab);
     if (!info) return;
     if (changeInfo.favIconUrl) noteIcons([info]);
+    // A group unlink can wake the worker before the closing window's tabs are read.
+    if (unlinked && changeInfo.pinned === undefined && !changeInfo.url && querying === 'all') {
+      void ready.then(() => {
+        if (store.get(info.id)?.windowId === info.windowId && !pins.isWindowClosing(info.windowId))
+          markResync(info.windowId);
+      });
+      return;
+    }
     pending.upserts.set(info.id, info);
-    // Pinning reorders the tab strip; group changes may too.
-    if (changeInfo.pinned !== undefined || changeInfo.groupId !== undefined)
-      pending.resync.add(info.windowId);
+    // Older Chromium also reports teardown unlinks at the tab's original index.
+    const groupMayMove =
+      changeInfo.groupId !== undefined &&
+      (!unlinked || store.order(info.windowId)[tab.index] !== info.id);
+    if (changeInfo.pinned !== undefined || groupMayMove) pending.resync.add(info.windowId);
     batcher.schedule();
   });
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
-    if (isWindowClosing) pins.onWindowClosing(windowId);
+    pins.onTabRemoved(tabId, windowId);
+    if (isWindowClosing) pins.onWindowClosing(windowId, closeSnapshot);
     suspender.onRemoved(tabId);
     void detachedReady.then(async () => {
       if (detachedTabs.delete(tabId)) await saveDetached();
@@ -563,14 +585,28 @@ export function startBackground(): void {
               firefoxSessions.setWindowValue(id, windowIdentityKey, value),
           },
         }
-      : { recentlyClosed: () => browser.sessions.getRecentlyClosed() }),
+      : {
+          recentlyClosed: () => browser.sessions.getRecentlyClosed(),
+          liveWindows: () => browser.windows.getAll({ populate: true, windowTypes: ['normal'] }),
+        }),
     broadcast,
     notice: noticeTo,
+    closingWindow: async (tabId, windowId) => {
+      const [tab, closed] = await Promise.all([
+        browser.tabs.get(tabId).catch(() => null),
+        browser.windows.get(windowId).then(
+          () => false,
+          (err: unknown) =>
+            err instanceof Error && err.message === `Invalid window ID: ${windowId}`,
+        ),
+      ]);
+      return closed && tab?.id === tabId && tab.windowId === windowId;
+    },
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
     onChange: () => publisher.schedule(),
   });
   browser.windows.onRemoved.addListener((id) => {
-    pins.onWindowRemoved(id);
+    pins.onWindowRemoved(id, closeSnapshot);
     display.windowRemoved(id);
   });
   browser.windows.onFocusChanged.addListener((id) => pins.onWindowFocused(id));
@@ -924,7 +960,7 @@ export function startBackground(): void {
       }
       try {
         const text = isPinMessage(msg)
-          ? await runPinCommand(msg, pins, deps)
+          ? await runPinCommand(msg, pins, deps, kind)
           : isSyncMessage(msg)
             ? await runSyncCommand(msg, syncDeps)
             : await runCommand(msg, deps);

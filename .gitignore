@@ -12,9 +12,13 @@ web-ext.config.ts
 .superpowers/
 bench/.out/
 
-# Local Claude Code skills and settings, never published (shared project settings stay tracked)
+# Local Claude Code skills and settings, with exceptions for shared settings and project aliases
 .claude/*
 !.claude/settings.json
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/dod
+!.claude/skills/impeccable
 
 # Local working notes and scratch output, kept off GitHub
 docs/superpowers/
@@ -24,6 +28,30 @@ docs/security-review-*.md
 docs/store-listing.md
 output/
 
-# Local skills installer state
-.agents/
+# Local skills installer state, with exceptions for project skills
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/dod/
+!.agents/skills/impeccable/
+.agents/skills/impeccable/scripts/bin/
 skills-lock.json
+
+# Local Impeccable state; shared config stays visible
+.impeccable/config.local.json
+.impeccable/live/server.json
+.impeccable/live/roots.json
+.impeccable/live/app-root.json
+.impeccable/live/inject-journal.json
+.impeccable/live/sessions/
+.impeccable/live/previews/
+.impeccable/live/annotations/
+.impeccable/live/artifacts/
+.impeccable/live/accept-receipts/
+.impeccable/live/locks/
+.impeccable/live/cache/
+.impeccable/live/manual-edit-apply-transaction.json
+.impeccable/live/manual-edit-events.jsonl
+.impeccable/live/manual-edit-evidence/
+.impeccable/live/pending-manual-edits.json
+.impeccable/live/deferred-svelte-component-accepts.json

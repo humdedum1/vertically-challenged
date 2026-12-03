@@ -1,5 +1,8 @@
 {
   "enabledPlugins": {
     "rust-analyzer-lsp@claude-plugins-official": false
+  },
+  "skillOverrides": {
+    "impeccable": "on"
   }
 }

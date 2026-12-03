@@ -149,6 +149,36 @@ export class TabStore {
     return { tabs, order: [...order], groups: [...(this.groupsByWindow.get(windowId) ?? [])] };
   }
 
+  /** Overlay observed updates only while the stored membership and order are still reliable. */
+  closeSnapshot(windowId: number, ...batches: (ChangeSet | null)[]): TabInfo[] | null | undefined {
+    const { tabs, order } = this.snapshot(windowId);
+    if (tabs.length !== order.length || tabs.some((t) => t.windowId !== windowId)) return null;
+    const ids = new Set(order);
+    for (const changes of batches) {
+      if (!changes) continue;
+      if (
+        changes.resync.has(windowId) ||
+        changes.unlogged.has(windowId) ||
+        changes.ops.some((op) => op.windowId === windowId) ||
+        order.some((id) => changes.removed.has(id)) ||
+        [...changes.upserts.values()].some((t) => t.windowId === windowId && !ids.has(t.id))
+      )
+        return null;
+      for (const [index, tab] of tabs.entries()) {
+        const observed = changes.upserts.get(tab.id);
+        if (!observed) continue;
+        if (
+          observed.windowId !== windowId ||
+          observed.incognito !== tab.incognito ||
+          observed.pinned !== tab.pinned
+        )
+          return null;
+        tabs[index] = observed;
+      }
+    }
+    return tabs.length ? tabs : undefined;
+  }
+
   /** Live tab order of a window (a copy), for resolving move targets. */
   order(windowId: number): number[] {
     return [...(this.orders.get(windowId) ?? [])];

@@ -2,7 +2,8 @@
 
 import fs from 'node:fs/promises';
 import http from 'node:http';
-import { gunzipSync } from 'node:zlib';
+import { isDeepStrictEqual } from 'node:util';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { check, extensionDir, finish, launch, waitUntil } from './harness.mjs';
 
 const srv = http.createServer((_req, res) => {
@@ -133,7 +134,7 @@ try {
   const download = await waiting;
   // A full backup is gzipped JSON (no passphrase here); its settings/themes/layouts sit under `backup`.
   const full = JSON.parse(gunzipSync(await fs.readFile(await download.path())).toString('utf8'));
-  check(full.format === 'vc-full-backup', 'full backup file has its format marker');
+  check(full.format === 'vc-full-backup' && full.version === 2, 'full backup file uses version 2');
   const exported = full.backup;
   check(
     exported.layouts.length === 2,
@@ -216,6 +217,44 @@ try {
     tabId,
   );
   check(true, 'backup restore renames the open window its named layout matches');
+
+  const saved = {
+    id: 'backup-session',
+    name: 'From full backup',
+    createdAt: 1,
+    windows: [
+      {
+        tabs: [{ url: `${SITE}/saved`, title: 'Saved', pinned: false, group: 0 }],
+        groups: [{ title: 'Read later', color: 'blue', collapsed: false }],
+        look: {
+          name: 'Reading',
+          themeId: 'nord',
+          icon: 'book',
+          density: 'compact',
+          accent: 'pink',
+        },
+      },
+    ],
+  };
+  await page.getByLabel('Full backup file').setInputFiles({
+    name: 'current.vcb',
+    mimeType: 'application/octet-stream',
+    buffer: gzipSync(JSON.stringify({ ...full, sessions: [saved] })),
+  });
+  await page
+    .getByRole('group', { name: 'Restore full backup', exact: true })
+    .getByRole('button', { name: 'Restore', exact: true })
+    .click();
+  await page.getByText(/1 new sessions.*Existing sessions and setups were kept/).waitFor();
+  const found = await page.evaluate(async (id) => {
+    const { sessions } = await chrome.storage.local.get('sessions');
+    return sessions.find((entry) => entry.id === id);
+  }, saved.id);
+  check(
+    isDeepStrictEqual(found, saved),
+    'full restore keeps session appearance and group data',
+    JSON.stringify(found),
+  );
 } finally {
   srv.close();
   await close();

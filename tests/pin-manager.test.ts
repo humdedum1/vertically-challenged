@@ -1,4 +1,6 @@
+import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createBatcher } from '../src/background/batcher';
 import {
   ALIVE_KEY,
   LATE_KEY,
@@ -6,6 +8,7 @@ import {
   PinManager,
   type PinManagerDeps,
 } from '../src/background/pins/pin-manager';
+import { runSyncCommand, type SyncCommandDeps } from '../src/background/sync/commands';
 import { ChangeSet, TabStore } from '../src/background/tab-store';
 import {
   flattenItems,
@@ -18,6 +21,8 @@ import {
   type WindowLayout,
 } from '../src/shared/layout';
 import type { WorkerMessage } from '../src/shared/protocol';
+import type { SavedWindow } from '../src/shared/sessions';
+import { encodeDoc, SYNC_VERSION, type SyncDoc } from '../src/shared/sync';
 import type { TabInfo, WindowInfo } from '../src/shared/types';
 import { tab } from './helpers';
 
@@ -156,6 +161,175 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe('synced workspace commands', () => {
+  const plain: SavedWindow = {
+    tabs: [{ url: 'https://ordinary.test/', title: 'Ordinary', pinned: false, group: 0 }],
+    groups: [{ title: 'Project', color: 'blue', collapsed: true }],
+    layout: { essentials: [], pinned: [] },
+    look: {},
+  };
+  const privateRefusal = "Workspaces can't be added to an incognito window";
+
+  async function synced(window: SavedWindow = plain, version: 1 | 2 = 2) {
+    const t = setup({ windows: { 1: [], 2: [], 3: [] }, incognito: [3] });
+    const pins = new PinManager(t.deps);
+    const device = { id: 'remote0000', name: 'Synthetic device', os: 'linux' };
+    const workspace = {
+      id: 'lremote0000',
+      name: 'Display name',
+      kind: 'window',
+      lastUsed: 1,
+    } as const;
+    const doc: SyncDoc = {
+      v: SYNC_VERSION,
+      device,
+      updatedAt: 1,
+      workspaces: [{ ...workspace, window }],
+      sessions: [],
+      omitted: { workspaces: 0, sessions: 0 },
+    };
+    const encoded =
+      version === 1
+        ? deflateRawSync(JSON.stringify({ ...doc, v: 1 })).toString('base64')
+        : await encodeDoc(doc);
+    const deps = {
+      pins,
+      publisher: {
+        device: async () => ({ ...device, id: 'local00000' }),
+        auto: vi.fn(),
+        forget: vi.fn(),
+        now: vi.fn(),
+        rename: vi.fn(),
+        schedule: vi.fn(),
+        settled: vi.fn(),
+      },
+      syncArea: {
+        get: async () => ({
+          [`dev:${device.id}`]: { n: 1, updatedAt: 1, name: device.name },
+          [`dev:${device.id}:0`]: encoded,
+        }),
+      },
+      createWindow: vi.fn(async () => ({ id: 2 })),
+      restoreSession: vi.fn(async () => 'Restored 1 tab'),
+      keepSession: vi.fn(async () => {}),
+      restoreDiscarded: async () => false,
+    } satisfies SyncCommandDeps;
+    const act = (action: 'open' | 'apply' | 'keep', windowId = 1) =>
+      runSyncCommand(
+        { type: 'syncWorkspace', deviceId: device.id, workspaceId: workspace.id, action, windowId },
+        deps,
+      );
+    return { ...deps, act };
+  }
+
+  it.each([
+    ['open', 2, null],
+    ['apply', 1, 'Added “Display name” to this window'],
+  ] as const)(
+    '%s restores ordinary tabs and groups without a setup',
+    async (action, windowId, notice) => {
+      const t = await synced();
+      expect(await t.act(action)).toBe(notice);
+      expect(t.createWindow).toHaveBeenCalledTimes(action === 'open' ? 1 : 0);
+      expect(t.restoreSession).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ windows: [{ tabs: plain.tabs, groups: plain.groups }] }),
+        'currentWindow',
+        windowId,
+        false,
+        t.pins,
+      );
+      expect(t.pins.layoutOf(windowId).name).toBeNull();
+      expect(t.pins.setups()).toEqual([]);
+    },
+  );
+
+  it('keeps an ordinary-only workspace as a session with its unnamed look', async () => {
+    const t = await synced();
+    expect(await t.act('keep')).toBe('Kept “Display name” in Saved sessions');
+    expect(t.keepSession).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        name: 'Display name',
+        windows: [{ tabs: plain.tabs, groups: plain.groups, look: {} }],
+      }),
+    );
+    expect(t.pins.setups()).toEqual([]);
+  });
+
+  it('refuses an incognito or unknown destination with or without a setup', async () => {
+    for (const look of [{}, { name: 'Styled' }]) {
+      const t = await synced({ ...plain, look });
+      const importSetup = vi.spyOn(t.pins, 'importSetup');
+      expect(await t.act('apply', 3)).toBe(privateRefusal);
+      expect(await t.act('apply', 999)).toBe(privateRefusal);
+      expect(importSetup).not.toHaveBeenCalled();
+      expect(t.pins.layoutOf(3).name).toBeNull();
+      expect(t.pins.setups()).toEqual([]);
+      expect(t.restoreSession).not.toHaveBeenCalled();
+      expect(t.keepSession).not.toHaveBeenCalled();
+    }
+  });
+
+  it('opens a legacy workspace using its v1 display name as the window name', async () => {
+    const t = await synced({ tabs: plain.tabs, groups: plain.groups }, 1);
+    expect(await t.act('open')).toBeNull();
+    expect(t.pins.layoutOf(2).name).toBe('Display name');
+    expect(t.restoreSession).toHaveBeenCalledOnce();
+  });
+
+  it('opens, applies and keeps a styled workspace with pins and ordinary tabs', async () => {
+    const look = {
+      name: 'Research',
+      themeId: 'nord',
+      icon: 'code',
+      density: 'compact',
+      accent: 'blue',
+    } as const;
+    const t = await synced({
+      ...plain,
+      look,
+      tabs: [
+        { url: 'https://pinned.test/', title: 'Pinned', pinned: true, group: null },
+        ...plain.tabs,
+      ],
+      layout: { essentials: [0], pinned: [] },
+    });
+    expect(await t.act('open')).toBeNull();
+    expect(t.pins.layoutOf(2)).toMatchObject({
+      ...look,
+      essentials: [{ homeUrl: 'https://pinned.test/' }],
+    });
+    expect(await t.act('apply')).toBe('Added “Display name” to this window');
+    expect(t.pins.layoutOf(1)).toMatchObject({
+      ...look,
+      essentials: [{ homeUrl: 'https://pinned.test/' }],
+    });
+    expect(t.restoreSession).toHaveBeenCalledTimes(2);
+    expect(await t.act('keep')).toBe('Kept “Display name” in Window setups and Saved sessions');
+    expect(t.pins.setups()).toEqual([expect.objectContaining({ name: 'Research', itemCount: 1 })]);
+    expect(t.keepSession).toHaveBeenCalledOnce();
+  });
+
+  it('refuses an empty workspace or one with no importable pins and no ordinary tabs', async () => {
+    const empty = await synced({ ...plain, tabs: [] });
+    const noImportablePins = await synced({
+      ...plain,
+      tabs: [{ url: 'https://pinned.test/', title: 'Pinned', pinned: true, group: null }],
+    });
+    for (const action of ['open', 'apply', 'keep'] as const) {
+      expect(await empty.act(action)).toBe('That device no longer shares it');
+      expect(await noImportablePins.act(action)).toBe(
+        '“Display name” has nothing that can be opened here',
+      );
+    }
+    for (const t of [empty, noImportablePins]) {
+      expect(t.createWindow).not.toHaveBeenCalled();
+      expect(t.keepSession).not.toHaveBeenCalled();
+      expect(t.restoreSession).not.toHaveBeenCalled();
+      expect(t.pins.setups()).toEqual([]);
+    }
+  });
 });
 
 describe('PinManager loading', () => {
@@ -317,6 +491,47 @@ describe('PinManager loading', () => {
 });
 
 describe('PinManager window close', () => {
+  it('rebinds a stamped Firefox setup after an explicit last-tab close settles', async () => {
+    const saved = layout(1, [
+      item('closing', 'https://a.com/', 10),
+      item('dormant', 'https://b.com/'),
+    ]);
+    const t = setup({
+      windows: { 1: [pinned(10, 1, 'https://a.com/')] },
+      local: { [LAYOUTS_KEY]: stored([saved], [{ windowId: 1, layoutId: ID(1) }]) },
+      session: { [ALIVE_KEY]: true },
+    });
+    let stamp: string | undefined;
+    t.deps.windowIdentity = {
+      get: async () => stamp,
+      set: async (id, value) => {
+        if (id === 1) stamp = value;
+      },
+    };
+    const removal = Promise.withResolvers<void>();
+    t.deps.tabsApi.remove = () => removal.promise;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(stamp).toBeDefined();
+
+    const close = pins.closePin(10, 1, false, 'closing');
+    await vi.advanceTimersByTimeAsync(0);
+    pins.onTabRemoved(10, 1);
+    pins.onWindowRemoved(1);
+    await vi.advanceTimersByTimeAsync(0);
+    removal.resolve();
+    await close;
+
+    t.setWindows([{ id: 2, incognito: false, focused: true }]);
+    t.resync(2, [tab(20, { windowId: 2, url: 'https://a.com/' })]);
+    await pins.afterFlush([2]);
+    expect(pins.layoutOf(2).id).toBe(ID(1));
+    expect(flattenItems(pins.layoutOf(2)).map((row) => [row.id, row.tabId])).toEqual([
+      ['dormant', null],
+    ]);
+  });
+
   it('deletes an empty layout', async () => {
     const t = setup({ windows: { 1: [tab(1)] }, session: { [ALIVE_KEY]: true } });
     const pins = new PinManager(t.deps);
@@ -443,7 +658,7 @@ describe('PinManager window close', () => {
   function closedWindows(identical = false) {
     const a = layout(1, [], { essentials: [item('ia', 'https://pin.test/', 10)] });
     const b = layout(2, [], { essentials: [item('ib', 'https://pin.test/', 20)] });
-    const aTabs = [
+    const aTabs: [TabInfo, TabInfo] = [
       pinned(10, 1, 'https://pin.test/'),
       tab(11, { windowId: 1, url: 'https://a.test/' }),
     ];
@@ -490,19 +705,20 @@ describe('PinManager window close', () => {
     const entries: ReturnType<typeof entry>[] = [];
     const snapshot = vi.fn(async () => entries.slice());
     t.deps.recentlyClosed = snapshot;
-    const close = (pins: PinManager, id: number) => {
-      entries.unshift(
-        entry(id === 1 ? 'closed-a' : 'closed-b', id === 1 ? aTabs : bTabs, now / 1000),
-      );
+    t.deps.liveWindows = async () =>
+      t.deps.windows().map((w) => ({ ...w, tabs: t.store.snapshot(w.id).tabs }));
+    const close = (pins: PinManager, id: number, browserClosedTabs = id === 1 ? aTabs : bTabs) => {
+      entries.unshift(entry(id === 1 ? 'closed-a' : 'closed-b', browserClosedTabs, now / 1000));
+      t.setWindows(t.deps.windows().filter((w) => w.id !== id));
+      t.resync(id, []);
       pins.onWindowRemoved(id);
     };
     const reopen = async (pins: PinManager, sessionId: string, id: number) => {
       const from = entries.find((s) => s.window.sessionId === sessionId);
       if (!from) throw new Error('Unknown browser session');
-      const old = sessionId === 'closed-a' ? aTabs : bTabs;
-      const tabs = old.map((t, i) => ({ ...t, id: id * 10 + i, windowId: id }));
+      const tabs = from.window.tabs.map((t, i) => ({ ...t, id: id * 10 + i, windowId: id }));
       const restore = async () => {
-        t.setWindows([normal(3), normal(id)]);
+        t.setWindows([...t.deps.windows(), normal(id)]);
         t.resync(id, tabs);
         entries.splice(entries.indexOf(from), 1);
         return {
@@ -533,6 +749,345 @@ describe('PinManager window close', () => {
       advance: (ms: number) => (now += ms),
     };
   }
+
+  function closeEvidence(t: ReturnType<typeof setup>) {
+    return t.session.data.get(CLOSED_KEY) as {
+      candidates: { layoutId: string; sessionId: string }[];
+      contents: { windowId: number; contents: string }[];
+      seen: string[];
+    };
+  }
+
+  it.each([false, true])('uses live peer evidence on wake (duplicate: %s)', async (duplicate) => {
+    const t = closedWindows(duplicate);
+    await new PinManager(t.deps).loaded;
+    await settle();
+    const peer = { ...t.normal(2), tabs: t.store.snapshot(2).tabs };
+    const restoreStore = (windows: WindowInfo[]) => {
+      t.setWindows(windows);
+      t.resync(2, peer.tabs);
+    };
+    const windows = t.deps.windows().filter((w) => w.id !== 1);
+    t.deps.ready = Promise.resolve().then(() => restoreStore(windows));
+    t.resync(1, []);
+    t.resync(2, []);
+    if (duplicate) t.setWindows([]);
+    t.deps.liveWindows = async () => [peer];
+    const pins = new PinManager(t.deps);
+    t.close(pins, 1);
+    await settle();
+    expect(closeEvidence(t).seen).toEqual(['closed-a']);
+    expect(closeEvidence(t).candidates.map((c) => c.sessionId)).toEqual(
+      duplicate ? [] : ['closed-a'],
+    );
+    expect(pins.setups().map((s) => s.id)).toContain(t.a.id);
+  });
+
+  it('still vetoes a live duplicate missing from the cached window list', async () => {
+    const t = closedWindows(true);
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const peer = { ...t.normal(2), tabs: t.store.snapshot(2).tabs };
+    t.setWindows(t.deps.windows().filter((w) => w.id !== peer.id));
+    t.deps.liveWindows = async () => [peer];
+    t.close(pins, 1);
+    await settle();
+    expect(closeEvidence(t).seen).toEqual(['closed-a']);
+    expect(closeEvidence(t).candidates).toEqual([]);
+  });
+
+  it.each(['many tabs', 'long URL', 'blank URL', 'possible duplicate'])(
+    'uses known peer tab positions even when the full fingerprint is unavailable (%s)',
+    async (peer) => {
+      const t = closedWindows();
+      const tabs = [
+        pinned(30, 3, peer === 'possible duplicate' ? t.aTabs[0].url : 'https://other.test/'),
+        tab(31, {
+          windowId: 3,
+          url: peer === 'long URL' ? `https://other.test/#${'x'.repeat(33_000)}` : '',
+        }),
+      ];
+      t.resync(
+        3,
+        peer === 'many tabs'
+          ? Array.from({ length: MAX_ITEMS + 1 }, (_, i) =>
+              tab(1000 + i, { windowId: 3, url: 'https://other.test/' }),
+            )
+          : tabs,
+      );
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      t.close(pins, 1);
+      await settle();
+      expect(closeEvidence(t).seen).toEqual(['closed-a']);
+      expect(closeEvidence(t).candidates.map((c) => c.sessionId)).toEqual(
+        peer === 'possible duplicate' ? [] : ['closed-a'],
+      );
+    },
+  );
+
+  it.each([
+    [true, false],
+    [false, false],
+    [true, true],
+  ])('PR #35 ownership, same URL (%s), wake after 61 seconds (%s)', async (sameUrl, wake) => {
+    const t = closedWindows();
+    const url = t.aTabs[0].url;
+    const folderItem = item('inner', url, 10);
+    const staple = item('staple', sameUrl ? url : 'https://other.test/');
+    const a = layout(1, [], {
+      essentials: [staple],
+      pinned: [
+        {
+          kind: 'folder',
+          id: 'owner',
+          name: 'Folder',
+          icon: 'folder',
+          collapsed: false,
+          children: [folderItem],
+        },
+      ],
+    });
+    // Set up an already bound window with a real live folder item and a dormant Staple.
+    t.local.data.set(LAYOUTS_KEY, stored([a], [{ windowId: 1, layoutId: a.id }]));
+    let pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(flattenItems(pins.layoutOf(1)).map((i) => [i.id, i.tabId])).toEqual([
+      ['staple', null],
+      ['inner', 10],
+    ]);
+    t.close(pins, 1);
+    await settle();
+    expect(closeEvidence(t).candidates).toMatchObject([{ layoutId: a.id, sessionId: 'closed-a' }]);
+    if (wake) {
+      t.advance(61_000);
+      pins = new PinManager(t.deps);
+      await pins.loaded;
+    }
+    await t.reopen(pins, 'closed-a', 4);
+    expect(pins.layoutOf(4).id).toBe(a.id);
+    expect(flattenItems(pins.layoutOf(4)).map((i) => [i.id, i.tabId])).toEqual([
+      ['staple', null],
+      ['inner', 40],
+    ]);
+    const create = vi.spyOn(t.deps.tabsApi, 'create');
+    expect(await pins.openItem(4, 'inner')).toBe(false);
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('PR #35 preserves each original owner across duplicate live pin URLs', async () => {
+    const t = closedWindows();
+    const [first, ordinary] = t.aTabs;
+    const second = { ...first, id: 12 };
+    const tabs = [second, first, ordinary];
+    t.resync(1, tabs);
+    const a = layout(1, [item('first', first.url, first.id), item('second', first.url, second.id)]);
+    t.local.data.set(LAYOUTS_KEY, stored([a], [{ windowId: 1, layoutId: a.id }]));
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    t.close(pins, 1, tabs);
+    await settle();
+    await t.reopen(pins, 'closed-a', 4);
+    expect(Object.fromEntries(flattenItems(pins.layoutOf(4)).map((i) => [i.id, i.tabId]))).toEqual({
+      first: 41,
+      second: 40,
+    });
+  });
+
+  it.each([
+    [true, false],
+    [false, false],
+    [true, true],
+  ])(
+    'PR #35 stale snapshot, peer starts with a setup (%s), worker wakes (%s)',
+    async (hasSetup, wake) => {
+      const t = closedWindows(true);
+      // Start with identical ordinary tabs. A name alone is enough to persist a setup.
+      const a = layout(1, [], { name: 'A' });
+      const b = layout(2, [], { name: hasSetup ? 'B' : null });
+      const ordinary = t.aTabs.map((t) => ({ ...t, pinned: false }));
+      t.resync(1, ordinary);
+      t.resync(
+        2,
+        ordinary.map((t) => ({ ...t, id: t.id + 10, windowId: 2 })),
+      );
+      t.local.data.set(
+        LAYOUTS_KEY,
+        stored(
+          [a, b],
+          [
+            { windowId: 1, layoutId: a.id },
+            { windowId: 2, layoutId: b.id },
+          ],
+        ),
+      );
+      let pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      await pins.mutate(2, (l) => ({ ...l, name: null }));
+      t.resync(2, [tab(21, { windowId: 2, url: 'https://different.test/' })]);
+      await pins.afterFlush([2]);
+      await settle();
+      expect(pins.layoutOf(2)).toMatchObject({ name: null, pinned: [], essentials: [] });
+      expect(t.deps.windows().map((w) => w.id)).toContain(2);
+      expect(t.store.snapshot(2).tabs.map((t) => t.url)).toEqual(['https://different.test/']);
+      const { contents } = closeEvidence(t);
+      expect(contents.find((c) => c.windowId === 2)).toBeUndefined();
+      if (wake) {
+        pins = new PinManager(t.deps);
+        await pins.loaded;
+        await settle();
+        expect(closeEvidence(t).contents.some((c) => c.windowId === 2)).toBe(false);
+      }
+      t.close(pins, 1, ordinary);
+      await settle();
+      expect(closeEvidence(t).seen).toEqual(['closed-a']);
+      expect(closeEvidence(t).candidates.map((c) => c.sessionId)).toEqual(['closed-a']);
+      expect(pins.setups().map((s) => s.id)).toContain(a.id);
+      await t.reopen(pins, 'closed-a', 4);
+      expect(pins.layoutOf(4).id).toBe(a.id);
+    },
+  );
+
+  it('PR #35 retains the duplicate veto while a closing peer partially flushes', async () => {
+    const t = closedWindows(true);
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    pins.onWindowClosing(2, (id) => t.store.closeSnapshot(id));
+    t.resync(2, t.store.snapshot(2).tabs.slice(1));
+    await pins.afterFlush([2]);
+    t.close(pins, 1);
+    await settle();
+    expect(closeEvidence(t).seen).toEqual(['closed-a']);
+    expect(closeEvidence(t).candidates).toEqual([]);
+    expect(pins.setups().map((s) => s.id)).toContain(t.a.id);
+  });
+
+  it.each([false, true])(
+    'PR #35 pending navigation, batch flushed before close (%s)',
+    async (flushFirst) => {
+      const t = closedWindows();
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      const old = t.aTabs[1];
+      const navigated = { ...old, url: 'https://a.test/new' };
+      const changes = new ChangeSet();
+      const batcher = createBatcher(async () => {
+        const patches = t.store.apply(changes, new Map());
+        await pins.afterFlush(patches.map((p) => p.windowId));
+      });
+      const cached = () => closeEvidence(t).contents.find((c) => c.windowId === 1)?.contents;
+      expect(cached()).toContain(old.url);
+      changes.upserts.set(old.id, navigated);
+      batcher.schedule();
+      if (flushFirst) await settle();
+      expect(t.store.get(old.id)?.url).toBe(flushFirst ? navigated.url : old.url);
+      expect(cached()).toBe(
+        JSON.stringify([
+          [t.aTabs[0].url, true],
+          [flushFirst ? navigated.url : old.url, false],
+        ]),
+      );
+
+      // Same browser entry in both arms. Model index.ts's closing-tab callback
+      // deleting the pending upsert, followed by the window-removed callback.
+      const older = new ChangeSet();
+      if (!flushFirst) older.upserts.set(old.id, { ...old, url: 'https://a.test/older' });
+      pins.onWindowClosing(1, (id) => t.store.closeSnapshot(id, older, changes));
+      for (const { id, windowId } of t.aTabs) {
+        changes.removed.add(id);
+        changes.upserts.delete(id);
+        changes.ops.push({ kind: 'remove', tabId: id, windowId });
+      }
+      t.setWindows(t.deps.windows().filter((w) => w.id !== 1));
+      t.close(pins, 1, [t.aTabs[0], navigated]);
+      batcher.schedule();
+      await settle();
+      expect(t.store.snapshot(1).tabs).toEqual([]);
+      expect(t.entries[0]?.window.tabs[1]?.url).toBe(navigated.url);
+      expect(closeEvidence(t).seen).toEqual(['closed-a']);
+      expect(closeEvidence(t).candidates.map((c) => c.sessionId)).toEqual(['closed-a']);
+      expect(pins.setups().map((s) => s.id)).toContain(t.a.id);
+      await t.reopen(pins, 'closed-a', 4);
+      expect(t.store.snapshot(4).tabs.map((t) => t.url)).toContain(navigated.url);
+      expect(pins.layoutOf(4).id).toBe(t.a.id);
+    },
+  );
+
+  it.each([false, true])(
+    'PR #35 ambiguity with both windows removed, distinguish prior session (%s)',
+    async (distinguish) => {
+      const t = closedWindows(true);
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      t.close(pins, 1);
+      await settle();
+      expect(t.deps.windows().map((w) => w.id)).toEqual([2, 3]);
+      expect(t.store.snapshot(1).tabs).toEqual([]);
+      expect(t.store.snapshot(2).tabs).toHaveLength(2);
+      expect(closeEvidence(t).candidates).toEqual([]);
+      expect(closeEvidence(t).seen).toEqual(['closed-a']);
+      if (distinguish) {
+        const ordinary = t.entries[0]?.window.tabs[1];
+        if (!ordinary) throw new Error('Missing prior closed tab');
+        ordinary.url = 'https://prior-session-different.test/';
+      }
+      t.close(pins, 2);
+      await settle();
+      expect(t.deps.windows().map((w) => w.id)).toEqual([3]);
+      expect(t.store.snapshot(2).tabs).toEqual([]);
+      expect(closeEvidence(t).contents).toEqual([]);
+      expect(closeEvidence(t).seen).toEqual(['closed-b', 'closed-a']);
+      const evidence = t.entries.map(({ window }) => window.tabs.map((t) => [t.url, t.pinned]));
+      expect(JSON.stringify(evidence[0]) === JSON.stringify(evidence[1])).toBe(!distinguish);
+      expect(closeEvidence(t).candidates.map((c) => c.sessionId)).toEqual(
+        distinguish ? ['closed-b'] : [],
+      );
+      await t.reopen(pins, 'closed-b', 4);
+      expect(pins.layoutOf(4).id === t.b.id).toBe(distinguish);
+      expect(pins.setups().map((s) => s.id)).toContain(t.a.id);
+    },
+  );
+
+  it.each(['listed', 'returned'])(
+    'PR #35 does not bind when ordered %s evidence changes',
+    async (stage) => {
+      const t = closedWindows();
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      t.close(pins, 1);
+      await settle();
+      expect(closeEvidence(t).candidates).toMatchObject([{ sessionId: 'closed-a' }]);
+      const source = t.entries[0]?.window;
+      if (!source) throw new Error('Missing source window session');
+      const changed = 'https://changed.test/';
+      if (stage === 'listed')
+        source.tabs = source.tabs.map((tab, i) => (i === 1 ? { ...tab, url: changed } : tab));
+      await pins.restoreRecentlyClosed('closed-a', async () => ({
+        lastModified: 100,
+        window: {
+          ...source,
+          id: 4,
+          tabs: source.tabs.map((tab, i) => ({
+            ...tab,
+            id: i + 40,
+            windowId: 4,
+            url: i === 1 && stage === 'returned' ? changed : tab.url,
+          })),
+        },
+      }));
+      expect(pins.layoutOf(4).id).not.toBe(t.a.id);
+      expect(pins.setups().map((s) => s.id)).toContain(t.a.id);
+    },
+  );
 
   it('never lets an existing window pin consume a recently closed setup', async () => {
     const t = closedWindows();
@@ -608,7 +1163,7 @@ describe('PinManager window close', () => {
     expect(pins.layoutOf(2).essentials).toEqual([]);
     expect(pins.layoutOf(3).id).toBe(d.id);
     expect(t.session.data.get(CLOSED_KEY)).toMatchObject({
-      v: 2,
+      v: 3,
       candidates: [],
       reopened: [{ windowId: 3, until: 122_000 }],
     });
@@ -630,6 +1185,31 @@ describe('PinManager window close', () => {
     await pins.deleteSetup(t.a.id);
     await settle();
     expect(t.session.data.get(CLOSED_KEY)).toMatchObject({ candidates: [] });
+  });
+
+  it('PR #35 migrates a legacy Chromium candidate without guessing pin owners', async () => {
+    const t = closedWindows();
+    let pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    t.close(pins, 1);
+    await settle();
+    t.session.data.set(CLOSED_KEY, {
+      v: 2,
+      seen: ['closed-a'],
+      candidates: [{ layoutId: t.a.id, sessionId: 'closed-a', windowId: 1 }],
+    });
+    pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(t.session.data.get(CLOSED_KEY)).toMatchObject({
+      v: 3,
+      seen: ['closed-a'],
+      candidates: [],
+    });
+    await t.reopen(pins, 'closed-a', 4);
+    expect(pins.layoutOf(4).id).not.toBe(t.a.id);
+    expect(pins.setups().map((s) => s.id)).toContain(t.a.id);
   });
 
   it('keeps a Chromium setup dormant when a new window arrives without a restore result', async () => {
@@ -1120,6 +1700,32 @@ describe('PinManager restoreLayout', () => {
         .map((i) => i.tabId)
         .sort(),
     ).toEqual([10, 20, 21, 22, 99].sort());
+  });
+
+  it('names an unnamed window from the restored look, never renames a named one', async () => {
+    const t = setup({
+      windows: { 1: [tab(10, { windowId: 1 })], 2: [tab(20, { windowId: 2 })] },
+      local: {
+        [LAYOUTS_KEY]: stored(
+          [layout(2, [], { name: 'Mine' })],
+          [{ windowId: 2, layoutId: ID(2) }],
+        ),
+      },
+      session: { [ALIVE_KEY]: true },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+
+    const look = { name: 'Research', accent: 'green' as const };
+    for (const windowId of [1, 2])
+      await pins.restoreLayout(async (report) =>
+        report({ windowId, essentials: [], pinned: [], look }),
+      );
+    await settle();
+
+    expect(pins.layoutOf(1)).toMatchObject({ name: 'Research', accent: 'green' });
+    expect(pins.layoutOf(2)).toMatchObject({ name: 'Mine', accent: 'green' });
   });
 
   it('stops creating items at MAX_ITEMS; the rest stay plain tabs', async () => {

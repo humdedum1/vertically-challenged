@@ -8,6 +8,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { Browser, Builder, By, Key } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
 import { Command, Name } from 'selenium-webdriver/lib/command.js';
@@ -27,10 +28,14 @@ const ICON =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 const site = http
-  .createServer((_q, r) => {
+  .createServer((q, r) => {
     r.setHeader('content-type', 'text/html');
+    const prompt =
+      q.url === '/pin-close-prompt'
+        ? '<script>onbeforeunload = (event) => { event.preventDefault(); return ""; };</script>'
+        : '';
     r.end(
-      `<!doctype html><title>Fixture page</title><link rel="icon" href="${ICON}"><body>fixture</body>`,
+      `<!doctype html><title>Fixture page</title><link rel="icon" href="${ICON}"><body>fixture${prompt}</body>`,
     );
   })
   .listen(0);
@@ -38,6 +43,8 @@ const port = site.address().port;
 
 const opts = new firefox.Options().setBinary(BIN).addArguments('-headless');
 opts.setPreference('dom.w3c_touch_events.enabled', 1);
+opts.setPreference('dom.require_user_interaction_for_beforeunload', false);
+opts.setAlertBehavior('ignore');
 // Let the event page go idle after 3 s instead of 30 s.
 opts.setPreference('extensions.background.idle.timeout', 3000);
 opts.setPreference('extensions.webextensions.uuids', JSON.stringify({ [ID]: UUID }));
@@ -852,6 +859,158 @@ try {
       ids.filter((x) => x !== undefined),
     );
 
+  // The native prompt is Firefox chrome, so answer it without sending a WebExtension event.
+  const answerClosePrompt = async (leave) => {
+    await waitFor(async () => {
+      const result = await inChrome(`
+        for (const tab of w.gBrowser.tabs) {
+          if (!tab.linkedBrowser.currentURI.spec.endsWith('/pin-close-prompt')) continue;
+          const box = w.gBrowser.getTabDialogBox(tab.linkedBrowser);
+          const dialogs = [...box.getContentDialogManager()._dialogs, ...box.getTabDialogManager()._dialogs];
+          for (const dialog of dialogs) {
+            const prompt = dialog._frame.contentDocument.querySelector('dialog');
+            if (!prompt) continue;
+            prompt.${leave ? 'acceptDialog' : 'cancelDialog'}();
+            return true;
+          }
+        }
+        return false;
+      `);
+      if (result?.error) throw new Error(result.error);
+      return result === true;
+    }).catch((err) => {
+      throw new Error(`Waiting for Firefox close prompt: ${err.message}`);
+    });
+  };
+  const savedPins = () =>
+    inPanel(async () => {
+      const { layouts } = await browser.storage.local.get('layouts');
+      return (layouts?.layouts ?? []).flatMap((layout) => [...layout.essentials, ...layout.pinned]);
+    });
+  const pinCloseFixture = (kind) => ({
+    url: `http://127.0.0.1:${port}/pin-close-${kind}`,
+    tabId: null,
+  });
+  const launchPin = async (fixture) => {
+    const id = await inPanel(
+      async (url) => (await browser.tabs.create({ url, pinned: true, active: false })).id,
+      fixture.url,
+    );
+    assert(Number.isInteger(id), `Creating ${fixture.url}: ${id?.error}`);
+    fixture.tabId = id;
+    await waitFor(async () => {
+      const status = await inPanel(async (id) => (await browser.tabs.get(id)).status, id);
+      return status === 'complete';
+    });
+    return waitFor(async () => (await savedPins()).find((pin) => pin.tabId === id)).catch((err) => {
+      throw new Error(`Waiting for saved pin ${id}: ${err.message}`);
+    });
+  };
+  const clickPinClose = async (target, selected = []) => {
+    for (const { id } of [target, ...selected]) {
+      await waitFor(() => driver.findElements(By.id(`vc-row-p${id}`)).then((rows) => rows[0]));
+    }
+    const clicked = await driver.executeScript(
+      `const [target, selected] = arguments;
+       const row = (id) => document.getElementById('vc-row-p' + id);
+       for (const id of selected) {
+         const el = row(id);
+         if (el.getAttribute('aria-selected') !== 'true') {
+           el.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
+         }
+       }
+       row(target).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 }));
+       return true;`,
+      target.id,
+      selected.length ? [target.id, ...selected.map(({ id }) => id)] : [],
+    );
+    assert.equal(clicked, true);
+    const action = await waitFor(() =>
+      driver
+        .findElements(
+          By.xpath(
+            "//*[@role='menuitem' and (normalize-space(.)='Close tab' or starts-with(normalize-space(.), 'Close tabs ('))]",
+          ),
+        )
+        .then((items) => items[0]),
+    );
+    await action.click();
+  };
+  const tabOpen = (id) =>
+    inPanel(
+      (id) =>
+        browser.tabs.get(id).then(
+          () => true,
+          () => false,
+        ),
+      id,
+    );
+  const cleanPinClose = async (fixtures) => {
+    const urls = fixtures.map(({ url }) => url);
+    const ids = fixtures.map(({ tabId }) => tabId).filter((id) => id !== null);
+    const result = await inChrome(`
+      for (const tab of [...w.gBrowser.tabs]) {
+        const url = tab.linkedBrowser.currentURI.spec;
+        const id = ext.tabManager.getWrapper(tab)?.id;
+        if (${JSON.stringify(urls)}.includes(url) || ${JSON.stringify(ids)}.includes(id)) {
+          w.gBrowser.removeTab(tab, { skipPermitUnload: true });
+        }
+      }
+      return true;
+    `);
+    assert.equal(result, true, result?.error);
+    for (const pin of await savedPins()) {
+      if (urls.includes(pin.homeUrl) || ids.includes(pin.tabId)) {
+        await panelCmd({ type: 'pinRemove', itemId: pin.id, mode: 'unpin' });
+      }
+    }
+  };
+
+  await check('remove and close: Stay keeps the saved pin, Leave removes it', async () => {
+    const fixture = pinCloseFixture('prompt');
+    try {
+      const pin = await launchPin(fixture);
+      await clickPinClose(pin);
+      await answerClosePrompt(false);
+      await driver.sleep(400);
+      assert.equal(await tabOpen(pin.tabId), true);
+      assert.deepEqual(
+        (await savedPins()).find(({ id }) => id === pin.id),
+        pin,
+      );
+
+      await clickPinClose(pin);
+      await answerClosePrompt(true);
+      await waitFor(async () => !(await tabOpen(pin.tabId)));
+      await waitFor(async () => !(await savedPins()).some(({ id }) => id === pin.id));
+    } finally {
+      await cleanPinClose([fixture]);
+    }
+  });
+
+  await check(
+    'selected close: Stay keeps its pin and the next confirmed tab loses its pin',
+    async () => {
+      const fixtures = [pinCloseFixture('prompt'), pinCloseFixture('plain')];
+      try {
+        const stay = await launchPin(fixtures[0]);
+        const leave = await launchPin(fixtures[1]);
+        await clickPinClose(stay, [leave]);
+        await answerClosePrompt(false);
+        await driver.sleep(400);
+        assert.equal(await tabOpen(stay.tabId), true);
+        assert.deepEqual(
+          (await savedPins()).find(({ id }) => id === stay.id),
+          stay,
+        );
+        await waitFor(async () => !(await tabOpen(leave.tabId)));
+        await waitFor(async () => !(await savedPins()).some(({ id }) => id === leave.id));
+      } finally {
+        await cleanPinClose(fixtures);
+      }
+    },
+  );
+
   // Mirrors tests/e2e/reconnect.mjs: the background is stopped at several moments while the
   // panel loads; each time the panel must reconnect and list a tab opened after the stop.
   await check('reconnect: the panel recovers when the background stops mid-load', async () => {
@@ -1153,6 +1312,70 @@ try {
         else await browser.storage.sync.set({ settings: s });
       }, original);
     }
+  });
+
+  await check('a full backup restores a styled session through Settings', async () => {
+    await driver.get(PANEL);
+    const session = {
+      id: 'firefox-full-restore',
+      name: 'Saved reading',
+      createdAt: 1,
+      windows: [
+        {
+          tabs: [
+            { url: `http://127.0.0.1:${port}/reading`, title: 'Reading', pinned: false, group: 0 },
+          ],
+          groups: [{ title: 'Later', color: 'blue', collapsed: false }],
+          look: {
+            name: 'Reading room',
+            themeId: 'nord',
+            icon: 'book',
+            density: 'compact',
+            accent: 'pink',
+          },
+        },
+      ],
+    };
+    const bytes = gzipSync(
+      JSON.stringify({
+        format: 'vc-full-backup',
+        version: 2,
+        backup: { format: 'vertically-challenged', version: 1, kind: 'backup', themes: [] },
+        sessions: [session],
+      }),
+    ).toString('base64');
+    await driver
+      .findElement(By.xpath('//button[@role="tab" and normalize-space(.)="Settings"]'))
+      .click();
+    const data = By.xpath('//summary[.//strong[.="Data"]]');
+    await waitFor(async () => (await driver.findElements(data))[0]).then((summary) =>
+      summary.click(),
+    );
+    await inPanel((b64) => {
+      const input = document.querySelector('[aria-label="Full backup file"]');
+      const bytes = Uint8Array.from(atob(b64), (char) => char.charCodeAt(0));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([bytes], 'fixture.vcb'));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, bytes);
+    const confirm = By.css('[aria-label="Restore full backup"] button');
+    await waitFor(async () => (await driver.findElements(confirm))[0]).then((button) =>
+      button.click(),
+    );
+    const result = await waitFor(() =>
+      inPanel(() =>
+        [...document.querySelectorAll('[role="status"], [role="alert"]')]
+          .map((node) => node.textContent)
+          .find((message) => /Restored settings|cloned/.test(message)),
+      ),
+    );
+    assert.match(result, /1 new sessions/);
+    const restored = await inPanel(
+      async (id) => (await browser.storage.local.get('sessions')).sessions.find((s) => s.id === id),
+      session.id,
+    );
+    assert.deepEqual(restored, session);
   });
 } finally {
   await driver.quit();

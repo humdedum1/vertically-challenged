@@ -178,15 +178,17 @@ fetch_url() {
   fi
   if [ -n "$curl_bin" ]; then
     fetch_result=0
-    # Keep late failures from starting another full-length transfer.
+    # Keep late failures from starting another full-length transfer. Curl's
+    # error text can contain credentials, so collect only status and redirect metadata.
     metadata=$("$curl_bin" -q -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 1 --retry-max-time 30 \
-      -w '%{http_code} %{url_effective} %{errormsg}' -o "$tmp" -- "$1" 2>/dev/null) || fetch_result=$?
+      -w '%{http_code} %{url_effective}' -o "$tmp" -- "$1" 2>/dev/null) || fetch_result=$?
     http_status=${metadata%% *}
     effective_url=${metadata#* }
-    curl_msg=${effective_url#* }
-    effective_url=${effective_url%% *}
-    fetch_error="curl exit $fetch_result${curl_msg:+: $curl_msg}"
-    # Only the authority is needed, never the signed storage URL's query.
+    fetch_error="curl exit $fetch_result"
+    case "$http_status" in
+      [1-5][0-9][0-9]) fetch_error="$fetch_error, HTTP $http_status" ;;
+    esac
+    # Keep the host only to recognize GitHub outages.
     download_host=${effective_url#*://}
     download_host=${download_host%%/*}
     download_host=${download_host##*@}
@@ -199,10 +201,8 @@ fetch_url() {
   elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     fetch_result=0
     # Wget's own timeouts allow a steady trickle to continue indefinitely.
-    wget_out=$(timeout --kill-after=5s 90s wget --no-config --timeout=15 --tries=3 -O "$tmp" -- "$1" 2>&1) || fetch_result=$?
-    newline='
-'
-    fetch_error="wget exit $fetch_result: ${wget_out##*"$newline"}"
+    timeout --kill-after=5s 90s wget --no-config --timeout=15 --tries=3 -O "$tmp" -- "$1" >/dev/null 2>&1 || fetch_result=$?
+    fetch_error="wget exit $fetch_result"
     return "$fetch_result"
   else
     fetch_error="requires curl or wget with timeout"
@@ -226,11 +226,11 @@ sweep_stale_parts() {
 check_download() {
   download_file=${1:-$tmp}
   if [ ! -f "$download_file" ]; then
-    echo "impeccable: download completed but the file was removed before execution: $url; check your antivirus quarantine or logs. Refusing to continue; do not disable protection." >&2
+    echo "impeccable: download completed but the file was removed before execution ($asset); check your antivirus quarantine or logs. Refusing to continue; do not disable protection." >&2
     exit 127
   fi
   if [ ! -s "$download_file" ]; then
-    echo "impeccable: downloaded file is empty: $url; refusing the unverified download" >&2
+    echo "impeccable: downloaded file is empty ($asset); refusing the unverified download" >&2
     exit 127
   fi
 }
@@ -271,8 +271,9 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
     fetched=1
   elif [ -n "$expected_x64" ]; then
     # Windows on ARM runs x64 binaries; fall back when no arm64 asset exists.
-    url="$base/engine-v$version/impeccable-windows-x64.exe"
-    cached="$cache_version/impeccable-windows-x64.exe"
+    asset=impeccable-windows-x64.exe
+    url="$base/engine-v$version/$asset"
+    cached="$cache_version/$asset"
     expected=$expected_x64
     fetch_url "$url" && fetched=1
   fi
@@ -282,23 +283,23 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
     hash_file "$tmp"
     check_download
     if [ -z "$actual" ]; then
-      echo "impeccable: cannot verify $url (no sha256 tool, or hashing failed); refusing the unverified download" >&2
+      echo "impeccable: cannot verify $asset (no sha256 tool, or hashing failed); refusing the unverified download" >&2
       exit 127
     fi
     if [ "$actual" != "$expected" ]; then
-      echo "impeccable: checksum mismatch downloading $url" >&2
+      echo "impeccable: checksum mismatch downloading $asset" >&2
       exit 127
     fi
     check_download
     if ! chmod +x "$tmp" 2>/dev/null; then
       check_download
-      echo "impeccable: could not make the verified download executable: $url" >&2
+      echo "impeccable: could not make the verified download executable: $asset" >&2
       exit 127
     fi
     check_download
     if [ -d "$cached" ] || ! mv -f "$tmp" "$cached" 2>/dev/null; then
       check_download
-      echo "impeccable: could not cache the verified download: $url" >&2
+      echo "impeccable: could not cache the verified download: $asset" >&2
       exit 127
     fi
     check_download "$cached"
@@ -314,13 +315,13 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
     5[0-9][0-9])
       case "$download_host" in
         github.com|*.github.com|githubusercontent.com|*.githubusercontent.com)
-          echo "impeccable: could not download engine $version: GitHub's downloads are failing right now (HTTP $http_status from $download_host). This is an outage on GitHub's side, not a problem with your setup or the CLI, so updating won't help. Check https://www.githubstatus.com and run the same command again once GitHub has recovered." >&2 ;;
+          echo "impeccable: could not download engine $version: GitHub's downloads are failing right now (HTTP $http_status). This is an outage on GitHub's side, not a problem with your setup or the CLI, so updating won't help. Check https://www.githubstatus.com and run the same command again once GitHub has recovered." >&2 ;;
         *)
-          echo "impeccable: could not download engine $version: $download_host is failing right now (HTTP $http_status), a server error on $download_host's side. Try again later." >&2 ;;
+          echo "impeccable: could not download engine $version ($asset): the release server returned HTTP $http_status. Try again later." >&2 ;;
       esac
       exit 127 ;;
   esac
-  echo "impeccable: could not download engine $version from $url${fetch_error:+ ($fetch_error)}; check network access, the release URL, and curl or wget availability." >&2
+  echo "impeccable: could not download engine $version ($asset)${fetch_error:+ ($fetch_error)}; check network access, the release URL, and curl or wget availability." >&2
   setup_help
   exit 127
 fi

@@ -53,7 +53,14 @@ const ids = (items: PinItem[]) => items.map((i) => i.id);
 describe('parseLayoutStore', () => {
   it('returns an empty store for garbage input', () => {
     for (const raw of [undefined, 'x', { v: 2 }]) {
-      expect(parseLayoutStore(raw)).toEqual({ v: 1, layouts: [], bindings: [] });
+      expect(parseLayoutStore(raw)).toEqual({
+        v: 2,
+        layouts: [],
+        bindings: [],
+        recovered: [],
+        automatic: [],
+        reserved: [],
+      });
     }
   });
 
@@ -114,16 +121,16 @@ describe('parseLayoutStore', () => {
     expect(flat[MAX_ITEMS - 1]?.id).toBe(`i${MAX_ITEMS - 1}`);
   });
 
-  it('keeps every bound layout but at most MAX_SETUPS unbound ones (highest lastUsed)', () => {
+  it('migrates every v1 layout and moves excess dormant layouts to recovery', () => {
     const total = MAX_SETUPS + 10;
     const layouts = Array.from({ length: total }, (_, i) => layout(i + 1));
     const raw = store(layouts, [{ windowId: 7, layoutId: lid(1) }]);
-    const out = parseLayoutStore(raw).layouts.map((l) => l.id);
-    expect(out).toHaveLength(MAX_SETUPS + 1);
-    expect(out).toContain(lid(1));
-    expect(out).toContain(lid(total));
-    expect(out).not.toContain(lid(2));
-    expect(out).toContain(lid(11));
+    const out = parseLayoutStore(raw);
+    expect(out.v).toBe(2);
+    expect(out.layouts).toEqual(layouts);
+    expect(out.bindings).toEqual(raw.bindings);
+    expect(out.recovered).toEqual(Array.from({ length: 9 }, (_, i) => lid(10 - i)));
+    expect(parseLayoutStore(out)).toEqual(out);
   });
 
   it('drops bindings that reference unknown layouts', () => {

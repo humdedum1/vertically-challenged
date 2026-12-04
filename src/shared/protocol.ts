@@ -126,6 +126,7 @@ export type PanelMessage =
   | { type: 'setWindowCollapsed'; windowId: number; otherWindowId: number; collapsed: boolean }
   | { type: 'setupOpen'; setupId: string }
   | { type: 'setupApply'; setupId: string; windowId: number }
+  | { type: 'setupAssociate'; setupId: string; windowId: number; token: string }
   | { type: 'setupRename'; setupId: string; name: string }
   | { type: 'setupDelete'; setupId: string }
   /**
@@ -191,6 +192,7 @@ export type PinMessage = Extract<
       | 'setWindowCollapsed'
       | 'setupOpen'
       | 'setupApply'
+      | 'setupAssociate'
       | 'setupRename'
       | 'setupDelete';
   }
@@ -215,6 +217,7 @@ const PIN_TYPES = new Set<string>([
   'setWindowCollapsed',
   'setupOpen',
   'setupApply',
+  'setupAssociate',
   'setupRename',
   'setupDelete',
 ] satisfies PinMessage['type'][]);
@@ -240,17 +243,19 @@ export type WorkerMessage =
   | { type: 'notice'; level: 'info' | 'error'; text: string }
   /** A window's full layout; sent on subscribe and whenever it changes. */
   | { type: 'layout'; windowId: number; layout: WindowLayout }
-  /** Saved setups (layouts of closed windows), most recently used first. */
+  /** Saved setups (layouts of closed windows), with recovered setups first. */
   | { type: 'setups'; setups: SetupSummary[] };
 
 /** Enough of a saved setup to list it without shipping its whole tree. */
 export interface SetupSummary {
+  restore?: { windowId: number; token: string }[];
   id: string;
   name: string;
   essentials: { url: string; title: string }[];
   itemCount: number;
   folderCount: number;
   lastUsed: number;
+  recovered?: boolean;
 }
 
 const MAX_IDS = 5000;
@@ -412,6 +417,13 @@ function parsePinMessage(m: Record<string, unknown>): PinMessage | null {
     case 'setupApply':
       return isNodeId(m.setupId) && isId(m.windowId)
         ? { type: 'setupApply', setupId: m.setupId, windowId: m.windowId }
+        : null;
+    case 'setupAssociate':
+      return isNodeId(m.setupId) &&
+        isId(m.windowId) &&
+        typeof m.token === 'string' &&
+        m.token.length === 36
+        ? { type: 'setupAssociate', setupId: m.setupId, windowId: m.windowId, token: m.token }
         : null;
     case 'setupRename':
       return isNodeId(m.setupId) && isLayoutName(m.name)

@@ -52,6 +52,12 @@ const valid = [
   { type: 'setWindowCollapsed', windowId: 1, otherWindowId: 2, collapsed: true },
   { type: 'setupOpen', setupId: L },
   { type: 'setupApply', setupId: L, windowId: 3 },
+  {
+    type: 'setupAssociate',
+    setupId: L,
+    windowId: 3,
+    token: 'f91f267a-47de-4d69-bbfe-76fc5da41af8',
+  },
   { type: 'setupRename', setupId: L, name: 'Morning' },
   { type: 'setupDelete', setupId: L },
 ] as const;

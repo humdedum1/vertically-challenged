@@ -178,6 +178,10 @@ function applySetup(u: SetupSummary): void {
   status = `Applying “${u.name}” to this window…`;
 }
 
+function associateSetup(u: SetupSummary, windowId: number, token: string): void {
+  tabState.send({ type: 'setupAssociate', setupId: u.id, windowId, token });
+}
+
 function startRenameSetup(u: SetupSummary): void {
   confirmDeleteSetup = null;
   renamingSetup = { id: u.id, value: u.name };
@@ -274,8 +278,12 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
     {#if setups.length === 0}
       <p class="message">No saved window setups — closing a window that has Staples or folders saves it here.</p>
     {:else}
+      {#if tabState.incognito === false && setups.some((u) => u.restore?.some((r) => r.windowId === tabState.windowId))}
+        <p class="message">Choose which saved setup belongs to this window.</p>
+      {/if}
       <ul class="list setups" aria-label="Window setups">
         {#each setups as u (u.id)}
+          {@const choice = u.restore?.find((r) => r.windowId === tabState.windowId)}
           <li class="item">
             <div class="head">
               <div class="meta setup-meta">
@@ -296,6 +304,7 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
                   <span class="name" title={u.name}>{u.name}</span>
                 {/if}
                 <span class="sub">
+                  {#if u.recovered}Recovered ·{/if}
                   {#if setupCounts(u)}{setupCounts(u)} ·{/if}
                   <time
                     datetime={new Date(u.lastUsed).toISOString()}
@@ -324,7 +333,11 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
                 <Button variant="tonal" onclick={() => openSetup(u)}>Open in new window</Button>
                 <!-- An incognito window's layout is session-only; the worker refuses there too. -->
                 {#if tabState.incognito === false}
-                  <Button variant="text" onclick={() => applySetup(u)}>Apply to this window</Button>
+                  {#if choice}
+                    <Button variant="text" onclick={() => associateSetup(u, choice.windowId, choice.token)}>Match this window</Button>
+                  {:else}
+                    <Button variant="text" onclick={() => applySetup(u)}>Apply to this window</Button>
+                  {/if}
                 {/if}
                 <Button variant="text" onclick={() => startRenameSetup(u)}>Rename</Button>
                 <Button variant="text" onclick={() => (confirmDeleteSetup = u.id)}>Delete</Button>

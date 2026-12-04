@@ -314,7 +314,7 @@ async function pinMove(
 ): Promise<string | null> {
   const { windowId, nodeId, toWindowId, dest } = msg;
   if (windowId === toWindowId) {
-    await pins.mutate(windowId, (l) => moveNode(l, nodeId, dest));
+    await pins.mutate(windowId, (l) => moveNode(l, nodeId, dest), nodeId);
     return null;
   }
   const hit = findNode(pins.layoutOf(windowId), nodeId);

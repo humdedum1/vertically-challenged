@@ -1327,13 +1327,14 @@ describe('PinManager when Chrome replaces a tab id', () => {
     await pins.loaded;
     await settle();
 
-    pins.onReplaced(20, 10);
+    const swap = pins.onReplaced(20, 10);
     t.resync(1, [
       pinned(20, 1, 'https://a.com/', { discarded: true }),
       pinned(11, 1, 'https://b.com/'),
       tab(12),
     ]);
-    await pins.afterFlush([1]);
+    swap.lookup(t.store.get(20));
+    await pins.afterFlush([1], new Map([[1, t.store.snapshot(1).tabs]]));
     await settle();
 
     const l = pins.layoutOf(1);
@@ -1537,6 +1538,101 @@ it('keeps the full named-window fingerprint when shutdown removes tabs in separa
 });
 
 describe('layout backups', () => {
+  it('binds an independent import while a relevant peer import waits for replacement', async () => {
+    const source = pinned(10, 1, 'https://held.test/');
+    const peer = pinned(20, 2, 'https://independent.test/');
+    const t = setup({ windows: { 1: [source], 2: [peer] } });
+    const batch = {};
+    const requestResync = vi.fn(() => batch);
+    const pins = new PinManager({ ...t.deps, requestResync });
+    await pins.loaded;
+    await settle();
+    const first = pins.layoutOf(1).id;
+    const replacement = pins.onReplaced(11, 10);
+    const held = layout(9, [], { name: 'Held import', essentials: [item('held', source.url)] });
+    const independent = layout(8, [], {
+      name: 'Independent import',
+      essentials: [item('peer', peer.url)],
+    });
+
+    expect(await pins.restoreBackupLayouts([held, independent])).toBe(2);
+    expect(pins.layoutOf(1).id).toBe(first);
+    expect(pins.layoutOf(2)).toMatchObject({ name: independent.name, essentials: [{ tabId: 20 }] });
+    expect(pins.setups().map((s) => s.name)).toEqual([held.name]);
+    expect(requestResync).not.toHaveBeenCalled();
+
+    const tail = pinned(11, 1, source.url);
+    replacement.lookup(tail);
+    t.resync(1, [tail]);
+    await pins.afterFlush([1], new Map([[1, [tail]]]));
+    expect(pins.isReplacing(1)).toBe(false);
+    expect(requestResync).toHaveBeenCalledWith(1, true);
+    await pins.afterFlush([1], new Map([[1, [tail]]]), new Set(), () => true, batch);
+    await settle();
+    expect(pins.layoutOf(1)).toMatchObject({ name: held.name, essentials: [{ tabId: 11 }] });
+    expect(pins.setups()).toHaveLength(0);
+    const saved = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    expect(saved.bindings).toEqual(
+      expect.arrayContaining([1, 2].map((w) => ({ windowId: w, layoutId: pins.layoutOf(w).id }))),
+    );
+  });
+
+  it.each(['distinct after release', 'tied after release'])(
+    'includes a held rival even while its source pin is absent (%s)',
+    async (scenario) => {
+      const url = 'https://shared.test/';
+      const source = pinned(10, 1, url);
+      const peer = pinned(20, 2, url);
+      const ordinary = tab(12, { windowId: 1, url: 'https://ordinary.test/' });
+      const t = setup({ windows: { 1: [source, ordinary], 2: [peer] } });
+      const batch = {};
+      const requestResync = vi.fn(() => batch);
+      const pins = new PinManager({ ...t.deps, requestResync });
+      await pins.loaded;
+      await settle();
+      const first = pins.layoutOf(1).id;
+      const second = pins.layoutOf(2).id;
+      const replacement = pins.onReplaced(11, 10);
+      t.resync(1, [ordinary]);
+      await pins.afterFlush([1]);
+      const backup = layout(9, [], { name: 'Imported', essentials: [item('shared', url)] });
+
+      expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+      expect(pins.layoutOf(1).id).toBe(first);
+      expect(pins.layoutOf(2).id).toBe(second);
+      const [saved] = pins.setups();
+      if (!saved) throw new Error('Expected a manual setup while the rival is held');
+      expect(requestResync).not.toHaveBeenCalled();
+
+      const distinct = scenario === 'distinct after release';
+      const tail = pinned(11, 1, distinct ? 'https://distinct.test/' : url);
+      replacement.lookup(tail);
+      t.resync(1, [tail, ordinary]);
+      await pins.afterFlush([1], new Map([[1, [tail, ordinary]]]));
+      expect(pins.isReplacing(1)).toBe(false);
+      expect(requestResync.mock.calls).toEqual([
+        [1, true],
+        [2, true],
+      ]);
+      const reads = new Map([
+        [1, [tail, ordinary]],
+        [2, [peer]],
+      ]);
+      await pins.afterFlush([1, 2], reads, new Set(), () => true, batch);
+
+      expect(pins.layoutOf(1).id).toBe(first);
+      if (distinct) {
+        expect(pins.layoutOf(2)).toMatchObject({ id: saved.id, essentials: [{ tabId: 20 }] });
+        expect(pins.setups()).toHaveLength(0);
+      } else {
+        expect(pins.layoutOf(2).id).toBe(second);
+        expect(pins.setups()).toEqual([saved]);
+        expect(await pins.applySetup(saved.id, 2)).toBeNull();
+        expect(pins.layoutOf(2).essentials).toMatchObject([{ homeUrl: url, tabId: null }]);
+      }
+    },
+  );
+
   it('exports normal layouts, imports fresh dormant setups and leaves live windows alone', async () => {
     const t = setup({ windows: { 1: [pinned(1, 1, 'https://mail.test/')] } });
     const pins = new PinManager(t.deps);

@@ -110,6 +110,7 @@ export const MOVING_KEY = 'vc:moving';
  */
 export const LATE_KEY = 'vc:late';
 const PERSIST_DELAY_MS = 250;
+const PERSIST_RETRY_MS = 10_000;
 const LAST_USED_THROTTLE_MS = 60_000;
 /** How long Chrome gets to report a batch of moves before it is re-planned. */
 const SETTLE_TIMEOUT_MS = 1000;
@@ -260,7 +261,9 @@ export class PinManager {
   private queue: Promise<unknown>;
   private writes: Promise<unknown> = Promise.resolve();
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
+  private retrying = false;
   private dirty = { local: false, session: false };
+  private sessionLayoutIds = new Set<string>();
   private lastSetups = '[]';
   private lastMoving = '[]';
   /** Tabs our own commands are pinning into a window, or (null) closing or unpinning; see reconcile's `pending`. */
@@ -328,16 +331,16 @@ export class PinManager {
     const [l = {}, s = {}, a = {}, mv = {}, lt = {}] = raw;
     const saved = parseLayoutStore(l[LAYOUTS_KEY]);
     const priv = parseLayoutStore(s[INCOGNITO_LAYOUTS_KEY]);
-    // Each area only ever holds its own kind; anything else is ignored.
+    const alive = a[ALIVE_KEY] === true;
     for (const x of saved.layouts) if (!x.incognito) this.layouts.set(x.id, x);
-    for (const x of priv.layouts) if (x.incognito) this.layouts.set(x.id, x);
 
-    if (a[ALIVE_KEY] === true) {
+    if (alive) {
       const taken = new Set<string>();
-      for (const b of [...saved.bindings, ...priv.bindings]) {
+      for (const b of saved.bindings) {
         // A layout bound to two windows would have reconcile hand items back and forth.
         if (
           this.layouts.has(b.layoutId) &&
+          this.incognitoOf(b.windowId) !== true &&
           !this.bindings.has(b.windowId) &&
           !taken.has(b.layoutId)
         ) {
@@ -345,6 +348,10 @@ export class PinManager {
           taken.add(b.layoutId);
         }
       }
+    }
+    this.restoreSessionLayouts(priv);
+
+    if (alive) {
       // Windows closed while the worker was gone. An empty list means the query failed,
       // and dropping every binding on that basis would duplicate all layouts.
       const live = new Set(this.deps.windows().map((w) => w.id));
@@ -388,8 +395,7 @@ export class PinManager {
       }
       const bound = new Set(this.bindings.values());
       for (const [id, x] of this.layouts) {
-        if (x.incognito) this.layouts.delete(id);
-        else if (!bound.has(id))
+        if (!bound.has(id))
           this.layouts.set(
             id,
             withTabIds(x, () => null),
@@ -399,6 +405,25 @@ export class PinManager {
       this.tryMatch();
     }
     this.lastSetups = JSON.stringify(this.setups());
+  }
+
+  private restoreSessionLayouts(saved: LayoutStore): void {
+    const layouts = new Map(saved.layouts.map((l) => [l.id, l]));
+    this.sessionLayoutIds = new Set(layouts.keys());
+    let recovered = 0;
+    for (const { windowId, layoutId } of saved.bindings) {
+      const layout = layouts.get(layoutId);
+      // Disk is authoritative on overlap. A normal fallback needs a confirmed live
+      // normal window, so it cannot resurrect a closed setup.
+      if (!layout || this.layouts.has(layoutId) || this.bindings.has(windowId)) continue;
+      const incognito = this.incognitoOf(windowId);
+      if (layout.incognito ? incognito === false : incognito !== false) continue;
+      this.layouts.set(layoutId, layout);
+      this.bindings.set(windowId, layoutId);
+      if (layout.incognito) recovered++;
+      else this.markDirty(false);
+    }
+    if (recovered !== layouts.size) this.markDirty(true);
   }
 
   /**
@@ -903,10 +928,8 @@ export class PinManager {
         return l;
       });
       // Flush older snapshots first, then save before reporting a successful restore.
-      if (this.persistTimer !== null) {
-        clearTimeout(this.persistTimer);
-        this.persist();
-      }
+      await this.writes;
+      if (this.persistTimer !== null && !this.retrying) this.persist();
       const data = this.storeFor(false);
       data.layouts.push(...restored);
       const write = this.writes.then(() => this.deps.storage.local.set({ [LAYOUTS_KEY]: data }));
@@ -2274,16 +2297,31 @@ export class PinManager {
     if (this.noPersist) return;
     if (incognito) this.dirty.session = true;
     else this.dirty.local = true;
-    if (this.persistTimer === null) {
-      this.persistTimer = setTimeout(() => this.persist(), PERSIST_DELAY_MS);
-    }
+    if (this.persistTimer === null || this.retrying) this.schedulePersist(PERSIST_DELAY_MS);
   }
 
-  /** Queued like src/background/sessions.ts `mutate`, so two writes never land out of order. */
+  private schedulePersist(delay: number): void {
+    if (this.persistTimer !== null) clearTimeout(this.persistTimer);
+    const timer = setTimeout(() => {
+      void this.writes.then(() => {
+        void this.exclusive(() => {
+          if (this.persistTimer === timer) this.persist();
+        });
+      });
+    }, delay);
+    this.persistTimer = timer;
+    this.retrying = delay === PERSIST_RETRY_MS;
+  }
+
+  /** Capture after earlier edits and imports. Writes can run while editing continues. */
   private persist(): void {
+    if (this.persistTimer !== null) clearTimeout(this.persistTimer);
     this.persistTimer = null;
+    this.retrying = false;
     const { local, session } = this.dirty;
     this.dirty = { local: false, session: false };
+    const normal = this.storeFor(false);
+    const privateData = this.storeFor(true);
     const alive = this.aliveDue;
     this.aliveDue = false;
     const late = this.lateDirty
@@ -2294,20 +2332,48 @@ export class PinManager {
         }
       : null;
     this.lateDirty = false;
-    const data = { local: this.storeFor(false), session: this.storeFor(true) };
-    this.writes = this.writes
-      .then(async () => {
-        if (local) await this.deps.storage.local.set({ [LAYOUTS_KEY]: data.local });
-        // After the local write, so a wake never trusts bindings that weren't saved.
-        if (session || alive || late) {
-          await this.deps.storage.session.set({
-            [INCOGNITO_LAYOUTS_KEY]: data.session,
-            ...(alive ? { [ALIVE_KEY]: true } : {}),
-            ...(late ? { [LATE_KEY]: late } : {}),
-          });
+    const save = async (area: 'local' | 'session', key: string, data: unknown) => {
+      try {
+        await this.deps.storage[area].set({ [key]: data });
+        return true;
+      } catch (err) {
+        console.warn('[vc] saving layouts failed', key, err);
+        return false;
+      }
+    };
+
+    this.writes = this.writes.then(async () => {
+      const localSaved = !local || (await save('local', LAYOUTS_KEY, normal));
+      if (!localSaved) this.dirty.local = true;
+
+      if (session) {
+        // An already provisionally saved layout can stay in session while its move to
+        // disk fails. Keep the current normal copy, and only while it is still bound.
+        const bindings = localSaved
+          ? []
+          : normal.bindings.filter(({ layoutId }) => this.sessionLayoutIds.has(layoutId));
+        const ids = new Set(bindings.map(({ layoutId }) => layoutId));
+        privateData.bindings.push(...bindings);
+        privateData.layouts.push(...normal.layouts.filter(({ id }) => ids.has(id)));
+        if (await save('session', INCOGNITO_LAYOUTS_KEY, privateData)) {
+          this.sessionLayoutIds = new Set(privateData.layouts.map(({ id }) => id));
+        } else {
+          this.dirty.session = true;
         }
-      })
-      .catch((err: unknown) => console.warn('[vc] saving layouts failed', err));
+        // The next successful local save must also clean up the temporary copies.
+        if (ids.size) this.dirty.session = true;
+      }
+
+      // Publish startup metadata after its local snapshot is durable. A failed marker
+      // must not block the layout data or the other marker.
+      if (late && (!localSaved || !(await save('session', LATE_KEY, late)))) this.lateDirty = true;
+      if (alive && (!localSaved || !(await save('session', ALIVE_KEY, true)))) this.aliveDue = true;
+      if (
+        this.persistTimer === null &&
+        (this.dirty.local || this.dirty.session || this.aliveDue || this.lateDirty)
+      )
+        this.schedulePersist(PERSIST_RETRY_MS);
+    });
   }
 
   /**

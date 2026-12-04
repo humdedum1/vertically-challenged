@@ -72,6 +72,36 @@ describe('reconcile', () => {
     expect(r.moves).toEqual([]);
   });
 
+  it('makes the first real page home while the home is still a new-tab page', () => {
+    const fresh = { ...item('a', 1), homeUrl: 'chrome://newtab/', lastUrl: 'chrome://newtab/' };
+    const l = layout([], [fresh, item('b', 2)]);
+    const r = run(l, [
+      pinnedTab(1, { url: 'https://site.com/' }),
+      pinnedTab(2, { url: 'https://other.com/' }),
+    ]);
+    const [a, b] = flattenItems(r.layout);
+    expect(a).toMatchObject({ homeUrl: 'https://site.com/', lastUrl: 'https://site.com/' });
+    // A real home is never replaced by navigating.
+    expect(b).toMatchObject({ homeUrl: 'https://example.com/2', lastUrl: 'https://other.com/' });
+  });
+
+  it('keeps a provisional new-tab home through Firefox about:blank, then promotes the first real page', () => {
+    const fresh = { ...item('a', 1), homeUrl: 'about:newtab', lastUrl: 'about:newtab' };
+    const blank = run(layout([], [fresh]), [pinnedTab(1, { url: 'about:blank' })]);
+    expect(flattenItems(blank.layout)[0]).toMatchObject({ homeUrl: 'about:newtab' });
+    const page = run(blank.layout, [pinnedTab(1, { url: 'https://site.com/' })]);
+    expect(flattenItems(page.layout)[0]).toMatchObject({
+      homeUrl: 'https://site.com/',
+      lastUrl: 'https://site.com/',
+    });
+  });
+
+  it('keeps an explicitly configured about:blank home', () => {
+    const own = { ...item('a', 1), homeUrl: 'about:blank', lastUrl: 'about:blank' };
+    const r = run(layout([], [own]), [pinnedTab(1, { url: 'https://site.com/' })]);
+    expect(flattenItems(r.layout)[0]).toMatchObject({ homeUrl: 'about:blank' });
+  });
+
   it('removes an item whose tab was unpinned', () => {
     const l = layout([], [item('a', 1), item('b', 2)]);
     const r = run(l, [pinnedTab(2), tab(1), tab(3)]);

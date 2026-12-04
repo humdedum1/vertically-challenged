@@ -416,8 +416,9 @@ export class PinManager {
       // Disk is authoritative on overlap. A normal fallback needs a confirmed live
       // normal window, so it cannot resurrect a closed setup.
       if (!layout || this.layouts.has(layoutId) || this.bindings.has(windowId)) continue;
-      const incognito = this.incognitoOf(windowId);
-      if (layout.incognito ? incognito === false : incognito !== false) continue;
+      if (!layout.incognito && this.incognitoOf(windowId) !== false) continue;
+      // A private flag can also mean the window was unobserved. Session bindings refer
+      // to the same browser-session window; reconcile checks its current privacy mode.
       this.layouts.set(layoutId, layout);
       this.bindings.set(windowId, layoutId);
       if (layout.incognito) recovered++;

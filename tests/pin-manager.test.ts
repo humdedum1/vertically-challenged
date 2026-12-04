@@ -1,5 +1,7 @@
 import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CommandDeps } from '../src/background/commands';
+import { runPinCommand } from '../src/background/pins/commands';
 import {
   ALIVE_KEY,
   LATE_KEY,
@@ -606,12 +608,97 @@ describe('PinManager persistence', () => {
     const wake = setup({ windows, incognito: [2] });
     const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
     await active.loaded;
-    expect(active.layoutOf(2).name).toBe('Private');
+    const secret = pins.layoutOf(2);
+    expect(active.layoutOf(2)).toMatchObject({ id: secret.id, name: 'Private', incognito: true });
     failure.mockImplementation(write);
     await vi.advanceTimersByTimeAsync(250);
     expect(t.session.data.get(ALIVE_KEY)).toBe(true);
     expect(t.session.data.has(LATE_KEY)).toBe(true);
+    expect(active.layoutOf(1).id).not.toBe(secret.id);
+    expect(disk(t).layouts.map(({ id }) => id)).not.toContain(secret.id);
     expect(JSON.stringify(disk(t))).not.toContain('private.test');
+    expect(active.syncWorkspaces()).toEqual([]);
+    expect(await active.backupLayouts()).toEqual([]);
+  });
+
+  it.each(['normal', 'unknown'])(
+    'recovers an acknowledged provisional window on a %s wake',
+    async (status) => {
+      const t = setup({ windows: { 6: [] }, session: { [ALIVE_KEY]: true } });
+      const first = new PinManager(t.deps);
+      await first.loaded;
+      const commands = {} as CommandDeps;
+      await runPinCommand(
+        { type: 'renameWindow', windowId: 7, name: 'User edit' },
+        first,
+        commands,
+      );
+      await runPinCommand(
+        {
+          type: 'folderCreate',
+          windowId: 7,
+          name: 'Saved folder',
+          dest: { zone: 'pinned', folderId: null, index: 0 },
+          itemIds: [],
+        },
+        first,
+        commands,
+      );
+      await settle();
+      const { id, pinned } = first.layoutOf(7);
+      expect(pinned).toEqual([expect.objectContaining({ kind: 'folder', name: 'Saved folder' })]);
+      const edit = { id, name: 'User edit', pinned };
+      const binding = { windowId: 7, layoutId: id };
+      expect(session(t)).toEqual(
+        stored([expect.objectContaining({ ...edit, incognito: true })], [binding]),
+      );
+      expect(disk(t)?.layouts.map((l) => l.id) ?? []).not.toContain(id);
+
+      vi.clearAllTimers();
+      const tabs = [tab(70, { windowId: 7, url: 'https://normal.test/' })];
+      const windows = { 6: [], 7: tabs };
+      const wake = setup({ windows: status === 'normal' ? windows : {} });
+      const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+      await active.loaded;
+      if (status === 'unknown') {
+        await settle();
+        expect(active.layoutOf(7)).toMatchObject({ ...edit, incognito: true });
+        expect(session(t).bindings).toEqual([binding]);
+        expect(disk(t)?.layouts.map((l) => l.id) ?? []).not.toContain(id);
+        expect(active.syncWorkspaces()).toEqual([]);
+        expect(await active.backupLayouts()).toEqual([]);
+        wake.resync(7, tabs);
+        wake.setWindows([{ id: 7, incognito: false, focused: false }]);
+      }
+      await active.afterFlush([7]);
+      await settle();
+      const promoted = { ...edit, incognito: false };
+      expect(active.layoutOf(7)).toMatchObject(promoted);
+      expect(disk(t).layouts).toContainEqual(expect.objectContaining(promoted));
+      expect(disk(t).bindings).toContainEqual(binding);
+      expect(session(t).layouts).toEqual([]);
+
+      vi.clearAllTimers();
+      const next = setup({ windows });
+      const again = new PinManager({ ...next.deps, storage: t.deps.storage });
+      await again.loaded;
+      expect(again.layoutOf(7)).toMatchObject(promoted);
+    },
+  );
+
+  it('never attaches a legacy private session layout without a window binding', async () => {
+    const url = 'https://private.test/';
+    const orphan = layout(1, [item('secret', url)], { incognito: true, name: 'Private' });
+    const t = setup({
+      windows: { 7: [pinned(70, 7, url)] },
+      session: { [ALIVE_KEY]: true, [INCOGNITO_LAYOUTS_KEY]: stored([orphan]) },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(pins.layoutOf(7).id).not.toBe(orphan.id);
+    expect(disk(t).layouts.map(({ id }) => id)).not.toContain(orphan.id);
+    expect(session(t).layouts).toEqual([]);
   });
 
   it.each([ALIVE_KEY, LATE_KEY, INCOGNITO_LAYOUTS_KEY])(

@@ -106,6 +106,7 @@ async function reviewFixture({
   plain = false,
   peer,
   restoredStore,
+  bootTabs,
 }: {
   dormantUrl?: string;
   dormantInOtherWindow?: boolean;
@@ -113,6 +114,8 @@ async function reviewFixture({
   plain?: boolean;
   peer?: 'normal' | 'private' | 'unread';
   restoredStore?: LayoutStore;
+  /** What the browser reports at startup, when it differs from the saved tabs. */
+  bootTabs?: ReturnType<typeof tab>[];
 } = {}) {
   const id = 'l0000000001';
   const boot = [tab(10), tab(11, 1), tab(12, 2)];
@@ -190,7 +193,7 @@ async function reviewFixture({
       return { [LATE_KEY]: { until: Date.now() + 60_000, candidates: [], matched: [1] } };
     return {};
   });
-  api.tabs.query.mockReset().mockResolvedValue(boot);
+  api.tabs.query.mockReset().mockResolvedValue(bootTabs ?? boot);
   api.tabGroups.query.mockReset().mockResolvedValue([]);
   const emit = (event: { addListener: ReturnType<typeof vi.fn> }, ...args: unknown[]) => {
     const listener = event.addListener.mock.calls[0]?.[0];
@@ -959,6 +962,62 @@ it.each(['first read', 'retry', 'exhaustion', 'later panel edit'] as const)(
         'browser after drag',
       )
       .toEqual(exhausted ? [20, 11, 12, 60] : dragged);
+    expect(api.tabs.move).not.toHaveBeenCalled();
+  },
+);
+
+// Replacement tracking lives in worker memory. A restart inside the hold loses the chain:
+// the saved row keeps its place and home but goes dormant, and the tail gets its own row.
+// Nothing saved is lost. Pairing them would need the chain persisted to storage.session.
+it.each(['during the hold', 'after the hold settled'] as const)(
+  'restarts the background %s without losing the saved row',
+  async (when) => {
+    const w = await reviewFixture();
+    const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+    api.tabs.get.mockReturnValueOnce(lookup.promise);
+    w.replace(20, 10);
+    const strip = [tab(20), tab(11, 1), tab(12, 2)];
+    api.tabs.query.mockResolvedValue(strip);
+    await advance();
+    const settled = when === 'after the hold settled';
+    if (settled) {
+      lookup.resolve(tab(20));
+      await advance();
+    }
+    expect(w.rows()).toEqual([
+      ['i10', settled ? 20 : 10],
+      ['i11', 11],
+      ['i12', 12],
+    ]);
+    const restoredStore = api.storage.local.set.mock.calls.length ? persisted() : undefined;
+    // The worker stops: timers and the pending lookup die with it.
+    vi.clearAllTimers();
+    vi.clearAllMocks();
+    const resumed = await reviewFixture({ restoredStore, bootTabs: strip });
+    await advance(6000);
+
+    const layouts = [resumed.layout(), ...(settled ? [] : [savedLayout()])];
+    for (const layout of layouts) {
+      const folder = layout.pinned[0];
+      if (folder?.kind !== 'folder') throw new Error('Missing saved folder');
+      expect(folder.children[0]).toMatchObject({
+        id: itemId(10),
+        homeUrl: home,
+        tabId: settled ? 20 : null,
+      });
+      const tailRows = flattenItems(layout).filter((row) => row.tabId === 20);
+      expect(tailRows).toHaveLength(1);
+      if (!settled) {
+        // The gap: the tail is a second row next to the dormant original.
+        expect(tailRows[0]?.id).not.toBe(itemId(10));
+        expect(folder.children.map((row) => (row.kind === 'item' ? row.tabId : row.id))).toEqual([
+          null,
+          20,
+          11,
+          12,
+        ]);
+      } else expect(flattenItems(layout)).toHaveLength(3);
+    }
     expect(api.tabs.move).not.toHaveBeenCalled();
   },
 );

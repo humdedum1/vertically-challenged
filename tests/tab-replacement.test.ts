@@ -963,6 +963,80 @@ it.each(['first read', 'retry', 'exhaustion', 'later panel edit'] as const)(
   },
 );
 
+it('keeps the latest panel edit when a hold is released while an earlier move is in flight', async () => {
+  const w = await reviewFixture();
+  let strip = [tab(10), tab(11, 1), tab(12, 2)];
+  w.attach(strip);
+  await advance();
+  const order = (layout: WindowLayout) => flattenItems(layout).map((row) => row.tabId);
+  const move = (id: number, index: number) => {
+    const { next, event } = moveTab(strip, id, index);
+    strip = next;
+    w.emit(api.tabs.onMoved, id, event);
+  };
+  // The first browser move stays unresolved until the end of the hold.
+  const firstMove = Promise.withResolvers<void>();
+  let held: [number, number] | undefined;
+  api.tabs.move.mockImplementationOnce(async (id, { index }) => {
+    held = [id, index];
+    await firstMove.promise;
+    move(id, index);
+  });
+  api.tabs.move.mockImplementation(async (id, { index }) => move(id, index));
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(12),
+    dest: { zone: 'pinned', folderId, index: 0 },
+  });
+  await advance();
+  expect(held).toBeDefined();
+  expect(order(w.layout())).toEqual([12, 10, 11]);
+
+  const tail = tab(20);
+  const lookup = Promise.withResolvers<typeof tail>();
+  api.tabs.get.mockReturnValueOnce(lookup.promise);
+  w.replace(20, 10);
+  strip = [tail, ...strip.slice(1)];
+  api.tabs.query.mockResolvedValue(strip);
+  await advance();
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(11),
+    dest: { zone: 'pinned', folderId, index: 0 },
+  });
+  expect(order(w.layout())).toEqual([11, 12, 10]);
+
+  // Release the hold while Chrome still shows the order from before both edits.
+  lookup.resolve(tail);
+  await advance();
+  expect.soft(order(w.layout()), 'panel at release').toEqual([11, 12, 20]);
+  firstMove.resolve();
+  await advance(6000);
+  const intended = [11, 12, 20];
+  expect.soft(order(w.layout()), 'panel').toEqual(intended);
+  expect.soft(order(savedLayout()), 'storage').toEqual(intended);
+  expect
+    .soft(
+      strip.map((t) => t.id),
+      'browser',
+    )
+    .toEqual(intended);
+
+  // Once the moves settle, a native drag is the user's order.
+  api.tabs.move.mockClear();
+  move(20, 0);
+  await advance(6000);
+  const dragged = [20, 11, 12];
+  expect(order(w.layout()), 'panel after drag').toEqual(dragged);
+  expect(order(savedLayout()), 'storage after drag').toEqual(dragged);
+  expect(strip.map((t) => t.id)).toEqual(dragged);
+  expect(api.tabs.move).not.toHaveBeenCalled();
+});
+
 it.each(['no edit', 'rename', 'dormant move', 'append'])(
   'accepts native order during a replacement with %s',
   async (edit) => {

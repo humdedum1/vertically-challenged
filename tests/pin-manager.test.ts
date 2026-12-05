@@ -268,6 +268,33 @@ describe('synced workspace commands', () => {
     }
   });
 
+  it('leaves no layout bound to an unknown destination it refused (#56)', async () => {
+    const t = await synced({ ...plain, look: { name: 'Styled' } });
+    expect(await t.act('apply', 999)).toBe(privateRefusal);
+    // No public read can ask without creating the binding this test looks for.
+    const { bindings } = t.pins as unknown as { bindings: Map<number, string> };
+    expect(bindings.has(999)).toBe(false);
+  });
+
+  it('applies a styled workspace without replacing the look the window already has (#56)', async () => {
+    const t = await synced({
+      ...plain,
+      look: { name: 'Research', themeId: 'nord', accent: 'blue' },
+      tabs: [{ url: 'https://pinned.test/', title: 'Pinned', pinned: true, group: null }],
+      layout: { essentials: [0], pinned: [] },
+    });
+    await t.pins.loaded;
+    await t.pins.mutate(1, (l) => ({ ...l, themeId: 'dracula', density: 'compact' }));
+    expect(await t.act('apply')).toBe('Added “Display name” to this window');
+    expect(t.pins.layoutOf(1)).toMatchObject({
+      name: 'Research',
+      themeId: 'dracula',
+      density: 'compact',
+      accent: 'blue',
+      essentials: [{ homeUrl: 'https://pinned.test/' }],
+    });
+  });
+
   it('opens a legacy workspace using its v1 display name as the window name', async () => {
     const t = await synced({ tabs: plain.tabs, groups: plain.groups }, 1);
     expect(await t.act('open')).toBeNull();
@@ -891,6 +918,26 @@ describe('PinManager restoreLayout', () => {
 
     expect(pins.layoutOf(1)).toMatchObject({ name: 'Research', accent: 'green' });
     expect(pins.layoutOf(2)).toMatchObject({ name: 'Mine', accent: 'green' });
+  });
+
+  it('binds nothing for a restored window with neither pinned tabs nor a look (#56)', async () => {
+    const t = setup({
+      windows: { 1: [tab(10, { windowId: 1 })] },
+      session: { [ALIVE_KEY]: true },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const before = structuredClone(t.local.data.get(LAYOUTS_KEY) ?? null);
+
+    // A synced window always carries a look, empty for an unnamed one (`savedFromLayout`).
+    await pins.restoreLayout(async (report) =>
+      report({ windowId: 1, essentials: [], pinned: [], look: {} }),
+    );
+    await settle();
+
+    expect(t.local.data.get(LAYOUTS_KEY) ?? null).toEqual(before);
+    expect(t.session.data.get(INCOGNITO_LAYOUTS_KEY)).toBeUndefined();
   });
 
   it('stops creating items at MAX_ITEMS; the rest stay plain tabs', async () => {

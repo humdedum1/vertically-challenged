@@ -805,6 +805,17 @@ export class PinManager {
   }
 
   /**
+   * Whether the window's layout is (or would be) incognito, without binding one to it: a
+   * refused request for a window that never opened leaves nothing behind. Unknown is
+   * incognito, like `layoutOf`.
+   */
+  isIncognito(windowId: number): boolean {
+    const id = this.bindings.get(windowId);
+    const bound = id === undefined ? undefined : this.layouts.get(id);
+    return bound ? bound.incognito : (this.incognitoOf(windowId) ?? true);
+  }
+
+  /**
    * Tabs are the surest sign (an incognito window holds only incognito tabs), then the
    * window list; null when neither knows yet. Callers fail closed and treat null as
    * incognito, so a window's URLs never reach the disk before it is known to be normal.
@@ -1538,6 +1549,9 @@ export class PinManager {
 
   private bindRestored(r: RestoredLayout): void {
     if (this.closed.has(r.windowId)) return;
+    // A synced window always carries a look, empty when unnamed: nothing to bind here.
+    const look = r.look && Object.keys(r.look).length ? r.look : undefined;
+    if (!look && !r.essentials.length && !r.pinned.length) return;
     let budget = MAX_ITEMS - flattenItems(this.layoutOf(r.windowId)).length;
     const bind = (n: RestoredItem): PinItem | null => {
       // Sessions restore schemes a layout can't store (ftp:); that tab stays a plain one.
@@ -1568,9 +1582,9 @@ export class PinManager {
     };
     const essentials = r.essentials.map(bind).filter((i): i is PinItem => i !== null);
     const pinned = walk(r.pinned);
-    if (!essentials.length && !pinned.length && !r.look) return;
+    if (!essentials.length && !pinned.length && !look) return;
     this.edit(r.windowId, (l) => {
-      const next = withLook(l, r.look);
+      const next = withLook(l, look);
       if (!essentials.length && !pinned.length) return next;
       return {
         ...next,

@@ -1,0 +1,277 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { startBackground } from '../src/background/index';
+import { ALIVE_KEY } from '../src/background/pins/pin-manager';
+import { fallbackRepairs, HELD_KEY, REPAIR_ALARM, windowGone } from '../src/background/read-repair';
+import type { TabInfo } from '../src/shared/types';
+
+// Issue #61, case 2: a failed or partial read is not evidence that tabs or a window are gone.
+
+const api = vi.hoisted(() => {
+  const event = () => ({ addListener: vi.fn() });
+  const area = () => ({
+    get: vi.fn(async (_key: unknown): Promise<Record<string, unknown>> => ({})),
+    set: vi.fn(async (_values: Record<string, unknown>) => {}),
+    remove: vi.fn(async (_key: unknown) => {}),
+  });
+  return {
+    tabs: {
+      create: vi.fn(),
+      get: vi.fn(),
+      query: vi.fn(),
+      update: vi.fn(async () => {}),
+      move: vi.fn(async () => {}),
+      onReplaced: event(),
+      onAttached: event(),
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      onActivated: event(),
+      onMoved: event(),
+      onDetached: event(),
+    },
+    windows: {
+      get: vi.fn(),
+      getAll: vi.fn(),
+      update: vi.fn(async () => {}),
+      onCreated: event(),
+      onRemoved: event(),
+      onFocusChanged: event(),
+    },
+    tabGroups: {
+      query: vi.fn(async () => []),
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      onMoved: event(),
+    },
+    runtime: {
+      id: 'fixture-extension',
+      getManifest: () => ({ version: '1.0.0' }),
+      onStartup: event(),
+      onInstalled: event(),
+      onMessage: event(),
+      onConnect: event(),
+    },
+    alarms: {
+      get: vi.fn(async () => undefined),
+      clear: vi.fn(async () => {}),
+      create: vi.fn(async () => {}),
+      onAlarm: event(),
+    },
+    storage: { local: area(), session: area(), sync: area(), onChanged: event() },
+    action: { onClicked: event(), setBadgeText: vi.fn(async () => {}) },
+    sidePanel: { setPanelBehavior: vi.fn(async () => {}) },
+    contextMenus: { onClicked: event() },
+    commands: { onCommand: event() },
+  };
+});
+vi.mock('wxt/browser', () => ({ browser: api }));
+
+type Raw = TabInfo & { index: number };
+const tab = (id: number, windowId: number, index: number): Raw => ({
+  id,
+  index,
+  windowId,
+  url: `https://site.test/${id}`,
+  title: `Tab ${id}`,
+  pinned: false,
+  incognito: false,
+  active: index === 0,
+  audible: false,
+  muted: false,
+  discarded: false,
+  loading: false,
+  groupId: -1,
+});
+const W1 = [tab(101, 1, 0), tab(102, 1, 1)];
+const W3 = [tab(301, 3, 0)];
+
+/** Per-window reads; `undefined` throws, a function is called for the result. */
+let reads: Record<number, Raw[] | undefined | (() => Promise<Raw[]>)>;
+let all: Raw[];
+let session: Record<string, unknown>;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.clearAllMocks();
+  reads = { 1: W1, 3: W3 };
+  all = [...W1, ...W3];
+  session = { [ALIVE_KEY]: true };
+  api.tabs.query.mockReset().mockImplementation(async (q: { windowId?: number }) => {
+    if (q.windowId === undefined) return all;
+    const r = reads[q.windowId];
+    if (r === undefined) throw new Error('Tabs cannot be read right now');
+    return typeof r === 'function' ? r() : r;
+  });
+  api.windows.getAll.mockReset().mockResolvedValue([
+    { id: 1, incognito: false, focused: true },
+    { id: 3, incognito: false, focused: false },
+  ]);
+  api.windows.get.mockReset().mockResolvedValue({ id: 3, incognito: false });
+  api.storage.session.get.mockImplementation(async (key) =>
+    typeof key === 'string' && key in session ? { [key]: session[key] } : {},
+  );
+  api.storage.session.set.mockImplementation(async (values) => {
+    Object.assign(session, values);
+  });
+});
+afterEach(() => vi.useRealTimers());
+
+const advance = (ms = 300) => vi.advanceTimersByTimeAsync(ms);
+/** Calls every listener registered on the event; returns the last one's result. */
+const emit = (event: { addListener: ReturnType<typeof vi.fn> }, ...args: unknown[]) => {
+  const listeners = event.addListener.mock.calls.map(([fn]) => fn as (...a: unknown[]) => unknown);
+  if (listeners.length === 0) throw new Error('Missing registered listener');
+  return listeners.map((fn) => fn(...args)).at(-1);
+};
+
+async function boot() {
+  startBackground();
+  await advance();
+  const panel = {
+    name: 'vc-panel',
+    sender: { id: 'fixture-extension' },
+    postMessage: vi.fn(),
+    onMessage: { addListener: vi.fn() },
+    onDisconnect: { addListener: vi.fn() },
+  };
+  emit(api.runtime.onConnect, panel);
+  const messages = () => panel.postMessage.mock.calls.map(([m]) => m);
+  /** The store's tab ids for a window, from a fresh subscription snapshot. */
+  const ids = async (windowId: number) => {
+    await emit(panel.onMessage, { type: 'subscribe', windowId: 1 });
+    const snap = messages()
+      .filter((m) => m.type === 'snapshot' && m.windowId === windowId)
+      .at(-1);
+    return (snap?.tabs as TabInfo[] | undefined)?.map((t) => t.id) ?? [];
+  };
+  /** Makes the worker re-read W3, as a tab arriving there does. */
+  const touchW3 = () => emit(api.tabs.onAttached, 301, { newWindowId: 3, newPosition: 0 });
+  return { ids, messages, touchW3 };
+}
+
+it('keeps a window whose targeted read fails, and repairs only that window from a fallback', async () => {
+  const w = await boot();
+  expect(await w.ids(1)).toEqual([101, 102]);
+
+  reads[3] = undefined;
+  // The fallback misses one of W1's tabs and omits W3.
+  all = [W1[0] as Raw];
+  w.touchW3();
+  await advance(20_000);
+
+  expect(await w.ids(1)).toEqual([101, 102]);
+  expect(await w.ids(3)).toEqual([301]);
+  expect(api.tabs.query).toHaveBeenCalledWith({});
+  expect(api.alarms.create).toHaveBeenCalledWith(REPAIR_ALARM, expect.anything());
+
+  // A fallback that has W3 repairs it, and still leaves W1 alone.
+  all = [W1[0] as Raw, tab(301, 3, 0), tab(302, 3, 1)];
+  emit(api.alarms.onAlarm, { name: REPAIR_ALARM });
+  await advance();
+  expect(await w.ids(3)).toEqual([301, 302]);
+  expect(await w.ids(1)).toEqual([101, 102]);
+
+  // A targeted read settles W3 and stops the retries.
+  reads[3] = [tab(302, 3, 0)];
+  emit(api.alarms.onAlarm, { name: REPAIR_ALARM });
+  await advance();
+  expect(await w.ids(3)).toEqual([302]);
+  expect(api.alarms.clear).toHaveBeenCalledWith(REPAIR_ALARM);
+  expect(session[HELD_KEY]).toEqual({});
+});
+
+it('settles a window only once the browser confirms it is gone', async () => {
+  const w = await boot();
+  reads[3] = undefined;
+  api.windows.get.mockRejectedValue(new Error('Invalid window ID: 3'));
+  w.touchW3();
+  await advance();
+  expect(await w.ids(3)).toEqual([]);
+  expect(api.alarms.create).not.toHaveBeenCalledWith(REPAIR_ALARM, expect.anything());
+});
+
+it('does not let a delayed read undo a newer tab event', async () => {
+  const w = await boot();
+  expect(await w.ids(3)).toEqual([301]);
+  const late = Promise.withResolvers<Raw[]>();
+  reads[3] = () => late.promise;
+  w.touchW3();
+  await advance();
+  emit(api.tabs.onRemoved, 301, { windowId: 3, isWindowClosing: false });
+  reads[3] = [tab(302, 3, 0)];
+  late.resolve([tab(301, 3, 0), tab(302, 3, 1)]);
+  await advance();
+
+  const resurrected = w
+    .messages()
+    .some(
+      (m) =>
+        m.type === 'patch' &&
+        m.patch.windowId === 3 &&
+        (m.patch.order as number[] | undefined)?.includes(301),
+    );
+  expect(resurrected).toBe(false);
+  expect(await w.ids(3)).toEqual([302]);
+});
+
+it('keeps the hold and its retry across a worker restart', async () => {
+  const w = await boot();
+  reads[3] = undefined;
+  w.touchW3();
+  await advance();
+  expect(session[HELD_KEY]).toEqual({ 3: [expect.objectContaining({ id: 301 })] });
+
+  // A new worker: the startup read omits W3 although the browser still lists it.
+  vi.clearAllMocks();
+  all = [...W1];
+  const next = await boot();
+  expect(await next.ids(3)).toEqual([301]);
+  expect(await next.ids(1)).toEqual([101, 102]);
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 3 });
+  expect(api.alarms.create).toHaveBeenCalledWith(REPAIR_ALARM, expect.anything());
+});
+
+it('holds a listed window that the startup read omits instead of treating it as empty', async () => {
+  all = [...W1];
+  reads[3] = undefined;
+  const w = await boot();
+  await advance();
+  expect(session[HELD_KEY]).toEqual({ 3: [] });
+  reads[3] = W3;
+  emit(api.alarms.onAlarm, { name: REPAIR_ALARM });
+  await advance();
+  expect(await w.ids(3)).toEqual([301]);
+  expect(session[HELD_KEY]).toEqual({});
+});
+
+it('keeps incognito tabs out of the stored hold', async () => {
+  const secret = { ...tab(301, 3, 0), incognito: true };
+  reads[3] = [secret];
+  all = [...W1, secret];
+  api.windows.getAll.mockResolvedValue([
+    { id: 1, incognito: false, focused: true },
+    { id: 3, incognito: true, focused: false },
+  ]);
+  const w = await boot();
+  reads[3] = undefined;
+  w.touchW3();
+  await advance();
+  expect(session[HELD_KEY]).toEqual({ 3: null });
+  expect(JSON.stringify(session)).not.toContain('site.test/301');
+});
+
+it('repairs a held window from a fallback only when no known tab is missing', () => {
+  const held = new Map([[3, [tab(301, 3, 0)]]]);
+  expect(fallbackRepairs(held, [...W1, tab(302, 3, 0)])).toEqual(new Map());
+  const repaired = fallbackRepairs(held, [tab(302, 3, 1), ...W1, tab(301, 3, 0)]);
+  expect([...repaired.keys()]).toEqual([3]);
+  expect(repaired.get(3)?.map((t) => t.id)).toEqual([301, 302]);
+});
+
+it('counts only a missing-window error as confirmed absence', () => {
+  expect(windowGone(new Error('Invalid window ID: 3'), 3)).toBe(true);
+  expect(windowGone(new Error('No window with id: 3.'), 3)).toBe(true);
+  expect(windowGone(new Error('Invalid window ID: 31'), 3)).toBe(false);
+  expect(windowGone(new Error('Tabs cannot be edited right now'), 3)).toBe(false);
+});

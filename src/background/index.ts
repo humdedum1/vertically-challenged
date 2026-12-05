@@ -1024,6 +1024,7 @@ export function startBackground(): void {
           msg.type === 'moveToNewWindow' ||
           msg.type === 'autoGroup' ||
           msg.type === 'setupOpen' ||
+          msg.type === 'folderNewTab' ||
           isSyncMessage(msg)
         ) {
           const text = `Couldn't complete that: ${err instanceof Error ? err.message : 'unknown error'}`;

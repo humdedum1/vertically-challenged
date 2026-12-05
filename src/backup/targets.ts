@@ -39,10 +39,62 @@ const unxml = (s: string): string =>
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, '&');
 
+const MAX_REDIRECTS = 3;
+const isRedirect = (res: Response): boolean =>
+  res.type === 'opaqueredirect' ||
+  (res.status >= 300 && res.status < 400 && res.headers.has('location'));
+
+/**
+ * Where a redirect from `from` points, or null when that can't be found out. Browsers hide the
+ * Location of a `redirect: 'manual'` reply (an opaque redirect), so ask again with no login and no
+ * body and let the browser follow: a destination on another origin learns only the address.
+ */
+async function redirectTarget(res: Response, from: string, fetcher: Fetch): Promise<string | null> {
+  if (res.type !== 'opaqueredirect') return new URL(res.headers.get('location') ?? '', from).href;
+  try {
+    const probe = await fetcher(from, { method: 'HEAD', credentials: 'omit', redirect: 'follow' });
+    return probe.redirected && probe.url ? probe.url : null;
+  } catch {
+    return null; // e.g. CORS refused at an origin the extension has no access to
+  }
+}
+
+/**
+ * Sends a Basic-auth request without ever letting the browser follow a redirect with the login:
+ * older browsers forward Authorization to whatever origin they are redirected to. `redirect: 'manual'`
+ * (not 'error') so a redirect can be told apart from a network failure and explained; same-origin
+ * redirects are followed here, with the login, and anything else stops before the login is sent.
+ */
+function sameOriginFetch(origin: string, fetcher: Fetch): Fetch {
+  return async (u, init) => {
+    let url = String(u);
+    for (let hop = 0; ; hop++) {
+      // No cookies: Nextcloud rejects (401, CSRF) a Basic-auth call that also carries a logged-in session.
+      const res = await fetcher(url, { ...init, credentials: 'omit', redirect: 'manual' });
+      if (!isRedirect(res)) return res;
+      if (hop >= MAX_REDIRECTS) throw new Error('WebDAV server redirected too many times');
+      const next = await redirectTarget(res, url, fetcher);
+      if (!next)
+        throw new Error(
+          'WebDAV server redirected the request and its new address couldn’t be checked, so the login was not sent. Enter the folder’s final address',
+        );
+      const to = new URL(next).origin;
+      if (to !== origin)
+        throw new Error(
+          `WebDAV server redirected to ${to}, which is not the configured server; the login was not sent. Enter the folder’s final address`,
+        );
+      url = next;
+    }
+  };
+}
+
 export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTarget {
-  // No cookies: Nextcloud rejects (401, CSRF) a Basic-auth call that also carries a logged-in session.
-  const f: Fetch = (u, init) => fetcher(u, { ...init, credentials: 'omit' });
   const base = c.url.replace(/\/+$/, '');
+  let origin = ''; // an invalid URL fails at fetch time, as before; any redirect then stops
+  try {
+    origin = new URL(base).origin;
+  } catch {}
+  const f = sameOriginFetch(origin, fetcher);
   const cred = new TextEncoder().encode(`${c.user}:${c.password}`);
   const auth = { Authorization: `Basic ${btoa(String.fromCharCode(...cred))}` };
   const file = (name: string) => `${base}/${encodeURIComponent(name)}`;

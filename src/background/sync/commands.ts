@@ -49,7 +49,7 @@ export async function runSyncCommand(
       );
       if (!ws) return GONE;
       await deps.pins.loaded;
-      if (msg.action === 'apply' && deps.pins.layoutOf(msg.windowId).incognito) return INCOGNITO;
+      if (msg.action === 'apply' && deps.pins.isIncognito(msg.windowId)) return INCOGNITO;
       const ordinary = ws.window.tabs.filter((t) => !t.pinned);
       const snapshot = {
         id: ws.id,

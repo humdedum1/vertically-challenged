@@ -89,11 +89,13 @@ function setup(
     workspaces: o.workspaces ?? [ws('laaaaaaaaaa')],
     sessions: o.sessions ?? [],
     prefs: o.prefs ?? { workspaces: true, sessions: true },
+    held: new Set<string>(),
   };
   const p = createSyncPublisher({
     sync,
     local,
     workspaces: async () => state.workspaces,
+    held: async () => state.held,
     sessions: async () => state.sessions,
     settings: async () => ({ intervalMinutes: 1, ...state.prefs }),
     platform: async () => 'linux',
@@ -282,6 +284,69 @@ describe('sync publisher', () => {
     };
     await p.now();
     expect((await status(local)).error).toBe('Sync storage is full');
+  });
+});
+
+describe('sync publisher while a window is uncertain (#61)', () => {
+  const A = 'laaaaaaaaaa';
+  const B = 'lbbbbbbbbbb';
+  const C = 'lcccccccccc';
+  const published = async (sync: ReturnType<typeof area>) =>
+    (await readSync(await sync.get(null))).docs[0]?.workspaces ?? [];
+
+  it('keeps a held workspace’s last published entry instead of downgrading it', async () => {
+    const { p, sync, state } = setup({ workspaces: [ws(A, 3), ws(B)] });
+    await p.now();
+    const before = (await published(sync)).find((w) => w.id === A);
+    // A restoring window has not claimed A yet: the layout alone would publish as a setup.
+    state.workspaces = [ws(B), { ...ws(A, 1), kind: 'setup' }, { ...ws(C), kind: 'setup' }];
+    state.held = new Set([A]);
+    await p.now();
+    const after = await published(sync);
+    expect(after.map((w) => [w.id, w.kind])).toEqual([
+      [B, 'window'],
+      [A, 'window'],
+      [C, 'setup'],
+    ]);
+    expect(after[1]).toEqual(before);
+  });
+
+  it('keeps a held workspace the current state leaves out', async () => {
+    const { p, sync, state } = setup({ workspaces: [ws(A, 3), ws(B)] });
+    await p.now();
+    state.workspaces = [ws(B)];
+    state.held = new Set([A]);
+    await p.now();
+    expect((await published(sync)).map((w) => w.id)).toEqual([B, A]);
+  });
+
+  it('publishes the current state once the window settles', async () => {
+    const { p, sync, state } = setup({ workspaces: [ws(A, 3), ws(B)] });
+    await p.now();
+    state.workspaces = [ws(B), { ...ws(A, 1), kind: 'setup' }];
+    state.held = new Set([A]);
+    await p.now();
+    state.held = new Set();
+    await p.now();
+    const after = await published(sync);
+    expect(after.map((w) => [w.id, w.kind])).toEqual([
+      [B, 'window'],
+      [A, 'setup'],
+    ]);
+  });
+
+  it('has nothing to hold on a first publish, and holds nothing when workspaces are off', async () => {
+    const { p, sync, state } = setup({ workspaces: [ws(B)] });
+    state.held = new Set([A]);
+    await p.now();
+    expect((await published(sync)).map((w) => w.id)).toEqual([B]);
+    state.workspaces = [ws(A), ws(B)];
+    state.held = new Set();
+    await p.now();
+    state.held = new Set([A]);
+    state.prefs = { workspaces: false, sessions: true };
+    await p.now();
+    expect(await published(sync)).toEqual([]);
   });
 });
 

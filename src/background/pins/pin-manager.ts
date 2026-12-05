@@ -224,6 +224,8 @@ export class PinManager {
   private readonly deferredWindowRemovals = new Set<number>();
   /** Batches of our own Chrome moves per window that haven't been observed yet. */
   private readonly inFlight = new Map<number, number>();
+  /** Whether the store's view of a window has no tab events queued behind it (last flush). */
+  private readFresh: (windowId: number) => boolean = () => true;
   private settled: Settled[] = [];
   private seq = 0;
   /** Re-plans per window since its pinned block last matched the layout. */
@@ -939,6 +941,7 @@ export class PinManager {
     // Earlier queued commands can see the updated store before this pass runs.
     for (const id of queryOnly) this.queryPins.set(id, now + REPLACEMENT_TIMEOUT_MS);
     return this.exclusive(() => {
+      this.readFresh = current;
       const verified = this.verifyReplacements(reads, current);
       const rebound = this.retryRestored(readBatch, (w) => (current(w) ? reads.get(w) : undefined));
       if (verified.size || reads.size) this.scheduleRestoreRetries();
@@ -1944,6 +1947,8 @@ export class PinManager {
     const resumed = this.resume.delete(windowId);
     const settling = this.settlePending(windowId);
     const pending = new Map([...this.pending].map(([id, p]) => [id, p.windowId]));
+    for (const [id, from] of this.unconfirmedTransfers())
+      if (!pending.has(id)) pending.set(id, from);
     const replacing = new Set<number>();
     if (this.replacements.size) {
       for (const t of tabs) if (t.pinned && this.replacements.has(t.id)) replacing.add(t.id);
@@ -2086,6 +2091,7 @@ export class PinManager {
    */
   private transferPinned(): Set<number> {
     const touched = new Set<number>();
+    const unconfirmed = this.unconfirmedTransfers();
     for (const [windowId, layoutId] of [...this.bindings]) {
       let layout = this.layouts.get(layoutId);
       if (!layout) continue;
@@ -2094,7 +2100,8 @@ export class PinManager {
         if (
           item.tabId === null ||
           this.pending.has(item.tabId) ||
-          this.replacements.has(item.tabId)
+          this.replacements.has(item.tabId) ||
+          unconfirmed.has(item.tabId)
         )
           continue;
         const t = this.deps.store.get(item.tabId);
@@ -2109,6 +2116,27 @@ export class PinManager {
       this.layouts.set(layoutId, layout);
     }
     return touched;
+  }
+
+  /**
+   * Saved rows whose tab the store shows pinned in another window while either window has
+   * tab events still queued: a read taken mid-drag can show a tab that has already come
+   * back. Mapped to the window whose layout holds the row, which keeps it until both ends
+   * are read again.
+   */
+  private unconfirmedTransfers(): Map<number, number> {
+    const held = new Map<number, number>();
+    for (const [windowId, layoutId] of this.bindings) {
+      const layout = this.layouts.get(layoutId);
+      if (!layout) continue;
+      for (const { tabId } of flattenItems(layout)) {
+        if (tabId === null) continue;
+        const t = this.deps.store.get(tabId);
+        if (!t?.pinned || t.windowId === windowId) continue;
+        if (!this.readFresh(windowId) || !this.readFresh(t.windowId)) held.set(tabId, windowId);
+      }
+    }
+    return held;
   }
 
   /** Appends to the window's pinned root; false when the window is gone or the layout is full. */

@@ -198,6 +198,43 @@ describe('webdav redirects (#54)', () => {
     });
   });
 
+  describe('state-changing requests are not replayed onto another resource', () => {
+    const NOT_REPEATED = 'so it was not repeated there';
+    it('does not repeat a DELETE answered with 303 See Other', async () => {
+      const { calls, f } = fake(() => redirectTo('https://cloud.example/dav/Backups/', 303));
+      await expect(webdavTarget(cfg, f).delete?.('a.vcb')).rejects.toThrow(NOT_REPEATED);
+      expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
+    });
+
+    it('does not repeat an opaque-redirected DELETE onto the folder', async () => {
+      const { calls, f } = fake((c) =>
+        c.method === 'HEAD' ? followedTo('https://cloud.example/dav/Backups/') : opaqueRedirect(),
+      );
+      await expect(webdavTarget(cfg, f).delete?.('a.vcb')).rejects.toThrow(NOT_REPEATED);
+      expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
+    });
+
+    it('repeats a PUT on 307 and reads through 303', async () => {
+      const { calls, f } = fake((c) => {
+        if (c.url.endsWith('/a.vcb'))
+          return redirectTo(
+            c.method === 'PUT' ? '/other/x' : '/b.vcb',
+            c.method === 'PUT' ? 307 : 303,
+          );
+        return new Response(new Uint8Array([1]), { status: 201 });
+      });
+      const t = webdavTarget(cfg, f);
+      await t.put('a.vcb', new Uint8Array([1]));
+      await t.get?.('a.vcb');
+      expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+        'PUT /dav/Backups/a.vcb',
+        'PUT /other/x',
+        'GET /dav/Backups/a.vcb',
+        'GET /b.vcb',
+      ]);
+    });
+  });
+
   it('gives up on a redirect loop on the same origin', async () => {
     let n = 0;
     const { calls, f } = fake(() => redirectTo(`/loop/${n++}`));

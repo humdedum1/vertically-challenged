@@ -45,18 +45,38 @@ const isRedirect = (res: Response): boolean =>
   (res.status >= 300 && res.status < 400 && res.headers.has('location'));
 
 /**
- * Where a redirect from `from` points, or null when that can't be found out. Browsers hide the
- * Location of a `redirect: 'manual'` reply (an opaque redirect), so ask again with no login and no
- * body and let the browser follow: a destination on another origin learns only the address.
+ * Where a redirect from `from` points and its status (0 when hidden), or null when that can't be
+ * found out. Browsers hide the Location of a `redirect: 'manual'` reply (an opaque redirect), so
+ * ask again with no login and no body and let the browser follow: a destination on another origin
+ * learns only the address.
  */
-async function redirectTarget(res: Response, from: string, fetcher: Fetch): Promise<string | null> {
-  if (res.type !== 'opaqueredirect') return new URL(res.headers.get('location') ?? '', from).href;
+async function redirectTarget(
+  res: Response,
+  from: string,
+  fetcher: Fetch,
+): Promise<{ url: string; status: number } | null> {
+  if (res.type !== 'opaqueredirect')
+    return { url: new URL(res.headers.get('location') ?? '', from).href, status: res.status };
   try {
     const probe = await fetcher(from, { method: 'HEAD', credentials: 'omit', redirect: 'follow' });
-    return probe.redirected && probe.url ? probe.url : null;
+    return probe.redirected && probe.url ? { url: probe.url, status: 0 } : null;
   } catch {
     return null; // e.g. CORS refused at an origin the extension has no access to
   }
+}
+
+const READS = new Set(['GET', 'HEAD', 'PROPFIND']);
+const leaf = (u: string): string => new URL(u).pathname.replace(/\/+$/, '').split('/').pop() ?? '';
+/**
+ * Reads are safe to repeat anywhere on the server. A PUT, DELETE or MKCOL is repeated on 307/308
+ * (same request, new place), never on 303 (see other: the server may already have acted), and
+ * otherwise (301/302, or hidden status) only when the resource name is unchanged, so a DELETE
+ * redirected to the folder is never sent to the folder.
+ */
+function mayRepeat(method: string, status: number, from: string, to: string): boolean {
+  if (READS.has(method.toUpperCase())) return true;
+  if (status === 303) return false;
+  return status === 307 || status === 308 || leaf(from) === leaf(to);
 }
 
 /**
@@ -78,12 +98,16 @@ function sameOriginFetch(origin: string, fetcher: Fetch): Fetch {
         throw new Error(
           'WebDAV server redirected the request and its new address couldn’t be checked, so the login was not sent. Enter the folder’s final address',
         );
-      const to = new URL(next).origin;
+      const to = new URL(next.url).origin;
       if (to !== origin)
         throw new Error(
           `WebDAV server redirected to ${to}, which is not the configured server; the login was not sent. Enter the folder’s final address`,
         );
-      url = next;
+      if (!mayRepeat(init?.method ?? 'GET', next.status, url, next.url))
+        throw new Error(
+          'WebDAV server redirected the request to another address, so it was not repeated there. Enter the folder’s final address',
+        );
+      url = next.url;
     }
   };
 }

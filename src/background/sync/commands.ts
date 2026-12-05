@@ -4,6 +4,7 @@
  * command acts on what is published now, not on what the panel last showed.
  */
 
+import { isEmptyLayout } from '../../shared/layout';
 import type { SyncMessage } from '../../shared/protocol';
 import { layoutFromSaved, type SyncDoc } from '../../shared/sync';
 import { readSync } from '../../shared/sync-store';
@@ -67,36 +68,27 @@ export async function runSyncCommand(
             deps.pins,
           );
       };
-      const setupId = await deps.pins.importSetup(layoutFromSaved(ws.window, ws.name));
-      if (!setupId && !ordinary.length) return `“${ws.name}” has nothing that can be opened here`;
+      const layout = layoutFromSaved(ws.window, ws.name);
+      const hasSetup = !isEmptyLayout(layout);
+      if (!hasSetup && !ordinary.length) return `“${ws.name}” has nothing that can be opened here`;
       if (msg.action === 'keep') {
-        const savedIn = setupId ? ['Window setups'] : [];
-        if (ordinary.length) {
-          await deps.keepSession(snapshot);
-          savedIn.push('Saved sessions');
-        }
+        const result = hasSetup ? await deps.pins.importSetup(layout) : null;
+        if (result === 'full')
+          return 'Window setups is full. Free a slot before keeping this workspace.';
+        if (hasSetup && result === null) return `“${ws.name}” could not be kept here`;
+        if (ordinary.length) await deps.keepSession(snapshot);
+        const savedIn = hasSetup ? ['Window setups'] : [];
+        if (ordinary.length) savedIn.push('Saved sessions');
         return `Kept “${ws.name}” in ${savedIn.join(' and ')}`;
       }
-      if (msg.action === 'open') {
-        const win = await deps.createWindow();
-        if (win.id !== undefined) {
-          if (setupId) await deps.pins.bindSetup(setupId, win.id);
-          await restoreOrdinary(win.id);
-        }
-        return null;
-      }
-      if (setupId) {
-        const refused = await deps.pins.applySetup(setupId, msg.windowId);
-        if (refused) {
-          // Remove the copy made for this apply attempt.
-          await deps.pins.deleteSetup(setupId);
-          return refused === 'full'
-            ? 'This window has no room for all of those pinned tabs'
-            : INCOGNITO;
-        }
-      }
-      await restoreOrdinary(msg.windowId);
-      return `Added “${ws.name}” to this window`;
+      const windowId = msg.action === 'open' ? (await deps.createWindow())?.id : msg.windowId;
+      if (windowId === undefined) return `“${ws.name}” could not be opened here`;
+      const refused = hasSetup ? await deps.pins.useWorkspace(layout, windowId, msg.action) : null;
+      if (refused === 'full') return 'This window has no room for all of those pinned tabs';
+      if (refused === 'incognito') return INCOGNITO;
+      if (refused === 'unavailable') return `“${ws.name}” could not be opened here`;
+      await restoreOrdinary(windowId);
+      return msg.action === 'apply' ? `Added “${ws.name}” to this window` : null;
     }
     case 'syncSession': {
       const session = (await docOf(deps, msg.deviceId))?.sessions.find(

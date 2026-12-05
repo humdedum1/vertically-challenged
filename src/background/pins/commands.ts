@@ -26,6 +26,7 @@ import type { PinManager } from './pin-manager';
 const INCOGNITO_REFUSED = "Can't move tabs between incognito and normal windows";
 const FULL = `A window holds at most ${MAX_ITEMS} pinned tabs`;
 const SETUP_INCOGNITO = "Saved setups can't be applied to incognito windows";
+const SETUP_CHANGED = 'The window or setup changed. Choose a setup again in Window setups.';
 
 /** Returns the toast text, or null when there is nothing to tell the user. */
 export async function runPinCommand(
@@ -85,7 +86,7 @@ export async function runPinCommand(
       // Without the mark, the still-pinned tab would be adopted again as a new item the
       // moment its item is gone.
       if (tabId !== null) pins.expectGone([tabId]);
-      await pins.mutate(msg.windowId, (l) => removeItem(l, msg.itemId));
+      await pins.mutate(msg.windowId, (l) => removeItem(l, msg.itemId), false);
       if (tabId === null) return null;
       try {
         // Chrome puts an unpinned tab at the start of the unpinned area.
@@ -109,13 +110,14 @@ export async function runPinCommand(
       const url = (it.tabId !== null ? deps.tab(it.tabId)?.url : undefined) ?? it.lastUrl;
       // The stored layout can't keep other URLs (data:, view-source:, ...).
       if (!isLayoutUrl(url)) return "This page can't be a pinned tab's home";
-      await pins.mutate(msg.windowId, (l) => patchItem(l, msg.itemId, { homeUrl: url }));
+      await pins.mutate(msg.windowId, (l) => patchItem(l, msg.itemId, { homeUrl: url }), true);
       return null;
     }
     case 'folderCreate':
       await pins.mutate(
         msg.windowId,
         (l) => createFolder(l, msg.name, msg.dest, msg.itemIds).layout,
+        true,
       );
       return null;
     case 'folderUpdate': {
@@ -126,7 +128,11 @@ export async function runPinCommand(
     case 'folderDelete': {
       const tabIds = msg.keepTabs ? [] : folderTabs(pins.layoutOf(msg.windowId), msg.folderId);
       pins.expectGone(tabIds);
-      await pins.mutate(msg.windowId, (l) => deleteFolder(l, msg.folderId, msg.keepTabs).layout);
+      await pins.mutate(
+        msg.windowId,
+        (l) => deleteFolder(l, msg.folderId, msg.keepTabs).layout,
+        false,
+      );
       if (tabIds.length) {
         try {
           await deps.chrome.tabs.remove(tabIds);
@@ -147,33 +153,45 @@ export async function runPinCommand(
     case 'clearTabs':
       return clearTabs(msg.windowId, deps);
     case 'renameWindow':
-      await pins.mutate(msg.windowId, (l) => (l.name === msg.name ? l : { ...l, name: msg.name }));
+      await pins.mutate(
+        msg.windowId,
+        (l) => (l.name === msg.name ? l : { ...l, name: msg.name }),
+        true,
+      );
       return null;
     case 'setWindowLook':
-      await pins.mutate(msg.windowId, (l) => {
-        const next: Record<string, unknown> = { ...l };
-        let changed = false;
-        for (const key of ['themeId', 'icon', 'density', 'accent'] as const) {
-          const v = msg[key];
-          if (v === undefined || v === (l[key] ?? null)) continue;
-          if (v === null) delete next[key];
-          else next[key] = v;
-          changed = true;
-        }
-        return changed ? (next as unknown as typeof l) : l;
-      });
+      await pins.mutate(
+        msg.windowId,
+        (l) => {
+          const next: Record<string, unknown> = { ...l };
+          let changed = false;
+          for (const key of ['themeId', 'icon', 'density', 'accent'] as const) {
+            const v = msg[key];
+            if (v === undefined || v === (l[key] ?? null)) continue;
+            if (v === null) delete next[key];
+            else next[key] = v;
+            changed = true;
+          }
+          return changed ? (next as unknown as typeof l) : l;
+        },
+        true,
+      );
       return null;
     case 'setWindowCollapsed': {
       // A window the store doesn't know would get an empty layout bound for nothing.
       if (!deps.windows('window', msg.otherWindowId)[0]?.tabs.length) return null;
-      await pins.mutate(msg.windowId, (l) => {
-        const other = pins.layoutOf(msg.otherWindowId).id;
-        if (other === l.id || l.collapsed.includes(other) === msg.collapsed) return l;
-        const collapsed = msg.collapsed
-          ? [...l.collapsed, other]
-          : l.collapsed.filter((id) => id !== other);
-        return { ...l, collapsed };
-      });
+      await pins.mutate(
+        msg.windowId,
+        (l) => {
+          const other = pins.layoutOf(msg.otherWindowId).id;
+          if (other === l.id || l.collapsed.includes(other) === msg.collapsed) return l;
+          const collapsed = msg.collapsed
+            ? [...l.collapsed, other]
+            : l.collapsed.filter((id) => id !== other);
+          return { ...l, collapsed };
+        },
+        false,
+      );
       return null;
     }
     case 'setupOpen': {
@@ -185,8 +203,14 @@ export async function runPinCommand(
     }
     case 'setupApply': {
       const refused = await pins.applySetup(msg.setupId, msg.windowId);
+      if (refused === 'restore') return 'Choose “Match this window” in Window setups.';
       return refused === 'full' ? FULL : refused === 'incognito' ? SETUP_INCOGNITO : null;
     }
+    case 'setupAssociate':
+      if (incognito !== false) return SETUP_INCOGNITO;
+      return (await pins.associateSetup(msg.setupId, msg.windowId, msg.token))
+        ? null
+        : SETUP_CHANGED;
     case 'setupRename':
       await pins.renameSetup(msg.setupId, msg.name);
       return null;
@@ -302,6 +326,7 @@ async function pinTabs(
   const refused = ok.length < tabs.length ? INCOGNITO_REFUSED : null;
   if (ok.length === 0) return refused;
   const todo = await pins.pinInto(windowId, dest, ok, []);
+  if (todo === 'setups-full') return null;
   if (todo === null) return isFull(pins, windowId, ok.length) ? FULL : refused;
   await bringIn(todo, windowId, pins, deps);
   return refused;
@@ -314,7 +339,12 @@ async function pinMove(
 ): Promise<string | null> {
   const { windowId, nodeId, toWindowId, dest } = msg;
   if (windowId === toWindowId) {
-    await pins.mutate(windowId, (l) => moveNode(l, nodeId, dest), nodeId);
+    await pins.mutate(
+      windowId,
+      (l) => moveNode(l, nodeId, dest),
+      dest.zone === 'essentials' || dest.folderId !== null,
+      nodeId,
+    );
     return null;
   }
   const hit = findNode(pins.layoutOf(windowId), nodeId);
@@ -325,6 +355,7 @@ async function pinMove(
     return INCOGNITO_REFUSED;
   }
   const todo = await pins.pinInto(toWindowId, dest, [], [{ windowId, itemId: nodeId }]);
+  if (todo === 'setups-full') return null;
   if (todo === null) return isFull(pins, toWindowId, 1) ? FULL : null;
   await bringIn(todo, toWindowId, pins, deps);
   return null;

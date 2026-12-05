@@ -197,9 +197,10 @@ function sim(opts: {
     },
     storage: { local: area(local), session: area(new Map([[ALIVE_KEY, true]])) },
     windows: () => windows,
+    queryWindow: async (id) => tabs.get(id) ?? null,
     closingWindow: opts.closingWindow,
     broadcast: () => {},
-    notice: () => {},
+    notice: () => false,
   };
   const pins = new PinManager(pinDeps);
   const deps: CommandDeps = {

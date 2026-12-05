@@ -66,10 +66,17 @@ export interface WindowLayout {
 }
 
 export interface LayoutStore {
-  v: 1;
+  v: 1 | 2;
   layouts: WindowLayout[];
   bindings: { windowId: number; layoutId: string }[];
+  recovered?: string[];
+  automatic?: string[];
+  reserved?: string[];
+  capacityNotice?: true;
 }
+
+export type CurrentLayoutStore = LayoutStore &
+  Required<Pick<LayoutStore, 'recovered' | 'automatic' | 'reserved'>> & { v: 2 };
 
 /** Where a node lands; `index` counts siblings after removing the moved node. Shared because it travels on the wire. */
 export type PinDest =
@@ -405,13 +412,12 @@ function parseLayout(raw: Record<string, unknown>): WindowLayout | null {
 }
 
 /**
- * Validates the stored layout store. Invalid parts are dropped, not repaired. The
- * layout cap keeps every layout a window is bound to, so a binding never points at a
- * layout that was silently evicted; the remaining slots go to the most recently used.
+ * Migrate v1 without dropping excess dormant layouts. v2 stores recovery and admission
+ * status as references to the same records as the ordinary setups and live bindings.
  */
-export function parseLayoutStore(raw: unknown): LayoutStore {
-  if (!isObj(raw) || raw.v !== 1 || !Array.isArray(raw.layouts)) {
-    return { v: 1, layouts: [], bindings: [] };
+export function parseLayoutStore(raw: unknown): CurrentLayoutStore {
+  if (!isObj(raw) || (raw.v !== 1 && raw.v !== 2) || !Array.isArray(raw.layouts)) {
+    return { v: 2, layouts: [], bindings: [], recovered: [], automatic: [], reserved: [] };
   }
 
   const parsed: WindowLayout[] = [];
@@ -438,20 +444,39 @@ export function parseLayoutStore(raw: unknown): LayoutStore {
     bound.add(layoutId);
   }
 
+  const normal = new Set(parsed.filter((l) => !l.incognito).map((l) => l.id));
+  const references = (value: unknown, live: boolean): string[] =>
+    Array.isArray(value)
+      ? [
+          ...new Set(
+            value.filter(
+              (id): id is string =>
+                typeof id === 'string' && normal.has(id) && bound.has(id) === live,
+            ),
+          ),
+        ]
+      : [];
+  const recovered = new Set(references(raw.recovered, false));
+  const automatic = references(raw.automatic, true);
+  const automaticIds = new Set(automatic);
+  const reserved = references(raw.reserved, true).filter((id) => !automaticIds.has(id));
   const unbound = parsed
-    .filter((l) => !bound.has(l.id))
-    .sort((a, b) => b.lastUsed - a.lastUsed)
-    .slice(0, MAX_SETUPS);
-  const keep = new Set([...bound, ...unbound.map((l) => l.id)]);
-
-  const layouts = parsed
-    .filter((l) => keep.has(l.id))
-    .map((l) => ({
-      ...l,
-      // Collapsed markers for layouts that were dropped would never match anything.
-      collapsed: [...new Set(l.collapsed)].filter((id) => id !== l.id && keep.has(id)),
-    }));
-  return { v: 1, layouts, bindings };
+    .filter((l) => normal.has(l.id) && !bound.has(l.id) && !recovered.has(l.id))
+    .sort((a, b) => b.lastUsed - a.lastUsed);
+  for (const l of unbound.slice(Math.max(0, MAX_SETUPS - reserved.length))) recovered.add(l.id);
+  const layouts = parsed.map((l) => ({
+    ...l,
+    collapsed: [...new Set(l.collapsed)].filter((id) => id !== l.id && known.has(id)),
+  }));
+  return {
+    v: 2,
+    layouts,
+    bindings,
+    recovered: [...recovered],
+    automatic,
+    reserved,
+    ...(raw.v === 2 && raw.capacityNotice === true ? { capacityNotice: true } : {}),
+  };
 }
 
 /** Portable layouts only: no incognito content, browser IDs or ordinary-tab history. */

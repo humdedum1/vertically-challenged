@@ -1691,6 +1691,64 @@ describe('layout backups', () => {
     expect(pins.setups()).toHaveLength(0);
   });
 
+  it('keeps the appearance of an unnamed window a named restored layout rebinds', async () => {
+    const t = setup({ windows: { 1: [pinned(1, 1, 'https://mail.test/')] } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    await pins.mutate(1, (l) => ({ ...l, themeId: 'nord', accent: 'blue' }));
+    await settle();
+    const backup = layout(9, [item('mail', 'https://mail.test/')], {
+      name: 'Work',
+      themeId: 'nord',
+      icon: 'star',
+    });
+    expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+    await settle();
+    expect(pins.layoutOf(1)).toMatchObject({
+      name: 'Work',
+      themeId: 'nord',
+      accent: 'blue',
+      icon: 'star',
+    });
+    expect(pins.setups()).toHaveLength(0);
+  });
+
+  it('keeps a restored layout as a setup when its appearance differs from the window', async () => {
+    const t = setup({ windows: { 1: [pinned(1, 1, 'https://mail.test/')] } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    await pins.mutate(1, (l) => ({ ...l, themeId: 'nord' }));
+    await settle();
+    const backup = layout(9, [item('mail', 'https://mail.test/')], {
+      name: 'Work',
+      themeId: 'dracula',
+    });
+    expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+    await settle();
+    expect(pins.layoutOf(1)).toMatchObject({ name: null, themeId: 'nord' });
+    expect(pins.setups()).toMatchObject([{ name: 'Work' }]);
+    const saved = (t.local.data.get(LAYOUTS_KEY) as LayoutStore).layouts;
+    expect(saved.find((l) => l.name === 'Work')?.themeId).toBe('dracula');
+  });
+
+  it('gives an open window the appearance of a matching appearance-only restored layout', async () => {
+    const t = setup({ windows: { 1: [pinned(1, 1, 'https://mail.test/')] } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const backup = layout(9, [item('mail', 'https://mail.test/')], {
+      themeId: 'dracula',
+      density: 'compact',
+    });
+    expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+    await settle();
+    expect(pins.layoutOf(1)).toMatchObject({ name: null, themeId: 'dracula', density: 'compact' });
+    expect(flattenItems(pins.layoutOf(1)).map((i) => i.tabId)).toEqual([1]);
+    expect(pins.setups()).toHaveLength(0);
+  });
+
   it('never renames a window the user already named', async () => {
     const t = setup({ windows: { 1: [pinned(1, 1, 'https://mail.test/')] } });
     const pins = new PinManager(t.deps);

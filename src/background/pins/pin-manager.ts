@@ -14,6 +14,7 @@ import {
   isLayoutUrl,
   LAYOUTS_KEY,
   type LayoutStore,
+  lookOf,
   MAX_ITEMS,
   MAX_NAME,
   MAX_SETUPS,
@@ -449,13 +450,17 @@ export class PinManager {
    * After a reinstall Chrome keeps the pinned tabs but the extension adopted them as plain
    * pins. A restored layout with Staples or folders is matched (by URL, as at startup) to
    * windows that only have plain pins, so their Staples come back instead of staying a setup.
-   * Named layouts are matched the same way, so the window gets its name back. Layouts with
-   * neither stay setups: they would change nothing in the window. Named windows are never
-   * replaced, so a restore cannot overwrite a name the user gave.
+   * Named layouts and layouts with an appearance are matched the same way, so the window gets
+   * its name and appearance back. Layouts with none of these stay setups: they would change
+   * nothing in the window. Named windows are never replaced, and a window keeps its own
+   * appearance: a layout whose appearance differs from it stays a setup.
    */
   private rebindRestored(restored: readonly WindowLayout[]): void {
     const structured = restored.filter(
-      (l) => l.name || l.essentials.length > 0 || l.pinned.some((n) => n.kind === 'folder'),
+      (l) =>
+        Object.keys(lookOf(l)).length > 0 ||
+        l.essentials.length > 0 ||
+        l.pinned.some((n) => n.kind === 'folder'),
     );
     if (!structured.length) return;
     const heldLayouts = new Map<string, Set<number>>();
@@ -477,7 +482,9 @@ export class PinManager {
         if (holds) this.deferredRestores.add({ bindings, layout, layouts: structured, holds });
       }
     }
-    for (const [windowId, m] of matches) this.bindMatch(windowId, m);
+    for (const [windowId, m] of matches)
+      if (this.looksClash(windowId, m)) matches.delete(windowId);
+      else this.bindMatch(windowId, m);
     if (matches.size) this.publish(this.pass([...matches.keys()], 0, null));
   }
 
@@ -596,25 +603,39 @@ export class PinManager {
     }
     const bound: number[] = [];
     for (const [w, m] of matches) {
-      if (bound.includes(w) || !this.setupLayout(m.layoutId)) continue;
+      if (bound.includes(w) || !this.setupLayout(m.layoutId) || this.looksClash(w, m)) continue;
       this.bindMatch(w, m);
       bound.push(w);
     }
     return bound;
   }
 
-  /** Binds a matched layout to the window, replacing an (empty) placeholder it had. */
+  /** True when the window's own appearance sets a field the matched layout sets differently. */
+  private looksClash(windowId: number, m: Match): boolean {
+    const own = this.boundLayout(windowId);
+    const x = this.layouts.get(m.layoutId);
+    if (!own || !x) return false;
+    return (['themeId', 'icon', 'density', 'accent'] as const).some(
+      (k) => own[k] !== undefined && x[k] !== undefined && own[k] !== x[k],
+    );
+  }
+
+  /**
+   * Binds a matched layout to the window, replacing the placeholder it had. The window keeps
+   * the appearance the placeholder set.
+   */
   private bindMatch(windowId: number, m: Match): void {
     const x = this.layouts.get(m.layoutId);
     if (!x) return;
     const placeholder = this.bindings.get(windowId);
+    const own = placeholder === undefined ? undefined : this.layouts.get(placeholder);
     if (placeholder !== undefined) {
-      this.markDirty(this.layouts.get(placeholder)?.incognito ?? true);
+      this.markDirty(own?.incognito ?? true);
       this.layouts.delete(placeholder);
     }
     this.layouts.set(
       x.id,
-      withTabIds(x, (i) => m.bind.get(i.id) ?? null),
+      withTabIds(withLook(x, own && lookOf(own)), (i) => m.bind.get(i.id) ?? null),
     );
     this.bindings.set(windowId, x.id);
     this.lateCandidates.delete(x.id);

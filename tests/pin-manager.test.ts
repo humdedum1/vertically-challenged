@@ -20,7 +20,7 @@ import {
 } from '../src/shared/layout';
 import type { WorkerMessage } from '../src/shared/protocol';
 import type { SavedWindow } from '../src/shared/sessions';
-import { encodeDoc, SYNC_VERSION, type SyncDoc } from '../src/shared/sync';
+import { encodeDoc, parseSyncDoc, SYNC_VERSION, type SyncDoc } from '../src/shared/sync';
 import type { TabInfo, WindowInfo } from '../src/shared/types';
 import { tab } from './helpers';
 
@@ -348,6 +348,42 @@ describe('PinManager loading', () => {
     expect(workspaces).toHaveLength(1);
     expect(workspaces[0]?.window.tabs.map((t) => t.url)).toEqual(['https://ordinary.test/']);
     expect(JSON.stringify(workspaces)).not.toContain('private.test');
+  });
+
+  it('publishes only setups another device can read back', async () => {
+    const emptyFolder = {
+      kind: 'folder' as const,
+      id: 'fe',
+      name: 'Empty',
+      icon: 'folder' as const,
+      collapsed: false,
+      children: [],
+    };
+    const t = setup({
+      windows: {},
+      local: {
+        [LAYOUTS_KEY]: stored([
+          layout(1, [], { name: 'Named only' }),
+          layout(2, [], { themeId: 'custom-abc' }),
+          layout(3, [], { pinned: [emptyFolder] }),
+        ]),
+      },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const published = pins.syncWorkspaces();
+    expect(published.map((w) => w.id).sort()).toEqual([ID(1), ID(2)]);
+    const doc: SyncDoc = {
+      v: SYNC_VERSION,
+      device: { id: 'local00000', name: 'Here', os: 'linux' },
+      updatedAt: 1,
+      workspaces: published,
+      sessions: [],
+      omitted: { workspaces: 0, sessions: 0 },
+    };
+    const read = parseSyncDoc(JSON.parse(JSON.stringify(doc)));
+    expect(read?.workspaces.map((w) => w.id)).toEqual(published.map((w) => w.id));
   });
 
   it('preserves window associations after an update clears session storage', async () => {

@@ -1,13 +1,14 @@
 import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { flattenItems, type PinItem, type WindowLayout } from '../src/shared/layout';
-import type { Session } from '../src/shared/sessions';
+import type { SavedWindow, Session } from '../src/shared/sessions';
 import {
   chunk,
   decodeDoc,
   deviceBudget,
   encodeDoc,
   fitDoc,
+  isPortableWindow,
   itemBytes,
   layoutFromSaved,
   MAX_DEVICE_BUDGET,
@@ -142,6 +143,35 @@ describe('layout <-> saved window', () => {
       density: 'compact',
       accent: 'blue',
     });
+  });
+
+  it('keeps a workspace with a name or appearance and no portable tabs', () => {
+    for (const look of [{ name: 'Empty' }, { themeId: 'custom-abc', accent: 'blue' as const }]) {
+      const bare: WindowLayout = {
+        ...layout,
+        name: look.name ?? null,
+        essentials: [],
+        pinned: [],
+        ...look,
+      };
+      const synced = parseSyncDoc(
+        JSON.parse(JSON.stringify(doc({ workspaces: [workspace('lcccccccccc', bare)] }))),
+      );
+      const window = synced?.workspaces[0]?.window;
+      expect(window).toEqual({ tabs: [], groups: [], look });
+      expect(layoutFromSaved(window as SavedWindow, 'ignored')).toMatchObject({
+        name: look.name ?? null,
+        ...look,
+      });
+    }
+  });
+
+  it('still drops a workspace with neither tabs nor a look', () => {
+    const empty = { tabs: [], groups: [], layout: { essentials: [], pinned: [] }, look: {} };
+    expect(isPortableWindow(empty)).toBe(false);
+    const raw = JSON.parse(JSON.stringify(doc()));
+    raw.workspaces = [{ ...workspace('lcccccccccc'), window: empty }];
+    expect(parseSyncDoc(raw)?.workspaces).toEqual([]);
   });
 
   it('uses the workspace name for a document from an older version (no look)', () => {

@@ -28,7 +28,7 @@ import {
   withLook,
 } from '../../shared/layout';
 import type { SetupSummary, WorkerMessage } from '../../shared/protocol';
-import { type SyncWorkspace, savedFromLayout } from '../../shared/sync';
+import { isPortableWindow, type SyncWorkspace, savedFromLayout } from '../../shared/sync';
 import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
 import type { TabStore } from '../tab-store';
@@ -844,7 +844,7 @@ export class PinManager {
       const snapshot = this.deps.store.snapshot(w.id);
       if (!l || l.incognito || snapshot.tabs.some((t) => t.incognito)) continue;
       const window = savedFromLayout(l, snapshot.tabs, snapshot.groups);
-      if (window.tabs.length === 0 && isEmptyLayout(l)) continue;
+      if (!isPortableWindow(window)) continue;
       out.push({
         id: l.id,
         name: setupName(l),
@@ -855,14 +855,9 @@ export class PinManager {
     }
     for (const s of this.setups()) {
       const l = this.layouts.get(s.id);
-      if (!l || isEmptyLayout(l)) continue;
-      out.push({
-        id: l.id,
-        name: s.name,
-        kind: 'setup',
-        lastUsed: l.lastUsed,
-        window: savedFromLayout(l),
-      });
+      const window = l && savedFromLayout(l);
+      if (!l || !window || !isPortableWindow(window)) continue;
+      out.push({ id: l.id, name: s.name, kind: 'setup', lastUsed: l.lastUsed, window });
     }
     return out;
   }

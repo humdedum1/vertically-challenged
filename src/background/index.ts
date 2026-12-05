@@ -652,6 +652,14 @@ export function startBackground(): void {
       ]);
       return closed && tab?.id === tabId && tab.windowId === windowId;
     },
+    // Only the browser's own missing-window error confirms absence (#61).
+    windowGone: (windowId) =>
+      browser.windows.get(windowId).then(
+        () => false,
+        (err: unknown) =>
+          err instanceof Error &&
+          new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
+      ),
     requestResync: markResync,
     orderBeforeEvent,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.

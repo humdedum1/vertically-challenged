@@ -1748,3 +1748,100 @@ it('excludes private windows from file backups', async () => {
   expect(layouts).toHaveLength(1);
   expect(JSON.stringify(layouts)).not.toContain('secret.test');
 });
+
+describe('PinManager at capacity while a window is unsettled (#61)', () => {
+  const full = () =>
+    Array.from({ length: MAX_SETUPS }, (_, k) =>
+      layout(k + 1, [item(`s${k}`, `https://s${k}.com/`)], { name: `Setup ${k + 1}` }),
+    );
+  const mine = () =>
+    layout(100, [item('ia', 'https://a.com/'), item('ib', 'https://b.com/')], {
+      name: 'Mine',
+      lastUsed: 1e12,
+    });
+
+  it.each([
+    [false, 'keeps the binding of a window missing from the list'],
+    [true, 'unbinds a window the browser confirms is gone'],
+  ])('on wake, gone=%s %s', async (gone, _name) => {
+    const t = setup({
+      windows: { 1: [tab(1)] },
+      local: { [LAYOUTS_KEY]: stored([...full(), mine()], [{ windowId: 7, layoutId: ID(100) }]) },
+      session: { [ALIVE_KEY]: true },
+    });
+    const probed: number[] = [];
+    t.deps.windowGone = async (w) => {
+      probed.push(w);
+      return gone;
+    };
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+
+    expect(probed).toEqual([7]);
+    const ids = pins.setups().map((s) => s.id);
+    expect(ids).toHaveLength(MAX_SETUPS);
+    const persisted = t.local.data.get(LAYOUTS_KEY) as LayoutStore | undefined;
+    if (gone) {
+      // A confirmed close is an ordinary close: least recently used eviction applies.
+      expect(ids).toContain(ID(100));
+      expect(ids).not.toContain(ID(1));
+    } else {
+      expect(ids).not.toContain(ID(100));
+      expect(ids).toContain(ID(1));
+      expect(persisted?.bindings ?? [{ windowId: 7, layoutId: ID(100) }]).toEqual([
+        { windowId: 7, layoutId: ID(100) },
+      ]);
+      expect(t.notices).toEqual([]);
+    }
+  });
+
+  /** Cold start with window 7 showing only a placeholder while `Mine` is still restoring. */
+  async function coldStart() {
+    const t = setup({
+      windows: { 7: [tab(1, { windowId: 7 })] },
+      // Bound to a window of the previous session, whose id is gone now.
+      local: { [LAYOUTS_KEY]: stored([...full(), mine()], [{ windowId: 3, layoutId: ID(100) }]) },
+    });
+    let clock = 1_000_000;
+    t.deps.now = () => clock;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    return { t, pins, advance: (ms: number) => (clock += ms) };
+  }
+
+  it('evicts nothing while a restoring window can still claim its layout', async () => {
+    const { t, pins, advance } = await coldStart();
+    expect(pins.setups().map((s) => s.id)).toContain(ID(1));
+
+    advance(30_000);
+    t.setWindows([
+      { id: 7, incognito: false, focused: false },
+      { id: 8, incognito: false, focused: true },
+    ]);
+    t.resync(8, [pinned(20, 8, 'https://a.com/'), pinned(21, 8, 'https://b.com/')]);
+    await pins.afterFlush([8]);
+    await settle();
+    expect(pins.layoutOf(8).id).toBe(ID(100));
+
+    advance(61_000);
+    await vi.advanceTimersByTimeAsync(61_000);
+    const ids = pins.setups().map((s) => s.id);
+    expect(ids).toHaveLength(MAX_SETUPS);
+    expect(ids).toContain(ID(1));
+    expect(t.notices).toEqual([]);
+  });
+
+  it('applies the cap once late matching ends with the layout still unclaimed', async () => {
+    const { pins, advance } = await coldStart();
+    expect(pins.setups()).toHaveLength(MAX_SETUPS + 1);
+
+    advance(61_000);
+    await vi.advanceTimersByTimeAsync(61_000);
+    const ids = pins.setups().map((s) => s.id);
+    expect(ids).toHaveLength(MAX_SETUPS);
+    expect(ids).toContain(ID(100));
+    expect(ids).not.toContain(ID(1));
+  });
+});

@@ -292,10 +292,8 @@ export function startBackground(): void {
     for (const [w, tabs] of prior) {
       held.set(w, tabs === null);
       if (!tabs || fallbackRepairs(new Map([[w, tabs]]), byWindow.get(w) ?? []).has(w)) continue;
-      byWindow.set(
-        w,
-        tabs.filter((t) => !seen.has(t.id)),
-      );
+      // Tabs the read found stay as read; held tabs it did not see anywhere are appended.
+      byWindow.set(w, [...(byWindow.get(w) ?? []), ...tabs.filter((t) => !seen.has(t.id))]);
     }
     store.apply(new ChangeSet(), byWindow, groupsByWindow);
     for (const [w, incognito] of held) {

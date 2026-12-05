@@ -232,6 +232,29 @@ it('keeps the hold and its retry across a worker restart', async () => {
   expect(api.alarms.create).toHaveBeenCalledWith(REPAIR_ALARM, expect.anything());
 });
 
+it('keeps the tabs a partial startup read found and adds the held ones it missed', async () => {
+  const w = await boot();
+  all = [...W1, tab(302, 3, 1)];
+  reads[3] = [tab(301, 3, 0), tab(302, 3, 1)];
+  w.touchW3();
+  await advance();
+  reads[3] = undefined;
+  w.touchW3();
+  await advance();
+  expect(session[HELD_KEY]).toEqual({
+    3: [expect.objectContaining({ id: 301 }), expect.objectContaining({ id: 302 })],
+  });
+
+  // A new worker: the startup read sees a new tab and one held tab, then W3's read fails.
+  vi.clearAllMocks();
+  all = [...W1, tab(303, 3, 0), tab(302, 3, 1)];
+  const next = await boot();
+  await advance();
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 3 });
+  expect(await next.ids(3)).toEqual([303, 302, 301]);
+  expect(await next.ids(1)).toEqual([101, 102]);
+});
+
 it('holds a listed window that the startup read omits instead of treating it as empty', async () => {
   all = [...W1];
   reads[3] = undefined;

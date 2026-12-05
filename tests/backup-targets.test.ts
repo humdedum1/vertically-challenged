@@ -158,24 +158,39 @@ describe('webdav redirects (#54)', () => {
   });
 
   describe('opaque redirect, as Chrome 116+ and Firefox 140 report it', () => {
-    it('finds a same-origin destination with a login-free probe and retries there', async () => {
-      const bytes = new Uint8Array([9]);
+    it('finds a same-origin destination with a login-free probe and reads from there', async () => {
       const { calls, f } = fake((c) => {
         if (c.method === 'HEAD') return followedTo('https://cloud.example/new/Backups/a.vcb', 404);
-        if (c.url.includes('/new/')) return new Response('', { status: 201 });
+        if (c.url.includes('/new/')) return new Response(new Uint8Array([9]), { status: 200 });
         return opaqueRedirect();
       });
-      await webdavTarget(cfg, f).put('a.vcb', bytes);
+      expect([...((await webdavTarget(cfg, f).get?.('a.vcb')) ?? [])]).toEqual([9]);
       const probe = calls.find((c) => c.method === 'HEAD');
       expect(probe?.headers.Authorization).toBeUndefined();
       expect(probe?.body).toBeUndefined();
       expect(calls.at(-1)).toMatchObject({
-        method: 'PUT',
+        method: 'GET',
         url: 'https://cloud.example/new/Backups/a.vcb',
         redirect: 'manual',
-        body: bytes,
+        headers: { Authorization: `Basic ${btoa('me:pw')}` },
       });
     });
+
+    it.each([
+      ['PUT', (t: BackupTarget) => t.put('a.vcb', new Uint8Array([1]))],
+      ['DELETE', (t: BackupTarget) => t.delete?.('a.vcb')],
+    ])(
+      'never repeats a %s whose redirect status is hidden, even to the same file name',
+      async (method, run) => {
+        const { calls, f } = fake((c) =>
+          c.method === 'HEAD'
+            ? followedTo('https://cloud.example/archive/a.vcb')
+            : opaqueRedirect(),
+        );
+        await expect(run(webdavTarget(cfg, f))).rejects.toThrow('so it was not repeated there');
+        expect(calls.filter((c) => c.url.includes('/archive/') && c.method === method)).toEqual([]);
+      },
+    );
 
     it('stops when the probe lands on another origin', async () => {
       const { calls, f } = fake((c) =>

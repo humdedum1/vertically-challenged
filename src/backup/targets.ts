@@ -66,17 +66,14 @@ async function redirectTarget(
 }
 
 const READS = new Set(['GET', 'HEAD', 'PROPFIND']);
-const leaf = (u: string): string => new URL(u).pathname.replace(/\/+$/, '').split('/').pop() ?? '';
 /**
- * Reads are safe to repeat anywhere on the server. A PUT, DELETE or MKCOL is repeated on 307/308
- * (same request, new place), never on 303 (see other: the server may already have acted), and
- * otherwise (301/302, or hidden status) only when the resource name is unchanged, so a DELETE
- * redirected to the folder is never sent to the folder.
+ * Reads are safe to repeat anywhere on the server. A PUT, DELETE or MKCOL is repeated only on a
+ * visible 307/308, which promise the same request at the new place. Never on 303 or 301/302 (the
+ * server may already have acted, or meant another resource) and never when the browser hides the
+ * status: a DELETE must not reach a resource the server didn't name for it.
  */
-function mayRepeat(method: string, status: number, from: string, to: string): boolean {
-  if (READS.has(method.toUpperCase())) return true;
-  if (status === 303) return false;
-  return status === 307 || status === 308 || leaf(from) === leaf(to);
+function mayRepeat(method: string, status: number): boolean {
+  return READS.has(method.toUpperCase()) || status === 307 || status === 308;
 }
 
 /**
@@ -103,7 +100,7 @@ function sameOriginFetch(origin: string, fetcher: Fetch): Fetch {
         throw new Error(
           `WebDAV server redirected to ${to}, which is not the configured server; the login was not sent. Enter the folder’s final address`,
         );
-      if (!mayRepeat(init?.method ?? 'GET', next.status, url, next.url))
+      if (!mayRepeat(init?.method ?? 'GET', next.status))
         throw new Error(
           'WebDAV server redirected the request to another address, so it was not repeated there. Enter the folder’s final address',
         );

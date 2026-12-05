@@ -1051,10 +1051,18 @@ it.each([
   'held peer',
   'late tied peer',
   'failed peer read',
+  'incomplete peer read',
+  'complete peer read',
   'unread peer',
   'private peer',
 ] as const)('imports a layout through the public backup endpoint (%s)', async (scenario) => {
-  const peer = ['held peer', 'late tied peer', 'failed peer read'].includes(scenario)
+  const peer = [
+    'held peer',
+    'late tied peer',
+    'failed peer read',
+    'incomplete peer read',
+    'complete peer read',
+  ].includes(scenario)
     ? 'normal'
     : scenario === 'unread peer'
       ? 'unread'
@@ -1157,6 +1165,15 @@ it.each([
   }
   if (scenario === 'held peer' || scenario === 'late tied peer')
     windows.set(2, [...matchingPeer, scenario === 'held peer' ? peerTail : peerSource]);
+  // The peer ties with window 1, but the browser returns one of its pins without an id, so
+  // the read shows only a partial match.
+  if (scenario === 'incomplete peer read')
+    windows.set(2, [
+      ...matchingPeer.map((t, i) =>
+        i === 1 ? ({ ...t, id: undefined } as unknown as typeof t) : t,
+      ),
+      peerSource,
+    ]);
   let retryRead = false;
   if (
     ['binding changed', 'invalidated read', 'failed read', 'failed peer read'].includes(scenario)
@@ -1185,7 +1202,7 @@ it.each([
   const binding = final.bindings.find((b) => b.windowId === 1)?.layoutId;
   const binds = w.messages().filter((m) => m.type === 'layout' && m.layout.id === saved.id);
   const imported = final.layouts.find((l) => l.id === saved.id);
-  if (['release', 'quiet', 'private peer'].includes(scenario)) {
+  if (['release', 'quiet', 'private peer', 'complete peer read'].includes(scenario)) {
     expect(binding).toBe(saved.id);
     expect(binds).toHaveLength(1);
     for (const layout of [w.currentLayout(), imported])

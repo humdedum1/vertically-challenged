@@ -224,9 +224,9 @@ export function startBackground(): void {
     try {
       const raw = (await browser.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
       const tabs = raw.map(toTabInfo).filter((t): t is TabInfo => t !== null);
-      const completeOrder =
-        raw.length === tabs.length && raw.every((t, i) => t.windowId === windowId && t.index === i);
-      return { tabs, completeOrder };
+      const complete = raw.length === tabs.length && raw.every((t) => t.windowId === windowId);
+      const completeOrder = complete && raw.every((t, i) => t.index === i);
+      return { tabs, complete, completeOrder };
     } catch {
       // Window closed between the event and the query.
       return undefined;
@@ -296,6 +296,7 @@ export function startBackground(): void {
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
     const reads = new Map<number, TabInfo[]>();
     const completeOrders = new Set<number>();
+    const completeReads = new Set<number>();
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
     querying = new Set(changes.resync);
@@ -306,6 +307,7 @@ export function startBackground(): void {
           if (!result) return;
           reads.set(w, result.tabs);
           if (result.completeOrder) completeOrders.add(w);
+          if (result.complete) completeReads.add(w);
         }),
         ...[...changes.groupWindows].map(async (w) => groups.set(w, await queryGroups(w))),
       ]);
@@ -354,6 +356,7 @@ export function startBackground(): void {
       queryOnly,
       current,
       changes,
+      (w) => completeReads.has(w),
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   });

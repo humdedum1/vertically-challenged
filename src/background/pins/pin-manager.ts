@@ -85,6 +85,11 @@ export interface PinManagerDeps {
   broadcast: (windowId: number | null, msg: WorkerMessage) => void;
   notice: (windowId: number, text: string) => void;
   closingWindow?: (tabId: number, windowId: number) => Promise<boolean>;
+  /**
+   * Whether the browser confirms the window is gone (#61). A window merely missing from
+   * the window list may still be restoring. Without this, a missing entry counts as gone.
+   */
+  windowGone?: (windowId: number) => Promise<boolean>;
   /** Returns the pending batch that will perform this read, when supported. */
   requestResync?: (windowId: number, coherent?: true) => object;
   orderBeforeEvent?: (windowId: number) => readonly number[] | undefined;
@@ -349,7 +354,11 @@ export class PinManager {
       // and dropping every binding on that basis would duplicate all layouts.
       const live = new Set(this.deps.windows().map((w) => w.id));
       if (live.size > 0) {
-        for (const w of [...this.bindings.keys()]) if (!live.has(w)) this.unbind(w, false);
+        for (const w of [...this.bindings.keys()]) {
+          if (live.has(w)) continue;
+          // Unconfirmed: the window keeps its layout and binding until it shows up or closes.
+          if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.unbind(w, false);
+        }
       }
       const moving = mv[MOVING_KEY];
       if (Array.isArray(moving)) {
@@ -433,8 +442,12 @@ export class PinManager {
       })),
     );
     for (const [windowId, m] of matches) this.bindMatch(windowId, m);
-    // Bound layouts were exempt from the stored cap; unmatched ones are setups now.
-    this.evictSetups(null);
+    // Bound layouts were exempt from the stored cap; unmatched ones are setups now, but a
+    // window still restoring may claim one, so the cap waits for late matching (#61).
+    setTimeout(
+      () => void this.exclusive(() => this.inLateRestore() || this.publishSetups()),
+      LATE_RESTORE_MS,
+    );
     for (const l of this.layouts.values()) {
       if (this.setupLayout(l.id)) this.lateCandidates.add(l.id);
     }
@@ -656,6 +669,7 @@ export class PinManager {
     this.lateCandidates.clear();
     this.restartMatched.clear();
     this.lateDone.clear();
+    this.evictSetups(null);
     // Windows still waiting stay queued: resolveLate reconciles them without matching.
     this.lateDirty = true;
     this.markDirty(true);
@@ -2243,6 +2257,8 @@ export class PinManager {
 
   /** Drops the least recently used setups past the cap; `closing` is the window that caused it. */
   private evictSetups(closing: number | null): void {
+    // Unmatched layouts may still be claimed by a late window; inLateRestore evicts after.
+    if (this.lateUntil !== 0 && this.now() < this.lateUntil) return;
     const bound = new Set(this.bindings.values());
     const setups = [...this.layouts.values()]
       .filter((l) => !l.incognito && !bound.has(l.id))

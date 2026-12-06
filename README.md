@@ -64,6 +64,11 @@ Save a v1 full backup before upgrading and keep a copy if you may need to roll b
 
 Updated builds restore v1 and v2 full backups. Older builds refuse v2 full backups. If you run an older build with the same local data, saving, renaming, or deleting a session can strip window names and appearance from all saved sessions, including sessions you leave alone. **Archive tabs not opened for** does the same without any action from you: each time it archives tabs, the older build rewrites every saved session. Turn it off before downgrading. Export and keep a v2 full backup before downgrading, and avoid editing sessions in the older build. To recover those sessions from a v2 backup, restore it in an updated build with a fresh profile. Full restore keeps existing sessions with the same ID.
 
+### Known limits
+
+- When a window can't be read for a moment, sync keeps that window's last known workspace. If the workspaces kept this way alone are bigger than the sync size limit, one of them is still left out of the synced copy.
+- You can keep up to 50 Window setups. With 50 already saved, **Keep here** in **Other devices** removes your least recently used setup to make room, without asking first.
+
 ## Privacy
 
 There are no analytics and no project server. Data only leaves your computer through your browser's own sync, or a backup destination you set up. Firefox loads favicons from each site directly. The extension asks for no website access at install. Read the full [privacy policy](docs/PRIVACY.md).

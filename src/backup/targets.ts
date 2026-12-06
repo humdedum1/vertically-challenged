@@ -48,18 +48,25 @@ const isRedirect = (res: Response): boolean =>
  * Where a redirect from `from` points and its status (0 when hidden), or null when that can't be
  * found out. Browsers hide the Location of a `redirect: 'manual'` reply (an opaque redirect), so
  * ask again with no login and no body and let the browser follow: a destination on another origin
- * learns only the address.
+ * learns only the address. The answer to a login-free request may differ from the real one (a
+ * login page instead of the file), so the probe's address is `verified` only when it, too, asks
+ * for the login (401/403).
  */
 async function redirectTarget(
   res: Response,
   from: string,
   fetcher: Fetch,
-): Promise<{ url: string; status: number } | null> {
+): Promise<{ url: string; status: number; verified: boolean } | null> {
   if (res.type !== 'opaqueredirect')
-    return { url: new URL(res.headers.get('location') ?? '', from).href, status: res.status };
+    return {
+      url: new URL(res.headers.get('location') ?? '', from).href,
+      status: res.status,
+      verified: true,
+    };
   try {
     const probe = await fetcher(from, { method: 'HEAD', credentials: 'omit', redirect: 'follow' });
-    return probe.redirected && probe.url ? { url: probe.url, status: 0 } : null;
+    if (!probe.redirected || !probe.url) return null;
+    return { url: probe.url, status: 0, verified: probe.status === 401 || probe.status === 403 };
   } catch {
     return null; // e.g. CORS refused at an origin the extension has no access to
   }
@@ -103,10 +110,8 @@ export function sameOriginFetch(
       if (!isRedirect(res)) return res;
       if (hop >= MAX_REDIRECTS) throw new Error(`${server} redirected too many times`);
       const next = await redirectTarget(res, url, fetcher);
-      if (!next)
-        throw new Error(
-          `${server} redirected the request and its new address couldn’t be checked, so the login was not sent. ${hint}`,
-        );
+      const unchecked = `${server} redirected the request and its new address couldn’t be checked, so the login was not sent. ${hint}`;
+      if (!next) throw new Error(unchecked);
       const to = new URL(next.url).origin;
       if (to !== home)
         throw new Error(
@@ -116,6 +121,7 @@ export function sameOriginFetch(
         throw new Error(
           `${server} redirected the request to another address, so it was not repeated there. ${hint}`,
         );
+      if (!next.verified) throw new Error(unchecked);
       url = next.url;
     }
   };

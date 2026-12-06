@@ -161,7 +161,8 @@ describe('webdav redirects (#54)', () => {
   describe('opaque redirect, as Chrome 116+ and Firefox 140 report it', () => {
     it('finds a same-origin destination with a login-free probe and reads from there', async () => {
       const { calls, f } = fake((c) => {
-        if (c.method === 'HEAD') return followedTo('https://cloud.example/new/Backups/a.vcb', 404);
+        // The destination asks for the login, so it is where the login was going.
+        if (c.method === 'HEAD') return followedTo('https://cloud.example/new/Backups/a.vcb', 401);
         if (c.url.includes('/new/')) return new Response(new Uint8Array([9]), { status: 200 });
         return opaqueRedirect();
       });
@@ -190,6 +191,26 @@ describe('webdav redirects (#54)', () => {
         );
         await expect(run(webdavTarget(cfg, f))).rejects.toThrow('so it was not repeated there');
         expect(calls.filter((c) => c.url.includes('/archive/') && c.method === method)).toEqual([]);
+      },
+    );
+
+    it.each([
+      ['download', (t: BackupTarget) => t.get?.('a.vcb')],
+      ['listing', (t: BackupTarget) => t.list?.()],
+    ])(
+      'does not send a %s to a page the login-free probe was shown instead (a login form)',
+      async (_, run) => {
+        // With the login the server would answer at /canonical/; without it, at its login page.
+        const { calls, f } = fake((c) => {
+          if (c.method === 'HEAD') return followedTo('https://cloud.example/login', 200);
+          if (c.url.endsWith('/login'))
+            return new Response('<html>Sign in</html>', { status: 200 });
+          return opaqueRedirect();
+        });
+        await expect(run(webdavTarget(cfg, f))).rejects.toThrow(
+          'WebDAV server redirected the request and its new address couldn’t be checked, so the login was not sent. Enter the folder’s final address',
+        );
+        expect(authed(calls).map((c) => c.url)).not.toContain('https://cloud.example/login');
       },
     );
 

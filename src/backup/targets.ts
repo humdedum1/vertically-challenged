@@ -77,32 +77,44 @@ function mayRepeat(method: string, status: number): boolean {
 }
 
 /**
- * Sends a Basic-auth request without ever letting the browser follow a redirect with the login:
- * older browsers forward Authorization to whatever origin they are redirected to. `redirect: 'manual'`
- * (not 'error') so a redirect can be told apart from a network failure and explained; same-origin
- * redirects are followed here, with the login, and anything else stops before the login is sent.
+ * Sends a credentialed request without ever letting the browser follow a redirect with the
+ * login: older browsers forward Authorization (and a 307/308 forwards the body) to whatever
+ * origin they are redirected to. `redirect: 'manual'` (not 'error') so a redirect can be told
+ * apart from a network failure and explained; same-origin redirects are followed here, with the
+ * login, and anything else stops before the login is sent. `origin` is the configured server;
+ * without it, each request's own origin is the only one it may be redirected within.
  */
-function sameOriginFetch(origin: string, fetcher: Fetch): Fetch {
+export function sameOriginFetch(
+  fetcher: Fetch,
+  { origin, server, hint }: { origin?: string; server: string; hint: string },
+): Fetch {
   return async (u, init) => {
     let url = String(u);
+    let home = origin;
+    if (home === undefined)
+      try {
+        home = new URL(url).origin;
+      } catch {
+        home = ''; // fails at fetch time; any redirect then stops
+      }
     for (let hop = 0; ; hop++) {
       // No cookies: Nextcloud rejects (401, CSRF) a Basic-auth call that also carries a logged-in session.
       const res = await fetcher(url, { ...init, credentials: 'omit', redirect: 'manual' });
       if (!isRedirect(res)) return res;
-      if (hop >= MAX_REDIRECTS) throw new Error('WebDAV server redirected too many times');
+      if (hop >= MAX_REDIRECTS) throw new Error(`${server} redirected too many times`);
       const next = await redirectTarget(res, url, fetcher);
       if (!next)
         throw new Error(
-          'WebDAV server redirected the request and its new address couldn’t be checked, so the login was not sent. Enter the folder’s final address',
+          `${server} redirected the request and its new address couldn’t be checked, so the login was not sent. ${hint}`,
         );
       const to = new URL(next.url).origin;
-      if (to !== origin)
+      if (to !== home)
         throw new Error(
-          `WebDAV server redirected to ${to}, which is not the configured server; the login was not sent. Enter the folder’s final address`,
+          `${server} redirected to ${to}, which is not the configured server; the login was not sent. ${hint}`,
         );
       if (!mayRepeat(init?.method ?? 'GET', next.status))
         throw new Error(
-          'WebDAV server redirected the request to another address, so it was not repeated there. Enter the folder’s final address',
+          `${server} redirected the request to another address, so it was not repeated there. ${hint}`,
         );
       url = next.url;
     }
@@ -115,7 +127,11 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
   try {
     origin = new URL(base).origin;
   } catch {}
-  const f = sameOriginFetch(origin, fetcher);
+  const f = sameOriginFetch(fetcher, {
+    origin,
+    server: 'WebDAV server',
+    hint: 'Enter the folder’s final address',
+  });
   const cred = new TextEncoder().encode(`${c.user}:${c.password}`);
   const auth = { Authorization: `Basic ${btoa(String.fromCharCode(...cred))}` };
   const file = (name: string) => `${base}/${encodeURIComponent(name)}`;
@@ -171,9 +187,15 @@ export function webdavTarget(c: WebDavConfig, fetcher: Fetch = fetch): BackupTar
 
 export function s3Target(
   c: S3Config,
-  f: Fetch = fetch,
+  fetcher: Fetch = fetch,
   now: () => Date = () => new Date(),
 ): BackupTarget {
+  // The signature names the host it was made for, but it is still a login: it must not follow
+  // a redirect to another origin (#63).
+  const f = sameOriginFetch(fetcher, {
+    server: 'S3 endpoint',
+    hint: 'Check the endpoint and region',
+  });
   const prefix = c.prefix
     .replace(/^\/+/, '')
     .replace(/([^/])$/, '$1/')

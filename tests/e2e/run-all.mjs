@@ -11,6 +11,7 @@ const SCRIPTS = [
   'panel-recovery.mjs',
   'settings-load.mjs',
   'themes-row.mjs',
+  'window-theme.mjs',
   'snooze-welcome.mjs',
   'csp.mjs',
   'put-away-search.mjs',

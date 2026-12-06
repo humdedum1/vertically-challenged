@@ -80,6 +80,27 @@ const inPanel = (fn, ...args) =>
    Promise.resolve((${fn.toString()})(...Array.prototype.slice.call(arguments, 0, -1))).then(done, (e) => done({ error: String(e) }));`,
     ...args,
   );
+/**
+ * Clicks a button inside a Settings section. The panel tab is never visible in this harness, so
+ * CSS transitions never advance. On Firefox 143+ a section's `::details-content` transition
+ * (block-size 0 -> auto) then stays at its start: the opened section is as high as its summary
+ * and its buttons lie outside the scroll area, which WebDriver reports as "could not be
+ * scrolled into view". The panel's reduced-motion rule does not cover that pseudo-element, so
+ * switch the transition off here. Firefox 140 has no `::details-content` and is unaffected.
+ */
+async function clickCentered(el) {
+  await driver.executeScript(
+    `if (!document.getElementById('smoke-no-details-motion')) {
+       const style = document.createElement('style');
+       style.id = 'smoke-no-details-motion';
+       style.textContent = 'details::details-content { transition: none !important; }';
+       document.head.append(style);
+     }
+     arguments[0].scrollIntoView({ block: 'center' });`,
+    el,
+  );
+  await el.click();
+}
 async function waitFor(fn, ms = 8000) {
   const end = Date.now() + ms;
   for (;;) {
@@ -1095,7 +1116,7 @@ try {
       ).click();
       await (await driver.findElement(By.css('[aria-label="Backup file"]'))).sendKeys(file);
       // The confirm step only renders once the file has been read.
-      await (
+      await clickCentered(
         await waitFor(() =>
           driver
             .findElements(
@@ -1104,8 +1125,8 @@ try {
               ),
             )
             .then((t) => t[0]),
-        )
-      ).click();
+        ),
+      );
       await waitFor(async () =>
         (await driver.findElement(By.css('body')).getText()).includes(
           'Restored settings, 0 themes and 1 pinned layout in Window setups.',
@@ -1360,9 +1381,7 @@ try {
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }, bytes);
     const confirm = By.css('[aria-label="Restore full backup"] button');
-    await waitFor(async () => (await driver.findElements(confirm))[0]).then((button) =>
-      button.click(),
-    );
+    await waitFor(async () => (await driver.findElements(confirm))[0]).then(clickCentered);
     const result = await waitFor(() =>
       inPanel(() =>
         [...document.querySelectorAll('[role="status"], [role="alert"]')]
@@ -1451,9 +1470,7 @@ try {
       const applyLegacy = By.xpath(
         "//*[@role='group'][@aria-label='Restore backup']//button[normalize-space()='Apply']",
       );
-      await waitFor(async () => (await driver.findElements(applyLegacy))[0]).then((button) =>
-        button.click(),
-      );
+      await waitFor(async () => (await driver.findElements(applyLegacy))[0]).then(clickCentered);
       assert.match(await message('Restored settings|cloned|Couldn'), /Restored settings, 1 theme/);
       assert.equal((await stored())?.name, 'Smoke theme');
 
@@ -1468,15 +1485,11 @@ try {
       ).toString('base64');
       await choose('Full backup file', 'fixture.vcb', full);
       const confirm = By.css('[aria-label="Restore full backup"] button');
-      await waitFor(async () => (await driver.findElements(confirm))[0]).then((button) =>
-        button.click(),
-      );
+      await waitFor(async () => (await driver.findElements(confirm))[0]).then(clickCentered);
       assert.match(await message('Restored settings|cloned|Couldn'), /Restored settings/);
       assert.equal((await stored())?.name, 'Smoke theme v2');
       const undo = By.xpath("//button[normalize-space()='Undo last restore']");
-      await waitFor(async () => (await driver.findElements(undo))[0]).then((button) =>
-        button.click(),
-      );
+      await waitFor(async () => (await driver.findElements(undo))[0]).then(clickCentered);
       assert.match(await message('Restore undone|cloned|Couldn'), /Restore undone/);
       const back = await stored();
       assert.equal(back?.name, 'Smoke theme');

@@ -541,6 +541,29 @@ describe('PinManager loading', () => {
     expect(persisted.bindings).toEqual([{ windowId: 7, layoutId: ID(1) }]);
   });
 
+  it('drops an empty unnamed layout after a browser restart (#79)', async () => {
+    const empty = layout(1, []);
+    const named = layout(2, [], { name: 'Work' });
+    const styled = layout(3, [], { accent: 'red' });
+    const withPins = layout(4, [item('ia', 'https://a.com/')]);
+    const t = setup({
+      windows: { 7: [tab(12, { windowId: 7, url: 'chrome://newtab/' })] },
+      local: {
+        [LAYOUTS_KEY]: stored(
+          [empty, named, styled, withPins],
+          [{ windowId: 1, layoutId: empty.id }],
+        ),
+      },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+
+    expect(pins.setups().map((s) => s.id)).toEqual([ID(4), ID(3), ID(2)]);
+    const persisted = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    expect(persisted.layouts.map((l) => l.id)).not.toContain(ID(1));
+  });
+
   it('keeps stored bindings and skips matching when the worker merely woke up', async () => {
     const boundElsewhere = layout(1, [item('ix', 'https://x.com/', 10)]);
     const wouldMatch = layout(2, [item('ia', 'https://a.com/'), item('ib', 'https://b.com/')]);

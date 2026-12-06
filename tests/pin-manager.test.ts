@@ -169,8 +169,12 @@ describe('synced workspace commands', () => {
   };
   const privateRefusal = "Workspaces can't be added to an incognito window";
 
-  async function synced(window: SavedWindow = plain, version: 1 | 2 = 2) {
-    const t = setup({ windows: { 1: [], 2: [], 3: [] }, incognito: [3] });
+  async function synced(
+    window: SavedWindow = plain,
+    version: 1 | 2 = 2,
+    local: Record<string, unknown> = {},
+  ) {
+    const t = setup({ windows: { 1: [], 2: [], 3: [] }, incognito: [3], local });
     const pins = new PinManager(t.deps);
     const device = { id: 'remote0000', name: 'Synthetic device', os: 'linux' };
     const workspace = {
@@ -218,7 +222,7 @@ describe('synced workspace commands', () => {
         { type: 'syncWorkspace', deviceId: device.id, workspaceId: workspace.id, action, windowId },
         deps,
       );
-    return { ...deps, act };
+    return { ...deps, act, local: t.local };
   }
 
   it.each([
@@ -334,6 +338,40 @@ describe('synced workspace commands', () => {
     expect(t.pins.setups()).toEqual([expect.objectContaining({ name: 'Research', itemCount: 1 })]);
     expect(t.keepSession).toHaveBeenCalledOnce();
   });
+
+  it.each(['open', 'apply'] as const)(
+    '%s at the setup limit keeps every saved setup',
+    async (action) => {
+      const saved = Array.from({ length: MAX_SETUPS }, (_, i) =>
+        layout(i + 1, [item(`s${i}`, `https://saved${i}.test/`)], { lastUsed: i + 1 }),
+      );
+      const t = await synced(
+        {
+          ...plain,
+          look: { name: 'Research', themeId: 'nord' },
+          tabs: [{ url: 'https://pinned.test/', title: 'Pinned', pinned: true, group: null }],
+          layout: { essentials: [0], pinned: [] },
+        },
+        2,
+        { [LAYOUTS_KEY]: stored(saved) },
+      );
+      await t.pins.loaded;
+      const before = t.pins.setups().map((s) => s.id);
+      expect(before).toHaveLength(MAX_SETUPS);
+      expect(await t.act(action)).toBe(
+        action === 'open' ? null : 'Added “Display name” to this window',
+      );
+      await settle();
+      expect(t.pins.layoutOf(action === 'open' ? 2 : 1)).toMatchObject({
+        name: 'Research',
+        themeId: 'nord',
+        essentials: [{ homeUrl: 'https://pinned.test/' }],
+      });
+      expect(t.pins.setups().map((s) => s.id)).toEqual(before);
+      const persisted = (t.local.data.get(LAYOUTS_KEY) as LayoutStore).layouts.map((l) => l.id);
+      for (const id of before) expect(persisted).toContain(id);
+    },
+  );
 
   it('refuses an empty workspace or one with no importable pins and no ordinary tabs', async () => {
     const empty = await synced({ ...plain, tabs: [] });

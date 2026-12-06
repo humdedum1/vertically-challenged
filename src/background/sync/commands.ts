@@ -4,6 +4,7 @@
  * command acts on what is published now, not on what the panel last showed.
  */
 
+import { isEmptyLayout } from '../../shared/layout';
 import type { SyncMessage } from '../../shared/protocol';
 import { layoutFromSaved, type SyncDoc } from '../../shared/sync';
 import { readSync } from '../../shared/sync-store';
@@ -67,9 +68,15 @@ export async function runSyncCommand(
             deps.pins,
           );
       };
-      const setupId = await deps.pins.importSetup(layoutFromSaved(ws.window, ws.name));
-      if (!setupId && !ordinary.length) return `“${ws.name}” has nothing that can be opened here`;
+      const layout = layoutFromSaved(ws.window, ws.name);
+      // Open and Apply hand the layout straight to the window: going through the saved
+      // setups would evict the oldest one at the setup limit.
+      const pinned = !isEmptyLayout(layout);
+      const nothing = `“${ws.name}” has nothing that can be opened here`;
+      if (!pinned && !ordinary.length) return nothing;
       if (msg.action === 'keep') {
+        const setupId = pinned ? await deps.pins.importSetup(layout) : null;
+        if (!setupId && !ordinary.length) return nothing;
         const savedIn = setupId ? ['Window setups'] : [];
         if (ordinary.length) {
           await deps.keepSession(snapshot);
@@ -80,16 +87,14 @@ export async function runSyncCommand(
       if (msg.action === 'open') {
         const win = await deps.createWindow();
         if (win.id !== undefined) {
-          if (setupId) await deps.pins.bindSetup(setupId, win.id);
+          if (pinned) await deps.pins.openImported(layout, win.id);
           await restoreOrdinary(win.id);
         }
         return null;
       }
-      if (setupId) {
-        const refused = await deps.pins.applySetup(setupId, msg.windowId);
+      if (pinned) {
+        const refused = await deps.pins.applyImported(layout, msg.windowId);
         if (refused) {
-          // Remove the copy made for this apply attempt.
-          await deps.pins.deleteSetup(setupId);
           return refused === 'full'
             ? 'This window has no room for all of those pinned tabs'
             : INCOGNITO;

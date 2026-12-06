@@ -1857,21 +1857,35 @@ export class PinManager {
   bindSetup(setupId: string, windowId: number): Promise<void> {
     return this.exclusive(() => {
       const s = this.setupLayout(setupId);
-      if (!s || this.closed.has(windowId)) return;
-      const current = this.bindings.get(windowId);
-      if (current !== undefined) {
-        const l = this.layouts.get(current);
-        if (l && !isEmptyLayout(l)) return;
-        this.layouts.delete(current);
-      }
-      this.layouts.set(s.id, { ...withTabIds(s, () => null), lastUsed: Date.now() });
-      this.bindings.set(windowId, s.id);
-      this.markDirty(false);
-      const changed = this.pass([windowId], 0, windowId);
-      changed.add(windowId);
-      this.publish(changed);
-      this.publishSetups();
+      if (s && !this.closed.has(windowId)) this.bindLayout(s, windowId);
     });
+  }
+
+  /**
+   * Binds another device's workspace to a new window. It never becomes a saved setup on the
+   * way, so opening one at the setup limit can't evict a setup the user saved.
+   */
+  openImported(layout: WindowLayout, windowId: number): Promise<void> {
+    return this.exclusive(() => {
+      if (layout.incognito || isEmptyLayout(layout) || this.layouts.has(layout.id)) return;
+      if (!this.closed.has(windowId)) this.bindLayout(layout, windowId);
+    });
+  }
+
+  private bindLayout(s: WindowLayout, windowId: number): void {
+    const current = this.bindings.get(windowId);
+    if (current !== undefined) {
+      const l = this.layouts.get(current);
+      if (l && !isEmptyLayout(l)) return;
+      this.layouts.delete(current);
+    }
+    this.layouts.set(s.id, { ...withTabIds(s, () => null), lastUsed: Date.now() });
+    this.bindings.set(windowId, s.id);
+    this.markDirty(false);
+    const changed = this.pass([windowId], 0, windowId);
+    changed.add(windowId);
+    this.publish(changed);
+    this.publishSetups();
   }
 
   /**
@@ -1884,16 +1898,32 @@ export class PinManager {
     return this.exclusive(() => {
       const s = this.setupLayout(setupId);
       if (!s || this.closed.has(windowId)) return null;
-      const target = this.layoutOf(windowId);
-      if (target.incognito) return 'incognito';
-      const room = MAX_ITEMS - flattenItems(target).length;
-      if (flattenItems(s).length > room) return 'full';
-      this.edit(windowId, (l) => appendLayout(l, s));
+      const refused = this.appendInto(s, windowId);
+      if (refused) return refused;
       this.layouts.delete(s.id);
       this.markDirty(false);
       this.publishSetups();
       return null;
     });
+  }
+
+  /**
+   * Appends another device's workspace like applySetup, refused the same way. It never
+   * becomes a saved setup on the way, so it can't evict one at the setup limit.
+   */
+  applyImported(layout: WindowLayout, windowId: number): Promise<'full' | 'incognito' | null> {
+    return this.exclusive(() =>
+      this.closed.has(windowId) ? null : this.appendInto(layout, windowId),
+    );
+  }
+
+  private appendInto(s: WindowLayout, windowId: number): 'full' | 'incognito' | null {
+    const target = this.layoutOf(windowId);
+    if (target.incognito || s.incognito) return 'incognito';
+    const room = MAX_ITEMS - flattenItems(target).length;
+    if (flattenItems(s).length > room) return 'full';
+    this.edit(windowId, (l) => appendLayout(l, s));
+    return null;
   }
 
   renameSetup(setupId: string, name: string): Promise<void> {

@@ -1006,6 +1006,63 @@ it.each(['first read', 'retry', 'exhaustion', 'later panel edit'] as const)(
   },
 );
 
+it.each(['and back during the read', 'and stays'] as const)(
+  'keeps an ordinary pin in its folder when it moves to another window %s',
+  async (scenario) => {
+    const w = await reviewFixture({ peer: 'normal' });
+    const peer = [40, 41, 42].map((id, index) => ({ ...tab(id, index), windowId: 2 }));
+    const home1 = [tab(10), tab(11, 1), tab(12, 2)];
+    const away = { ...tab(11, 3), windowId: 2 };
+    const peerRead = Promise.withResolvers<ReturnType<typeof tab>[]>();
+    let window1 = [tab(10), tab(12, 1)];
+    api.tabs.query.mockImplementation(async ({ windowId }: { windowId: number }) =>
+      windowId === 2 ? peerRead.promise : window1,
+    );
+    w.emit(api.tabs.onDetached, 11, { oldWindowId: 1, oldPosition: 1 });
+    w.emit(api.tabs.onAttached, 11, { newWindowId: 2, newPosition: 3 });
+    await advance();
+    expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 2 });
+    if (scenario === 'and back during the read') {
+      // The tab returns while the peer read is outstanding; that read still shows it there.
+      w.emit(api.tabs.onDetached, 11, { oldWindowId: 2, oldPosition: 3 });
+      window1 = home1;
+      w.emit(api.tabs.onAttached, 11, { newWindowId: 1, newPosition: 1 });
+      api.tabs.query.mockImplementation(async ({ windowId }: { windowId: number }) =>
+        windowId === 2 ? peer : window1,
+      );
+    } else {
+      api.tabs.query.mockImplementation(async ({ windowId }: { windowId: number }) =>
+        windowId === 2 ? [...peer, away] : window1,
+      );
+    }
+    peerRead.resolve([...peer, away]);
+    await advance(6000);
+    for (const layout of [w.layout(), savedLayout()]) {
+      if (scenario === 'and back during the read')
+        expectFolder(layout, [
+          [10, 10],
+          [11, 11],
+          [12, 12],
+        ]);
+      else expect(flattenItems(layout).map((row) => row.tabId)).toEqual([10, 12]);
+    }
+    expect(flattenItems(w.layout()).filter((row) => row.id === itemId(11))).toHaveLength(
+      scenario === 'and stays' ? 0 : 1,
+    );
+    // Across every saved setup the row exists once, in the window that holds the tab.
+    const saved = api.storage.local.set.mock.calls
+      .map(([value]) => value[LAYOUTS_KEY] as LayoutStore | undefined)
+      .filter((value): value is LayoutStore => value !== undefined)
+      .at(-1);
+    const holders = (saved?.layouts ?? []).flatMap((l) =>
+      flattenItems(l)
+        .filter((row) => row.tabId === 11)
+        .map((row) => [saved?.bindings.find((b) => b.layoutId === l.id)?.windowId, row.id]),
+    );
+    expect(holders).toEqual([[scenario === 'and stays' ? 2 : 1, itemId(11)]]);
+  },
+);
+
 it.each(['no edit', 'rename', 'dormant move', 'append'])(
   'accepts native order during a replacement with %s',
   async (edit) => {

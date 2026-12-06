@@ -163,6 +163,8 @@ interface Replacement {
   scope?: PinScope;
   layoutId?: string;
   lostSource?: PinIdentity;
+  /** The source tab's pending panel destination, restored only onto a verified rebind. */
+  placement?: PinIdentity;
   unchecked: Set<number>;
   blocked: boolean;
   until: number;
@@ -1024,7 +1026,18 @@ export class PinManager {
   }
 
   onReplaced(added: number, removed: number) {
-    for (const windowId of this.placements.keys()) this.dropPlacement(windowId, removed);
+    let placed: PinIdentity | undefined;
+    for (const [windowId, placement] of this.placements) {
+      const row = placement.rows.get(removed);
+      if (row)
+        placed = {
+          windowId,
+          incognito: placement.incognito,
+          layoutId: placement.layoutId,
+          itemId: row.itemId,
+        };
+      this.dropPlacement(windowId, removed);
+    }
     const before = this.replacements.get(removed);
     const after = this.replacements.get(added);
     let chain = before ?? after;
@@ -1052,6 +1065,7 @@ export class PinManager {
       }
       chain = entry;
     }
+    if (placed && !after && chain.ids.length === 0) chain.placement = placed;
     if (after || added === removed || (before && before.ids.at(-1) !== removed)) {
       chain.blocked = true;
       if (after) after.blocked = true;
@@ -1267,7 +1281,29 @@ export class PinManager {
         order.map((t) => (t === source ? id : t)),
       );
     for (const old of chain.ids) this.lostPins.delete(old);
+    this.restorePlacement(chain, tab, original.id, layout.id);
     return true;
+  }
+
+  /**
+   * Carries a pending panel destination over to the verified replacement of the same row,
+   * layout and scope. Its position is unproven again, so it waits for fresh reads, and any
+   * browser move of the tab still counts as the user's drag.
+   */
+  private restorePlacement(chain: Replacement, tab: TabInfo, itemId: string, layoutId: string) {
+    const placed = chain.placement;
+    if (!placed || placed.itemId !== itemId || placed.layoutId !== layoutId) return;
+    if (!sameScope(placed, tab)) return;
+    const pinIndex = this.deps.store.order(tab.windowId).indexOf(tab.id);
+    if (pinIndex < 0) return;
+    const placement = this.placements.get(tab.windowId) ?? {
+      layoutId,
+      incognito: tab.incognito,
+      rows: new Map(),
+    };
+    if (placement.layoutId !== layoutId || placement.incognito !== tab.incognito) return;
+    placement.rows.set(tab.id, { itemId, pinIndex, readsLeft: 2 });
+    this.placements.set(tab.windowId, placement);
   }
 
   /** Freeze the last complete layout before shutdown's tab-removal events are flushed. */

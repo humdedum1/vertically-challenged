@@ -40,6 +40,7 @@ import { createEventRelay } from './event-relay';
 import { createMruCycle } from './mru';
 import { runPinCommand } from './pins/commands';
 import { PinManager } from './pins/pin-manager';
+import { fallbackRepairs, REPAIR_ALARM, ReadRepair, windowGone } from './read-repair';
 import { planRelay, runRelay } from './relay';
 import { addSession, addSessions, listSessions, restoreSessionValue } from './sessions';
 import { SNOOZE_ALARM, scheduleSnoozeAlarm, wakeDue } from './snooze';
@@ -189,6 +190,13 @@ export function startBackground(): void {
   let applying: ChangeSet | undefined;
   const uncertainOrder = new Set<number>();
   let coherentReads = new Set<number>();
+  /** Windows whose read failed or came back incomplete; they keep their snapshot (#61). */
+  const repair = new ReadRepair({
+    session: browser.storage.session,
+    alarms: browser.alarms,
+    resync: (w) => markResync(w),
+    snapshot: (w) => store.snapshot(w).tabs,
+  });
   /**
    * Open panels: the window each one lives in, and whether that window is incognito. A
    * panel sees every window of its own kind; a panel whose kind isn't
@@ -224,9 +232,9 @@ export function startBackground(): void {
     try {
       const raw = (await browser.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
       const tabs = raw.map(toTabInfo).filter((t): t is TabInfo => t !== null);
-      const completeOrder =
-        raw.length === tabs.length && raw.every((t, i) => t.windowId === windowId && t.index === i);
-      return { tabs, completeOrder };
+      const complete = raw.length === tabs.length && raw.every((t) => t.windowId === windowId);
+      const completeOrder = complete && raw.every((t, i) => t.index === i);
+      return { tabs, complete, completeOrder };
     } catch {
       // Window closed between the event and the query.
       return undefined;
@@ -250,7 +258,11 @@ export function startBackground(): void {
    */
   const ready: Promise<void> = (async () => {
     await detachedReady;
-    const all = await browser.tabs.query({});
+    const [all, listed, prior] = await Promise.all([
+      browser.tabs.query({}),
+      browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []),
+      repair.restore(),
+    ]);
     const byWindow = new Map<number, TabInfo[]>();
     for (const tab of all.sort((a, b) => a.index - b.index)) {
       const info = toTabInfo(tab);
@@ -271,7 +283,23 @@ export function startBackground(): void {
       list.push(g);
       groupsByWindow.set(g.windowId, list);
     }
+    // A window the previous worker held, or one the browser lists but this read omits,
+    // keeps its last good snapshot unless the read has every tab of it; then it is re-read.
+    const seen = new Set(all.map((t) => t.id));
+    const held = new Map<number, boolean>();
+    for (const w of listed)
+      if (w.id !== undefined && !byWindow.has(w.id)) held.set(w.id, w.incognito);
+    for (const [w, tabs] of prior) {
+      held.set(w, tabs === null);
+      if (!tabs || fallbackRepairs(new Map([[w, tabs]]), byWindow.get(w) ?? []).has(w)) continue;
+      // Tabs the read found stay as read; held tabs it did not see anywhere are appended.
+      byWindow.set(w, [...(byWindow.get(w) ?? []), ...tabs.filter((t) => !seen.has(t.id))]);
+    }
     store.apply(new ChangeSet(), byWindow, groupsByWindow);
+    for (const [w, incognito] of held) {
+      repair.hold(w, incognito);
+      markResync(w);
+    }
   })();
 
   /**
@@ -296,8 +324,11 @@ export function startBackground(): void {
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
     const reads = new Map<number, TabInfo[]>();
     const completeOrders = new Set<number>();
+    const completeReads = new Set<number>();
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
+    const gone = new Set<number>();
+    let fallback = new Map<number, TabInfo[]>();
     querying = new Set(changes.resync);
     try {
       await Promise.all([
@@ -306,9 +337,32 @@ export function startBackground(): void {
           if (!result) return;
           reads.set(w, result.tabs);
           if (result.completeOrder) completeOrders.add(w);
+          if (result.complete) completeReads.add(w);
         }),
         ...[...changes.groupWindows].map(async (w) => groups.set(w, await queryGroups(w))),
       ]);
+      // A failed read is not absence: only the browser's missing-window error is (#61).
+      const failed = [...changes.resync].filter(
+        (w) => !reads.has(w) && !pins.isReplacing(w) && !coherent.has(w),
+      );
+      await Promise.all(
+        failed.map((w) =>
+          browser.windows.get(w).then(
+            () => {},
+            (err: unknown) => void (windowGone(err, w) && gone.add(w)),
+          ),
+        ),
+      );
+      const due = failed.filter((w) => !gone.has(w) && repair.fallbackDue(w));
+      if (due.length > 0) {
+        const raw = await browser.tabs.query({}).catch(() => []);
+        const rows = raw.sort((a, b) => a.index - b.index).map(toTabInfo);
+        const known = new Map(due.map((w) => [w, store.snapshot(w).tabs]));
+        fallback = fallbackRepairs(
+          known,
+          rows.filter((t): t is TabInfo => t !== null),
+        );
+      }
     } finally {
       querying = new Set();
     }
@@ -333,6 +387,21 @@ export function startBackground(): void {
       const fresh = tabs !== undefined && current(w);
       uncertainOrder.add(w);
       if ((replacing || coherent.has(w)) && !fresh) continue;
+      if (tabs === undefined && !gone.has(w)) {
+        // Held: explicit events still apply, a fallback repairs only this window.
+        const repaired = fallback.get(w);
+        if (repaired && current(w)) resynced.set(w, repaired);
+        repair.hold(w, windowIncognito(w));
+        if (repaired) void repair.persist();
+        continue;
+      }
+      if (tabs !== undefined && !fresh) {
+        // A newer event came in during the read: read again rather than undo it.
+        pending.resync.add(w);
+        batcher.schedule();
+        continue;
+      }
+      repair.settle(w);
       if (replacing) replacementWindows.add(w);
       const accepted = (tabs ?? []).filter((t) => !pins.hasReplacementDeparture(t));
       if (fresh && completeOrders.has(w) && accepted.length === tabs.length)
@@ -354,6 +423,7 @@ export function startBackground(): void {
       queryOnly,
       current,
       changes,
+      (w) => completeReads.has(w),
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   });
@@ -652,6 +722,14 @@ export function startBackground(): void {
       ]);
       return closed && tab?.id === tabId && tab.windowId === windowId;
     },
+    // Only the browser's own missing-window error confirms absence (#61).
+    windowGone: (windowId) =>
+      browser.windows.get(windowId).then(
+        () => false,
+        (err: unknown) =>
+          err instanceof Error &&
+          new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
+      ),
     requestResync: markResync,
     orderBeforeEvent,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
@@ -659,6 +737,7 @@ export function startBackground(): void {
   });
   browser.windows.onRemoved.addListener((id) => {
     uncertainOrder.delete(id);
+    repair.settle(id);
     pins.onWindowRemoved(id);
     display.windowRemoved(id);
   });
@@ -677,6 +756,10 @@ export function startBackground(): void {
     workspaces: async () => {
       await pins.loaded;
       return pins.syncWorkspaces();
+    },
+    held: async () => {
+      await pins.loaded;
+      return pins.heldWorkspaces();
     },
     sessions: listSessions,
     settings: async () => (await settingsNow()).sync,
@@ -768,6 +851,7 @@ export function startBackground(): void {
   }
   browser.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === SNOOZE_ALARM) void wakeDue().catch(() => {});
+    if (alarm.name === REPAIR_ALARM) repair.retryAll();
     if (alarm.name === BACKUP_ALARM) void runBackup(backupDeps).then(refreshBackupBadge);
     if (alarm.name === syncAlarm)
       void pins.loaded

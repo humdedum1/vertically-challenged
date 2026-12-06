@@ -1,84 +1,217 @@
-import { execFile } from 'node:child_process';
-import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { createServer as createTlsServer } from 'node:https';
+import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { expect, test } from 'vitest';
+import { describe, expect, test } from 'vitest';
 
 const windows = process.platform === 'win32';
 const platform = windows ? 'windows' : process.platform;
 const arch = !windows && process.arch === 'arm64' ? 'arm64' : 'x64';
 const launcher = windows ? 'impeccable.cmd' : 'impeccable';
 const asset = `impeccable-${platform}-${arch}${windows ? '.exe' : ''}`;
-const releasePath = `/releases/engine-v1.0.0/${asset}`;
-const dummyCredential = 'impeccable-test-password';
+const releasePath = `/engine-v1.0.0/${asset}`;
+const source = readFileSync(resolve('.agents/skills/impeccable/scripts', launcher), 'utf8');
+const secrets = ['impeccable-test-user', 'impeccable-test-password', 'impeccable-test-token'];
+const userinfo = `${secrets[0]}:${secrets[1]}`;
 
-test.skipIf(!['linux', 'darwin', 'windows'].includes(platform)).each([404, 200])(
-  `${launcher} keeps download credentials out of diagnostics for HTTP %i`,
-  async (status) => {
-    const dir = mkdtempSync(join(tmpdir(), 'vc-impeccable-test-'));
-    const requests = [];
-    const server = createServer((request, response) => {
-      requests.push(request);
-      response.writeHead(status).end();
-    });
-    try {
-      copyFileSync(resolve('.agents/skills/impeccable/scripts', launcher), join(dir, launcher));
-      writeFileSync(join(dir, 'VERSION'), '1.0.0\n');
-      writeFileSync(join(dir, 'engine-checksums.txt'), `1.0.0 ${asset} ${'0'.repeat(64)}\n`);
-      await new Promise((done, reject) => {
-        server.once('error', reject).listen(0, '127.0.0.1', done);
-      });
-      const env = {
-        HOME: dir,
-        IMPECCABLE_HOME: join(dir, 'cache'),
-        IMPECCABLE_ALLOW_DOWNLOAD: '1',
-        IMPECCABLE_DOWNLOAD_BASE: `http://test-user:${dummyCredential}@127.0.0.1:${server.address().port}/releases`,
-        NO_PROXY: '*',
-      };
-      const result = await new Promise((done) => {
-        const command = windows ? join(process.env.SystemRoot, 'System32', 'cmd.exe') : '/bin/sh';
-        const args = windows ? ['/d', '/c', launcher, 'engine-probe'] : [launcher, 'engine-probe'];
-        const launcherEnv = windows
-          ? {
-              ...env,
-              SystemRoot: process.env.SystemRoot,
-              PROCESSOR_ARCHITECTURE: 'AMD64',
-              TEMP: dir,
-            }
-          : env;
-        execFile(
-          command,
-          args,
-          { cwd: dir, env: launcherEnv, timeout: 5000 },
-          (error, stdout, stderr) => {
-            done({ code: error?.code, stdout, stderr });
-          },
-        );
-      });
+// The launcher resets PATH, so wget is only reachable on a machine that has
+// curl by blanking the curl lookup in the temporary copy.
+const curlLookup = 'curl_bin=$(command -v curl) || curl_bin=""';
+const downloaders = ['curl'];
+if (!windows && ['/usr/bin/wget', '/bin/wget'].some((path) => existsSync(path))) {
+  downloaders.push('wget');
+}
+let openssl = false;
+try {
+  execFileSync('openssl', ['version'], { stdio: 'ignore' });
+  openssl = true;
+} catch {}
 
-      expect(requests.map((request) => request.url)).toEqual([releasePath]);
-      expect(result.code).toBe(127);
-      const diagnostic = result.stderr.split(/\r?\n/, 1)[0].trimEnd();
-      if (status === 404) {
-        const hint = windows
-          ? ' and the release URL.'
-          : ', the release URL, and curl or wget availability.';
-        const downloader = requests[0].headers['user-agent']?.startsWith('Wget/')
-          ? 'wget exit 8'
-          : 'curl exit 22, HTTP 404';
-        expect(diagnostic).toBe(
-          `impeccable: could not download engine 1.0.0 (${asset}) (${downloader}); check network access${hint}`,
-        );
-      } else {
-        expect(diagnostic).toBe(
-          `impeccable: downloaded file is empty (${asset}); refusing the unverified download`,
-        );
-      }
-      expect(result.stdout + result.stderr).not.toContain(dummyCredential);
-    } finally {
-      server.close();
-      rmSync(dir, { recursive: true, force: true });
+const listen = (server) =>
+  new Promise((done, reject) => {
+    server.once('error', reject).listen(0, '127.0.0.1', () => done(server.address().port));
+  });
+
+async function run(downloader, base) {
+  const dir = mkdtempSync(join(tmpdir(), 'vc-impeccable-test-'));
+  try {
+    let script = source;
+    if (downloader === 'wget') {
+      expect(script).toContain(curlLookup);
+      script = script.replace(curlLookup, 'curl_bin=""');
     }
+    writeFileSync(join(dir, launcher), script);
+    writeFileSync(join(dir, 'VERSION'), '1.0.0\n');
+    writeFileSync(join(dir, 'engine-checksums.txt'), `1.0.0 ${asset} ${'0'.repeat(64)}\n`);
+    const env = {
+      HOME: dir,
+      IMPECCABLE_HOME: join(dir, 'cache'),
+      IMPECCABLE_ALLOW_DOWNLOAD: '1',
+      IMPECCABLE_DOWNLOAD_BASE: base,
+      NO_PROXY: '*',
+      ...(windows && {
+        SystemRoot: process.env.SystemRoot,
+        PROCESSOR_ARCHITECTURE: 'AMD64',
+        TEMP: dir,
+      }),
+    };
+    const command = windows ? join(process.env.SystemRoot, 'System32', 'cmd.exe') : '/bin/sh';
+    const args = windows ? ['/d', '/c', launcher, 'engine-probe'] : [launcher, 'engine-probe'];
+    const result = await new Promise((done) => {
+      execFile(command, args, { cwd: dir, env, timeout: 20000 }, (error, stdout, stderr) => {
+        done({ code: error?.code, stdout, stderr });
+      });
+    });
+    expect(result.code).toBe(127);
+    for (const secret of secrets) expect(result.stdout + result.stderr).not.toContain(secret);
+    return result.stderr.split(/\r?\n/, 1)[0].trimEnd();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const expectFailure = (diagnostic, context) => {
+  const hint = windows
+    ? ' and the release URL.'
+    : ', the release URL, and curl or wget availability.';
+  expect(diagnostic).toBe(
+    `impeccable: could not download engine 1.0.0 (${asset}) (${context}); check network access${hint}`,
+  );
+};
+
+async function withServer(server, use) {
+  const port = await listen(server);
+  try {
+    return await use(port);
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+  }
+}
+
+describe.skipIf(!['linux', 'darwin', 'windows'].includes(platform)).each(downloaders)(
+  `${launcher} download diagnostics with %s`,
+  (downloader) => {
+    const curl = downloader === 'curl';
+
+    // Serves `respond` and returns the diagnostic and the requested paths.
+    async function http(respond, path = '/releases') {
+      const requests = [];
+      const server = createServer((request, response) => {
+        requests.push(request.url);
+        respond(request, response);
+      });
+      const diagnostic = await withServer(server, (port) =>
+        run(downloader, `http://${userinfo}@127.0.0.1:${port}${path}`),
+      );
+      return { diagnostic, requests };
+    }
+    const status = (code) => (_, response) => response.writeHead(code).end();
+
+    test.each([401, 404])('reports HTTP %i', async (code) => {
+      const { diagnostic } = await http(status(code));
+      // wget exits 6 when the server refuses the request as unauthorized.
+      const wget = code === 401 ? 'wget exit 6, HTTP 401' : `wget exit 8, HTTP ${code}`;
+      expectFailure(diagnostic, curl ? `curl exit 22, HTTP ${code}` : wget);
+    });
+
+    test('reports a server error status', async () => {
+      const { diagnostic } = await http(status(503));
+      expect(diagnostic).toBe(
+        `impeccable: could not download engine 1.0.0 (${asset}): the release server returned HTTP 503. Try again later.`,
+      );
+    });
+
+    test('reports the final status of a redirect without its URL', async () => {
+      const { diagnostic } = await http((request, response) => {
+        if (request.url.startsWith('/releases')) {
+          response.writeHead(302, { Location: `/signed?token=${secrets[2]}` }).end();
+        } else {
+          response.writeHead(403, { 'X-Debug': secrets[2] }).end();
+        }
+      });
+      expectFailure(diagnostic, curl ? 'curl exit 22, HTTP 403' : 'wget exit 8, HTTP 403');
+    });
+
+    test('refuses an empty HTTP 200 response', async () => {
+      const { diagnostic } = await http(status(200));
+      expect(diagnostic).toBe(
+        `impeccable: downloaded file is empty (${asset}); refusing the unverified download`,
+      );
+    });
+
+    test('requests a mirror base literally, without a doubled slash', async () => {
+      const { requests } = await http(status(404), '/{a,b}[1-2]/');
+      // wget percent-encodes the braces; decoding shows they were not expanded.
+      expect(requests.map(decodeURI)).toEqual([`/{a,b}[1-2]${releasePath}`]);
+    });
+
+    test('names a DNS failure', async () => {
+      const diagnostic = await run(downloader, `http://${userinfo}@mirror.invalid/releases`);
+      expectFailure(diagnostic, `${downloader} exit ${curl ? 6 : 4}, DNS lookup failed`);
+    }, 30000);
+
+    test('names a refused connection', async () => {
+      const server = createTcpServer();
+      const port = await listen(server);
+      await new Promise((done) => server.close(done));
+      const diagnostic = await run(downloader, `http://${userinfo}@127.0.0.1:${port}/releases`);
+      expectFailure(
+        diagnostic,
+        curl ? 'curl exit 7, connection failed' : 'wget exit 4, network failure',
+      );
+    }, 30000);
+
+    test('names a TLS handshake failure', async () => {
+      const server = createTcpServer((socket) => {
+        socket.on('error', () => {});
+        socket.once('data', () => socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'));
+      });
+      const diagnostic = await withServer(server, (port) =>
+        run(downloader, `https://${userinfo}@127.0.0.1:${port}/releases`),
+      );
+      // Windows curl (Schannel) has not been run; the exit code may differ there.
+      expectFailure(diagnostic, `${downloader} exit ${curl ? 35 : 4}, TLS handshake failed`);
+    }, 30000);
+
+    test.skipIf(!openssl)(
+      'names an untrusted TLS certificate',
+      async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'vc-impeccable-cert-'));
+        try {
+          const key = join(dir, 'key.pem');
+          const cert = join(dir, 'cert.pem');
+          execFileSync(
+            'openssl',
+            [
+              'req',
+              '-x509',
+              '-newkey',
+              'rsa:2048',
+              '-nodes',
+              '-days',
+              '1',
+              '-subj',
+              '/CN=127.0.0.1',
+            ].concat(['-keyout', key, '-out', cert]),
+            { stdio: 'ignore' },
+          );
+          const server = createTlsServer({ key: readFileSync(key), cert: readFileSync(cert) });
+          const diagnostic = await withServer(server, (port) =>
+            run(downloader, `https://${userinfo}@127.0.0.1:${port}/releases`),
+          );
+          expectFailure(
+            diagnostic,
+            `${downloader} exit ${curl ? 60 : 5}, TLS certificate verification failed`,
+          );
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+      30000,
+    );
   },
 );

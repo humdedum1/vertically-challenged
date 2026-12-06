@@ -62,7 +62,7 @@ Uninstalling the extension deletes its local data, so export a backup first.
 
 Save a v1 full backup before upgrading and keep a copy if you may need to roll back. Update every device on your sync account before relying on **Other devices**. Updated builds read both v1 and v2 workspace and session snapshots. Older builds skip v2 snapshots, so a device that has upgraded can still see older devices while those devices stop seeing it after its next publish.
 
-Updated builds restore v1 and v2 full backups. Older builds refuse v2 full backups. If you run an older build with the same local data, saving, renaming, or deleting a session can strip window names and appearance from all saved sessions, including sessions you leave alone. Export and keep a v2 full backup before downgrading, and avoid editing sessions in the older build. To recover those sessions from a v2 backup, restore it in an updated build with a fresh profile. Full restore keeps existing sessions with the same ID.
+Updated builds restore v1 and v2 full backups. Older builds refuse v2 full backups. If you run an older build with the same local data, saving, renaming, or deleting a session can strip window names and appearance from all saved sessions, including sessions you leave alone. **Archive tabs not opened for** does the same without any action from you: each time it archives tabs, the older build rewrites every saved session. Turn it off before downgrading. Export and keep a v2 full backup before downgrading, and avoid editing sessions in the older build. To recover those sessions from a v2 backup, restore it in an updated build with a fresh profile. Full restore keeps existing sessions with the same ID.
 
 ## Privacy
 

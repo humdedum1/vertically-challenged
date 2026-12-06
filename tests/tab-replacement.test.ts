@@ -609,6 +609,49 @@ it.each([
   }
 });
 
+it.each([
+  { edit: 'none', verify: 1100 },
+  { edit: 'none', verify: 5100 },
+  { edit: 'reorder candidate', verify: 1100 },
+])(
+  'keeps query-adoption evidence for an accepted chain (edit: $edit, verified +$verify ms)',
+  async ({ edit, verify }) => {
+    const w = await reviewFixture({ dormantUrl: 'https://unrelated.test/pin' });
+    const tail = tab(20, 2);
+    w.attach([...stablePins(), tail]);
+    await advance();
+    const copy = flattenItems(w.layout()).find((row) => row.tabId === 20);
+    if (!copy) throw new Error('Missing query-adopted row');
+
+    // The chain is accepted near the end of the adoption's own evidence window.
+    await advance(4000);
+    const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+    api.tabs.get.mockReturnValueOnce(lookup.promise);
+    w.replace(20, 10);
+    await advance(verify - 100);
+    if (edit === 'reorder candidate') {
+      const dest = { zone: 'pinned', folderId: null, index: 1 };
+      await w.send({ type: 'pinMove', windowId: 1, toWindowId: 1, nodeId: copy.id, dest });
+    }
+    // Past the adoption's original deadline; inside the chain's own deadline unless +5100.
+    await advance(100);
+    api.tabs.query.mockResolvedValue([
+      tail,
+      ...stablePins().map((t) => ({ ...t, index: t.index + 1 })),
+    ]);
+    lookup.resolve(tail);
+    await advance();
+    const separate = edit !== 'none' || verify > 5000;
+    for (const layout of [w.layout(), savedLayout()]) {
+      expect(originalRow(layout)).toMatchObject({ tabId: separate ? null : 20, homeUrl: home });
+      const hit = findNode(layout, copy.id);
+      if (separate) expect(hit?.node).toMatchObject({ tabId: 20 });
+      else expect(hit).toBeNull();
+      expect(flattenItems(layout).filter((row) => row.tabId === 20)).toHaveLength(1);
+    }
+  },
+);
+
 it.each(['expired', 'closed', 'ambiguous'])(
   'cannot claim the original row with a %s tail',
   async (kind) => {
@@ -963,6 +1006,62 @@ it.each(['first read', 'retry', 'exhaustion', 'later panel edit'] as const)(
   },
 );
 
+it.each(['and back during the read', 'and stays'] as const)(
+  'keeps an ordinary pin in its folder when it moves to another window %s',
+  async (scenario) => {
+    const w = await reviewFixture({ peer: 'normal' });
+    const peer = [40, 41, 42].map((id, index) => ({ ...tab(id, index), windowId: 2 }));
+    const home1 = [tab(10), tab(11, 1), tab(12, 2)];
+    const away = { ...tab(11, 3), windowId: 2 };
+    const peerRead = Promise.withResolvers<ReturnType<typeof tab>[]>();
+    let window1 = [tab(10), tab(12, 1)];
+    api.tabs.query.mockImplementation(async ({ windowId }: { windowId: number }) =>
+      windowId === 2 ? peerRead.promise : window1,
+    );
+    w.emit(api.tabs.onDetached, 11, { oldWindowId: 1, oldPosition: 1 });
+    w.emit(api.tabs.onAttached, 11, { newWindowId: 2, newPosition: 3 });
+    await advance();
+    expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 2 });
+    if (scenario === 'and back during the read') {
+      // The tab returns while the peer read is outstanding; that read still shows it there.
+      w.emit(api.tabs.onDetached, 11, { oldWindowId: 2, oldPosition: 3 });
+      window1 = home1;
+      w.emit(api.tabs.onAttached, 11, { newWindowId: 1, newPosition: 1 });
+      api.tabs.query.mockImplementation(async ({ windowId }: { windowId: number }) =>
+        windowId === 2 ? peer : window1,
+      );
+    } else {
+      api.tabs.query.mockImplementation(async ({ windowId }: { windowId: number }) =>
+        windowId === 2 ? [...peer, away] : window1,
+      );
+    }
+    peerRead.resolve([...peer, away]);
+    await advance(6000);
+    for (const layout of [w.layout(), savedLayout()]) {
+      if (scenario === 'and back during the read')
+        expectFolder(layout, [
+          [10, 10],
+          [11, 11],
+          [12, 12],
+        ]);
+      else expect(flattenItems(layout).map((row) => row.tabId)).toEqual([10, 12]);
+    }
+    expect(flattenItems(w.layout()).filter((row) => row.id === itemId(11))).toHaveLength(
+      scenario === 'and stays' ? 0 : 1,
+    );
+    // Across every saved setup the row exists once, in the window that holds the tab.
+    const saved = api.storage.local.set.mock.calls
+      .map(([value]) => value[LAYOUTS_KEY] as LayoutStore | undefined)
+      .filter((value): value is LayoutStore => value !== undefined)
+      .at(-1);
+    const holders = (saved?.layouts ?? []).flatMap((l) =>
+      flattenItems(l)
+        .filter((row) => row.tabId === 11)
+        .map((row) => [saved?.bindings.find((b) => b.layoutId === l.id)?.windowId, row.id]),
+    );
+    expect(holders).toEqual([[scenario === 'and stays' ? 2 : 1, itemId(11)]]);
+  },
+);
 it('keeps the latest panel edit when a hold is released while an earlier move is in flight', async () => {
   const w = await reviewFixture();
   let strip = [tab(10), tab(11, 1), tab(12, 2)];
@@ -1125,10 +1224,18 @@ it.each([
   'held peer',
   'late tied peer',
   'failed peer read',
+  'incomplete peer read',
+  'complete peer read',
   'unread peer',
   'private peer',
 ] as const)('imports a layout through the public backup endpoint (%s)', async (scenario) => {
-  const peer = ['held peer', 'late tied peer', 'failed peer read'].includes(scenario)
+  const peer = [
+    'held peer',
+    'late tied peer',
+    'failed peer read',
+    'incomplete peer read',
+    'complete peer read',
+  ].includes(scenario)
     ? 'normal'
     : scenario === 'unread peer'
       ? 'unread'
@@ -1231,6 +1338,15 @@ it.each([
   }
   if (scenario === 'held peer' || scenario === 'late tied peer')
     windows.set(2, [...matchingPeer, scenario === 'held peer' ? peerTail : peerSource]);
+  // The peer ties with window 1, but the browser returns one of its pins without an id, so
+  // the read shows only a partial match.
+  if (scenario === 'incomplete peer read')
+    windows.set(2, [
+      ...matchingPeer.map((t, i) =>
+        i === 1 ? ({ ...t, id: undefined } as unknown as typeof t) : t,
+      ),
+      peerSource,
+    ]);
   let retryRead = false;
   if (
     ['binding changed', 'invalidated read', 'failed read', 'failed peer read'].includes(scenario)
@@ -1259,7 +1375,7 @@ it.each([
   const binding = final.bindings.find((b) => b.windowId === 1)?.layoutId;
   const binds = w.messages().filter((m) => m.type === 'layout' && m.layout.id === saved.id);
   const imported = final.layouts.find((l) => l.id === saved.id);
-  if (['release', 'quiet', 'private peer'].includes(scenario)) {
+  if (['release', 'quiet', 'private peer', 'complete peer read'].includes(scenario)) {
     expect(binding).toBe(saved.id);
     expect(binds).toHaveLength(1);
     for (const layout of [w.currentLayout(), imported])

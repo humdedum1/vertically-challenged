@@ -492,8 +492,12 @@ export class PinManager {
       const bindings = new Map(
         this.plainImportWindows().map(({ id }) => [id, this.bindings.get(id)]),
       );
+      // A held layout can also block an unheld one it ties with elsewhere, so every
+      // unmatched layout of this import waits for the holds and retries with them.
+      const allHolds = new Set([...heldLayouts.values()].flatMap((h) => [...h]));
+      const matched = new Set([...matches.values()].map((m) => m.layoutId));
       for (const layout of structured) {
-        const holds = heldLayouts.get(layout.id);
+        const holds = heldLayouts.get(layout.id) ?? (matched.has(layout.id) ? undefined : allHolds);
         if (holds) this.deferredRestores.add({ bindings, layout, layouts: structured, holds });
       }
     }

@@ -1057,6 +1057,19 @@ function onMouseDown(e: MouseEvent): void {
 }
 let mouseFocus = false;
 
+// When the panel gets focus back (a click into it from the page), the browser fires `focus`
+// on the window and then on the tree, which kept focus, before the click's pointer events.
+// Revealing the focused row then scrolls the list under the pointer, so the click lands on a
+// row far from the one the user scrolled to. Only a focus within the panel reveals.
+let refocusing = false;
+function onWindowFocus(): void {
+  refocusing = true;
+  setTimeout(() => (refocusing = false), 0);
+}
+function onTreeFocus(): void {
+  if (!mouseFocus && !refocusing) list?.reveal(focusedIndex);
+}
+
 // --- Keyboard --------------------------------------------------------------------------
 
 /** Runs a configurable shortcut; false means it doesn't apply to the focused row. */
@@ -1456,6 +1469,8 @@ $effect(() => {
 });
 </script>
 
+<svelte:window onfocus={onWindowFocus} />
+
 {#if tidyOpen}
   <TidyUp tabs={tidyTabs} {send} onclose={() => (tidyOpen = false)} />
 {/if}
@@ -1544,7 +1559,7 @@ $effect(() => {
           tabindex={0}
           aria-activedescendant={focusedRow ? `vc-row-${focusedRow.key}` : undefined}
           {onkeydown}
-          onfocus={() => { if (!mouseFocus) list?.reveal(focusedIndex); }}
+          onfocus={onTreeFocus}
           onpointerdown={onPointerDown}
           onmousedown={onMouseDown}
         >

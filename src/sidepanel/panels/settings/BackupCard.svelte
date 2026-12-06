@@ -44,7 +44,8 @@ $effect(() => {
     if (saved && !passphrase) passphrase = saved;
   });
 });
-let fullPending = $state<RestoredFull | null>(null);
+// The worker receives restored layouts and sessions through structured-clone messages.
+let fullPending = $state.raw<RestoredFull | null>(null);
 let fullFile = $state<File | null>(null);
 let fullInput: HTMLInputElement | undefined = $state();
 

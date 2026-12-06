@@ -8,11 +8,14 @@ import { EXTENSION_SCHEME } from './browser-urls';
 import {
   flattenItems,
   isLayoutUrl,
+  lookOf,
   MAX_NAME,
   newId,
   type PinItem,
   type PinNode,
+  parseLook,
   type WindowLayout,
+  withLook,
 } from './layout';
 import {
   captureWindow,
@@ -23,7 +26,7 @@ import {
 } from './sessions';
 import type { GroupInfo, TabInfo } from './types';
 
-export const SYNC_VERSION = 1;
+export const SYNC_VERSION = 2;
 
 export interface SyncDevice {
   id: string;
@@ -106,13 +109,17 @@ export function savedFromLayout(
       essentials: layout.essentials.map((i) => index.get(i.id) as number),
       pinned: tree(layout.pinned),
     },
+    // Always present, even empty: that is how a reader tells "unnamed" from an older doc.
+    look: lookOf(layout),
   };
 }
 
 /**
  * A new, unbound layout (fresh ids, every item dormant) from a saved window's layout, for
  * keeping another device's workspace as a setup here. Tabs outside the layout are ignored;
- * items on URLs a layout can't hold are dropped.
+ * items on URLs a layout can't hold are dropped. The name and appearance come from the
+ * window's `look`; `name` (the workspace's display name) only stands in for a document
+ * from an older version, which had no `look`.
  */
 export function layoutFromSaved(win: SavedWindow, name: string | null): WindowLayout {
   const item = (tab: number): PinItem | null => {
@@ -149,15 +156,19 @@ export function layoutFromSaved(win: SavedWindow, name: string | null): WindowLa
     }
     return out;
   };
-  return {
-    id: newId('l'),
-    name: name?.trim().slice(0, MAX_NAME) || null,
-    essentials: (win.layout?.essentials ?? []).map(item).filter((i): i is PinItem => i !== null),
-    pinned: tree(win.layout?.pinned ?? []),
-    collapsed: [],
-    incognito: false,
-    lastUsed: Date.now(),
-  };
+  const fallback = name?.trim().slice(0, MAX_NAME);
+  return withLook(
+    {
+      id: newId('l'),
+      name: null,
+      essentials: (win.layout?.essentials ?? []).map(item).filter((i): i is PinItem => i !== null),
+      pinned: tree(win.layout?.pinned ?? []),
+      collapsed: [],
+      incognito: false,
+      lastUsed: Date.now(),
+    },
+    win.look ?? (fallback ? { name: fallback } : undefined),
+  );
 }
 
 // --- Validation ------------------------------------------------------------------------------
@@ -168,11 +179,25 @@ const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 const text = (v: unknown, max: number): string =>
   typeof v === 'string' ? v.trim().slice(0, max) : '';
 
-/** One saved window through the session validator (URLs, indices, folder depth). */
+/**
+ * Whether a published window has anything for another device: a tab, or a name or
+ * appearance. The writer publishes only these and the reader keeps exactly these.
+ */
+export function isPortableWindow(win: SavedWindow): boolean {
+  return win.tabs.length > 0 || Object.keys(win.look ?? {}).length > 0;
+}
+
+/**
+ * One saved window through the session validator (URLs, indices, folder depth). The session
+ * validator drops a window without tabs; a workspace keeps one that has a name or appearance.
+ */
 function parseWindow(raw: unknown): SavedWindow | null {
-  return (
-    parseSessions([{ id: 'w', name: 'w', createdAt: 0, windows: [raw] }])[0]?.windows[0] ?? null
-  );
+  const win =
+    parseSessions([{ id: 'w', name: 'w', createdAt: 0, windows: [raw] }])[0]?.windows[0] ?? null;
+  if (win || !isObj(raw)) return win;
+  const look = parseLook(raw.look);
+  const bare: SavedWindow = { tabs: [], groups: [], ...(look ? { look } : {}) };
+  return isPortableWindow(bare) ? bare : null;
 }
 
 /**
@@ -181,12 +206,13 @@ function parseWindow(raw: unknown): SavedWindow | null {
  * isn't one at all (wrong version, no device) is null.
  */
 export function parseSyncDoc(raw: unknown): SyncDoc | null {
-  if (!isObj(raw) || raw.v !== SYNC_VERSION || !isObj(raw.device)) return null;
+  if (!isObj(raw) || (raw.v !== 1 && raw.v !== SYNC_VERSION) || !isObj(raw.device)) return null;
   const id = raw.device.id;
   if (typeof id !== 'string' || !DEVICE_ID.test(id)) return null;
   const workspaces: SyncWorkspace[] = [];
   for (const w of Array.isArray(raw.workspaces) ? raw.workspaces.slice(0, MAX_WORKSPACES) : []) {
     if (!isObj(w) || typeof w.id !== 'string' || !/^l[a-z0-9]{10}$/.test(w.id)) continue;
+    // Keep an absent v1 look so workspace actions still use the display name as a fallback.
     const win = parseWindow(w.window);
     if (!win) continue;
     workspaces.push({
@@ -290,13 +316,17 @@ const MIN_ITEM_CHARS = 16;
 /**
  * The largest document in priority order (workspaces, then sessions, each list already
  * ordered) whose encoding stays within `budget` characters. An item that doesn't fit is
- * left out and counted, and smaller ones after it still get their chance.
+ * left out and counted, and smaller ones after it still get their chance. Readers keep only
+ * the first MAX_WORKSPACES workspaces, so no more are written. `required` workspaces (held
+ * ones, #71) get their chance before all others, so open windows and setups can't crowd
+ * them out; the document still lists workspaces in the given order.
  */
 export async function fitDoc(
   base: Pick<SyncDoc, 'device' | 'updatedAt'>,
   workspaces: readonly SyncWorkspace[],
   sessions: readonly Session[],
   budget: number,
+  required: ReadonlySet<string> = new Set(),
 ): Promise<{ doc: SyncDoc; encoded: string }> {
   const doc: SyncDoc = {
     v: SYNC_VERSION,
@@ -322,10 +352,27 @@ export async function fitDoc(
     undo();
     doc.omitted[kind]++;
   };
-  for (const w of workspaces) {
+  const placed = workspaces.map(() => false);
+  const order = workspaces.map((_, i) => i);
+  const first = order.filter((i) => required.has(workspaces[i]?.id ?? ''));
+  for (const i of [...first, ...order.filter((i) => !first.includes(i))]) {
+    const w = workspaces[i];
+    if (!w) continue;
+    if (doc.workspaces.length >= MAX_WORKSPACES) {
+      doc.omitted.workspaces++;
+      continue;
+    }
+    // Inserted at its place among those already in, so the encoding checked is the final one.
+    const at = placed.slice(0, i).filter(Boolean).length;
     await tryAdd(
-      () => doc.workspaces.push(w),
-      () => doc.workspaces.pop(),
+      () => {
+        doc.workspaces.splice(at, 0, w);
+        placed[i] = true;
+      },
+      () => {
+        doc.workspaces.splice(at, 1);
+        placed[i] = false;
+      },
       'workspaces',
     );
   }

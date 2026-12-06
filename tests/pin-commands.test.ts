@@ -15,6 +15,22 @@ import type { PinMessage } from '../src/shared/protocol';
 import type { TabInfo, WindowInfo } from '../src/shared/types';
 import { tab } from './helpers';
 
+const platform = vi.hoisted(() => ({ firefox: false }));
+vi.mock('../src/shared/browser-urls', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/shared/browser-urls')>()),
+  get FIREFOX() {
+    return platform.firefox;
+  },
+}));
+
+const browserTabs = vi.hoisted(() => ({
+  get: vi.fn(),
+  query: vi.fn(),
+  update: vi.fn(),
+  remove: vi.fn(),
+}));
+vi.mock('wxt/browser', () => ({ browser: { tabs: browserTabs } }));
+
 const ID = (n: number) => `l${String(n).padStart(10, '0')}`;
 const IT = (c: string) => `i${c.repeat(10)}`;
 const FO = (c: string) => `f${c.repeat(10)}`;
@@ -48,6 +64,7 @@ function sim(opts: {
   layouts?: WindowLayout[];
   bindings?: { windowId: number; layoutId: string }[];
   incognito?: number[];
+  closingWindow?: (tabId: number, windowId: number) => Promise<boolean>;
 }) {
   const tabs = new Map<number, TabInfo[]>(
     Object.entries(opts.windows).map(([k, v]) => [+k, v.map((t) => ({ ...t, windowId: +k }))]),
@@ -67,7 +84,7 @@ function sim(opts: {
       const i = list.findIndex((t) => t.id === id);
       if (i >= 0) return { w, list, i, t: list[i] as TabInfo };
     }
-    throw new Error(`No tab with id ${id}`);
+    throw new Error(`Invalid tab ID: ${id}`);
   };
   const pinnedEnd = (list: TabInfo[]) => list.filter((t) => t.pinned).length;
   const place = (w: number, t: TabInfo, index: number) => {
@@ -121,6 +138,7 @@ function sim(opts: {
         for (const id of list) {
           const f = find(id);
           f.list.splice(f.i, 1);
+          pins.onTabRemoved?.(id, f.w);
         }
       },
     },
@@ -179,6 +197,7 @@ function sim(opts: {
     },
     storage: { local: area(local), session: area(new Map([[ALIVE_KEY, true]])) },
     windows: () => windows,
+    closingWindow: opts.closingWindow,
     broadcast: () => {},
     notice: () => {},
   };
@@ -200,10 +219,14 @@ function sim(opts: {
     await vi.advanceTimersByTimeAsync(100);
   };
   const run = async (msg: PinMessage) => {
-    const text = await runPinCommand(msg, pins, deps);
+    const text = await runPinCommand(msg, pins, deps, false);
     await vi.advanceTimersByTimeAsync(10);
     return text;
   };
+  browserTabs.get.mockReset().mockImplementation(async (id) => ({ ...find(id).t }));
+  browserTabs.query.mockReset().mockImplementation(api.tabs.query);
+  browserTabs.update.mockReset().mockImplementation(api.tabs.update);
+  browserTabs.remove.mockReset().mockImplementation((id) => api.tabs.remove([id].flat()));
   const order = (w: number) => (tabs.get(w) ?? []).map((t) => t.id);
   return {
     pins,
@@ -229,6 +252,7 @@ beforeEach(() => {
   vi.useFakeTimers();
 });
 afterEach(() => {
+  platform.firefox = false;
   vi.useRealTimers();
 });
 
@@ -429,6 +453,153 @@ describe('pinRemove', () => {
     await s.flush();
     expect(items(s.pins.layoutOf(1))).toEqual([
       [IT('a'), 1],
+      [IT('c'), null],
+    ]);
+  });
+
+  it.each(['Stay', 'missing', 'rejected', 'confirmed', 'independent close'])(
+    'keeps the exact row unless Firefox confirms the command (%s)',
+    async (outcome) => {
+      platform.firefox = true;
+      const s = two();
+      await s.flush();
+      const original = itemIn(s.pins.layoutOf(1), IT('b'));
+      const remove = s.deps.chrome.tabs.remove;
+      const error = new Error('Close failed');
+      vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(async (ids) => {
+        if (outcome === 'missing') {
+          // The tab vanished while the command was on its way to Firefox.
+          s.tabs.get(1)?.splice(1, 1);
+          throw new Error('Invalid tab ID: 2');
+        }
+        if (outcome === 'rejected') throw error;
+        if (outcome === 'confirmed') await remove(ids);
+      });
+      const closing = s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+      if (outcome === 'rejected') await expect(closing).rejects.toBe(error);
+      else await closing;
+      if (outcome === 'independent close') await remove([2]);
+      await s.flush();
+      expect(itemIn(s.pins.layoutOf(1), IT('b'))).toEqual(
+        outcome === 'confirmed'
+          ? undefined
+          : { ...original, tabId: ['missing', 'independent close'].includes(outcome) ? null : 2 },
+      );
+      expect(items(s.pins.layoutOf(1)).filter(([id]) => id !== IT('b'))).toEqual([
+        [IT('a'), 1],
+        [IT('c'), null],
+      ]);
+    },
+  );
+
+  it('still closes the selected Firefox tab when a queued unpin removes its row first', async () => {
+    platform.firefox = true;
+    const s = two();
+    await s.flush();
+    const msg = { type: 'pinRemove', windowId: 1, itemId: IT('b') } as const;
+    await Promise.all([s.run({ ...msg, mode: 'close' }), s.run({ ...msg, mode: 'unpin' })]);
+    await s.flush();
+    expect(s.order(1)).toEqual([1, 3]);
+    expect(itemIn(s.pins.layoutOf(1), IT('b'))).toBeUndefined();
+  });
+
+  it.each([true, false])(
+    'settles a Firefox last-tab close with its ordered window read (%s)',
+    async (confirmed) => {
+      platform.firefox = true;
+      const probe = Promise.withResolvers<boolean>();
+      const closingWindow = vi.fn(() => probe.promise);
+      const s = sim({
+        windows: { 1: [pinned(2, 1, 'https://b.com/')], 2: [tab(3)] },
+        layouts: [layout(1, { name: 'Work', pinned: [item(IT('b'), 'https://b.com/', 2)] })],
+        bindings: [{ windowId: 1, layoutId: ID(1) }],
+        closingWindow,
+      });
+      await s.flush();
+      const remove = s.deps.chrome.tabs.remove;
+      vi.spyOn(s.deps.chrome.tabs, 'remove').mockResolvedValueOnce(undefined);
+      const close = s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'close' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(closingWindow).toHaveBeenCalledWith(2, 1);
+
+      await remove([2]);
+      s.pins.onWindowClosing(1);
+      s.pins.onWindowRemoved(1);
+      probe.resolve(confirmed);
+      await close;
+      const saved = (await s.pins.backupLayouts()).find((l) => l.id === ID(1));
+      expect(saved && items(saved)).toEqual(confirmed ? [] : [[IT('b'), null]]);
+    },
+  );
+
+  it('does not close any selected Firefox tab when the selection crosses window kinds', async () => {
+    platform.firefox = true;
+    const s = sim({
+      windows: { 1: [tab(1)], 2: [pinned(2, 2, 'https://private.test/', { incognito: true })] },
+      incognito: [2],
+    });
+    await s.flush();
+    await expect(s.run({ type: 'pinCloseSelection', tabIds: [1, 2] })).rejects.toThrow(
+      'across normal and incognito',
+    );
+    expect(s.order(1)).toEqual([1]);
+    expect(s.order(2)).toEqual([2]);
+  });
+
+  it('queries and focuses a survivor only for the active selected Firefox tab', async () => {
+    platform.firefox = true;
+    const s = sim({
+      windows: {
+        1: [
+          pinned(1, 1, 'https://a.com/'),
+          pinned(2, 1, 'https://b.com/', { active: true }),
+          tab(3),
+        ],
+      },
+    });
+    await s.flush();
+    await s.run({ type: 'pinCloseSelection', tabIds: [1, 2] });
+    expect(browserTabs.query.mock.calls).toEqual([[{ windowId: 1 }]]);
+    expect(s.calls).toEqual(['remove 1', 'update 3 {"active":true}', 'remove 2']);
+    expect(s.order(1)).toEqual([3]);
+  });
+
+  it('closes a selected tab unpinned during an earlier Firefox close', async () => {
+    platform.firefox = true;
+    const s = two();
+    await s.flush();
+    const remove = s.deps.chrome.tabs.remove;
+    vi.spyOn(s.deps.chrome.tabs, 'remove').mockImplementationOnce(async (ids) => {
+      expect(ids).toEqual([1]);
+      await s.run({ type: 'pinRemove', windowId: 1, itemId: IT('b'), mode: 'unpin' });
+      await s.flush();
+      expect(s.order(1)).toContain(2);
+      await remove(ids);
+    });
+    await s.run({ type: 'pinCloseSelection', tabIds: [1, 2] });
+    await s.flush();
+    expect(s.order(1)).toEqual([3]);
+    expect(items(s.pins.layoutOf(1))).toEqual([[IT('c'), null]]);
+  });
+
+  it('keeps a selected pin closed independently after Stay during a later Firefox prompt', async () => {
+    platform.firefox = true;
+    const s = two();
+    await s.flush();
+    const remove = s.deps.chrome.tabs.remove;
+    vi.spyOn(s.deps.chrome.tabs, 'remove')
+      .mockResolvedValueOnce(undefined)
+      .mockImplementationOnce(async (ids) => {
+        expect(ids).toEqual([2]);
+        await remove([1]);
+        await s.flush();
+        await remove(ids);
+      });
+    await s.run({ type: 'pinCloseSelection', tabIds: [1, 2] });
+    await s.flush();
+    expect(s.order(1)).toEqual([3]);
+    expect(items(s.pins.layoutOf(1))).toEqual([
+      [IT('a'), null],
       [IT('c'), null],
     ]);
   });

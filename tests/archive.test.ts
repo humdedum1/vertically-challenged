@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { shouldArchive } from '../src/background/suspend/eligibility';
-import { ARCHIVE_ID, type SavedWindow, type Session, withArchived } from '../src/shared/sessions';
+import {
+  ARCHIVE_ID,
+  parseSessions,
+  type SavedWindow,
+  type Session,
+  withArchived,
+} from '../src/shared/sessions';
 import { tab } from './helpers';
 
 const DAY = 86_400_000;
@@ -36,6 +42,40 @@ describe('withArchived', () => {
     createdAt: 1,
     windows: [win(['https://m.com/'])],
   };
+
+  it('keeps the layout and look of every unversioned stored session it rewrites (#56)', () => {
+    // storage.local holds sessions as a bare array with no version: a list written by a
+    // build before looks sits next to newer sessions, and each archive run rewrites it all.
+    const styled = {
+      id: 'x2',
+      name: 'Styled',
+      createdAt: 2,
+      windows: [
+        {
+          groups: [],
+          tabs: ['https://p.com/', 'https://q.com/'].map((url) => ({
+            url,
+            title: url,
+            pinned: true,
+            group: null,
+          })),
+          layout: { essentials: [0], pinned: [{ kind: 'item', tab: 1 }] },
+          look: {
+            name: 'Research',
+            themeId: 'nord',
+            icon: 'code',
+            density: 'compact',
+            accent: 'blue',
+          },
+        },
+      ],
+    };
+    const stored: unknown = JSON.parse(JSON.stringify([other, styled]));
+    const rewritten = JSON.parse(
+      JSON.stringify(withArchived(parseSessions(stored), [win(['https://a.com/'])], 5)),
+    );
+    expect(parseSessions(rewritten).slice(1)).toEqual([other, styled]);
+  });
 
   it('creates one archive session first and leaves other sessions alone', () => {
     const list = withArchived([other], [win(['https://a.com/']), win(['https://b.com/'])], 5);

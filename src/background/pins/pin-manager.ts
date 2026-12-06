@@ -893,6 +893,21 @@ export class PinManager {
   }
 
   /**
+   * Layouts whose window may still appear, so sync keeps their last published entry (#61):
+   * a layout a restoring window can still claim during the late-restore grace, and a bound
+   * layout whose window is missing from the window list without a confirmed close.
+   */
+  heldWorkspaces(): Set<string> {
+    const held = new Set<string>();
+    if (this.lateUntil !== 0 && this.now() < this.lateUntil)
+      for (const id of this.lateCandidates) held.add(id);
+    const listed = new Set(this.deps.windows().map((w) => w.id));
+    for (const [w, id] of this.bindings) if (!listed.has(w) && !this.closed.has(w)) held.add(id);
+    for (const id of held) if (this.layouts.get(id)?.incognito !== false) held.delete(id);
+    return held;
+  }
+
+  /**
    * Adds a layout (another device's workspace) as a saved setup here and returns its id,
    * so it can be opened or applied like any setup. The setup cap applies as usual.
    */

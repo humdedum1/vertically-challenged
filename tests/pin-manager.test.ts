@@ -1087,6 +1087,31 @@ describe('PinManager worker wake (round trip through storage)', () => {
   });
 });
 
+describe('PinManager sync holds for unlisted windows (#61)', () => {
+  it('holds a bound layout whose window is missing from the list until the window closes', async () => {
+    const t = setup({
+      windows: {
+        1: [pinned(10, 1, 'https://a.com/')],
+        2: [pinned(20, 2, 'https://p.com/', { incognito: true })],
+      },
+      incognito: [2],
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const id = pins.layoutOf(1).id;
+    expect(pins.heldWorkspaces().size).toBe(0);
+
+    t.setWindows([]);
+    // The incognito window's layout never counts.
+    expect([...pins.heldWorkspaces()]).toEqual([id]);
+
+    pins.onWindowRemoved(1);
+    await settle();
+    expect(pins.heldWorkspaces().size).toBe(0);
+  });
+});
+
 describe('PinManager late-restored windows', () => {
   const work = () =>
     layout(1, [item('ia', 'https://a.com/'), item('ib', 'https://b.com/')], { lastUsed: 5 });
@@ -1135,6 +1160,20 @@ describe('PinManager late-restored windows', () => {
       ['id', 21],
     ]);
     expect(pins.setups()).toEqual([]);
+  });
+
+  it('holds a layout for sync while a restoring window can still claim it (#61)', async () => {
+    const { pins, restore8, advance } = await coldStart();
+    expect([...pins.heldWorkspaces()]).toEqual([ID(2)]);
+    advance(30_000);
+    await restore8();
+    expect([...pins.heldWorkspaces()]).toEqual([]);
+  });
+
+  it('stops holding an unclaimed layout for sync once the grace period ends (#61)', async () => {
+    const { pins, advance } = await coldStart();
+    advance(61_000);
+    expect([...pins.heldWorkspaces()]).toEqual([]);
   });
 
   it('adopts a window restored after the grace period as plain pinned tabs', async () => {

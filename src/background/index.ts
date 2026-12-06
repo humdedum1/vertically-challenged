@@ -754,6 +754,10 @@ export function startBackground(): void {
       await pins.loaded;
       return pins.syncWorkspaces();
     },
+    held: async () => {
+      await pins.loaded;
+      return pins.heldWorkspaces();
+    },
     sessions: listSessions,
     settings: async () => (await settingsNow()).sync,
     platform: async () => (await browser.runtime.getPlatformInfo()).os,

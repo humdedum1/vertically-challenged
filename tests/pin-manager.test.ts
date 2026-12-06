@@ -1737,6 +1737,82 @@ describe('layout backups', () => {
     );
   });
 
+  it.each(['no edit', 'setup renamed', 'peer window named'] as const)(
+    'binds an import a held peer import blocked once the hold releases (%s)',
+    async (edit) => {
+      const shared = 'https://shared.test/';
+      const own = [
+        pinned(10, 1, shared),
+        pinned(12, 1, 'https://c.test/'),
+        pinned(13, 1, 'https://d.test/'),
+      ];
+      const peer = pinned(20, 2, shared);
+      const t = setup({ windows: { 1: own, 2: [peer] } });
+      const batch = {};
+      const requestResync = vi.fn(() => batch);
+      const pins = new PinManager({ ...t.deps, requestResync });
+      await pins.loaded;
+      await settle();
+      const second = pins.layoutOf(2).id;
+      const replacement = pins.onReplaced(11, 10);
+      // X matches the held window best and ties Y at the peer, so neither binds yet.
+      const x = layout(9, [], {
+        name: 'Held import',
+        essentials: own.map((t, k) => item(`x${k}`, t.url)),
+      });
+      const y = layout(8, [], { name: 'Peer import', essentials: [item('y', shared)] });
+
+      expect(await pins.restoreBackupLayouts([x, y])).toBe(2);
+      expect(pins.layoutOf(2).id).toBe(second);
+      expect(
+        pins
+          .setups()
+          .map((s) => s.name)
+          .sort(),
+      ).toEqual([y.name, x.name].sort());
+      const ySetup = pins.setups().find((s) => s.name === y.name);
+      const xSetup = pins.setups().find((s) => s.name === x.name);
+      if (!ySetup || !xSetup) throw new Error('Expected both imports as setups');
+      if (edit === 'setup renamed') await pins.renameSetup(ySetup.id, 'Renamed');
+      if (edit === 'peer window named') await pins.mutate(2, (l) => ({ ...l, name: 'Mine' }));
+
+      const tail = pinned(11, 1, shared);
+      const after = [tail, ...own.slice(1)];
+      replacement.lookup(tail);
+      t.resync(1, after);
+      await pins.afterFlush([1], new Map([[1, after]]));
+      expect(pins.isReplacing(1)).toBe(false);
+      const reads = new Map([
+        [1, after],
+        [2, [peer]],
+      ]);
+      await pins.afterFlush([1, 2], reads, new Set(), () => true, batch);
+      await settle();
+
+      expect(pins.layoutOf(1)).toMatchObject({
+        id: xSetup.id,
+        name: x.name,
+        essentials: [{ tabId: 11 }, { tabId: 12 }, { tabId: 13 }],
+      });
+      if (edit === 'no edit') {
+        expect(pins.layoutOf(2)).toMatchObject({
+          id: ySetup.id,
+          name: y.name,
+          essentials: [{ tabId: 20 }],
+        });
+        expect(pins.setups()).toHaveLength(0);
+        const saved = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+        expect(saved.bindings).toContainEqual({ windowId: 2, layoutId: ySetup.id });
+      } else {
+        expect(pins.layoutOf(2).id).toBe(second);
+        expect(pins.layoutOf(2).name).toBe(edit === 'peer window named' ? 'Mine' : null);
+        expect(pins.setups()).toMatchObject([
+          { id: ySetup.id, name: edit === 'setup renamed' ? 'Renamed' : y.name },
+        ]);
+      }
+    },
+  );
+
   it.each(['distinct after release', 'tied after release'])(
     'includes a held rival even while its source pin is absent (%s)',
     async (scenario) => {

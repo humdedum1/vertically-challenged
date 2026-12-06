@@ -1,4 +1,8 @@
 reviews:
+  # Skip agent tooling, not product code, so release PRs fit the file limit.
+  path_filters:
+    - "!.agents/**"
+    - "!.claude/**"
   auto_review:
     # Ticket PRs target dev; CodeRabbit reviews only the default branch otherwise.
     base_branches:

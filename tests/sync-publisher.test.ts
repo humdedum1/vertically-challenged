@@ -359,9 +359,12 @@ describe('sync publisher while a window is uncertain (#61)', () => {
       const after = await published(sync);
       expect((await status(local)).omitted.workspaces).toBeGreaterThan(0);
       expect(after.at(-1)).toEqual(before);
-      // The document keeps its order: the windows that fit come first, as listed.
-      const ids = after.slice(0, -1).map((w) => w.id);
-      expect(ids).toEqual(windows.slice(0, ids.length).map((w) => w.id));
+      // fitDoc skips a window that doesn't fit and tries later ones, so the accepted
+      // windows need not be a prefix; they keep their input order.
+      const accepted = new Set(after.slice(0, -1).map((w) => w.id));
+      expect(after.slice(0, -1).map((w) => w.id)).toEqual(
+        windows.filter((w) => accepted.has(w.id)).map((w) => w.id),
+      );
     });
 
     it('keeps a held entry when open windows reach 100 workspaces', async () => {

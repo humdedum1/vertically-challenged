@@ -51,6 +51,8 @@ try {
   const search = page.getByRole('searchbox', { name: 'Search tabs' });
   await page.keyboard.type('Theme: Window test theme');
   const list = page.getByRole('list', { name: 'Commands' });
+  // The registry may still be reading storage: wait for the command before asserting.
+  await list.getByRole('button', { name: 'Theme: Window test theme', exact: true }).waitFor();
   assert.deepEqual(await list.getByRole('button').allTextContents(), ['Theme: Window test theme']);
   await search.press('Enter');
   await primary(CUSTOM);

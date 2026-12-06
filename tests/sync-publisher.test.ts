@@ -335,6 +335,63 @@ describe('sync publisher while a window is uncertain (#61)', () => {
     ]);
   });
 
+  describe('at the budget edges (#71)', () => {
+    const id = (i: number) => `l${String(i).padStart(10, '0')}`;
+    /** A window whose random URLs barely compress, so a few dozen fill the byte budget. */
+    const noisy = (wid: string, n = 30): SyncWorkspace => {
+      const l = layout(wid, n);
+      l.essentials = l.essentials.map((e) => {
+        const url = `https://${crypto.randomUUID()}.example/${crypto.randomUUID()}`;
+        return { ...e, homeUrl: url, lastUrl: url, title: crypto.randomUUID() };
+      });
+      return { ...ws(wid), window: savedFromLayout(l) };
+    };
+
+    it('keeps a held entry when open windows fill the byte budget', async () => {
+      const { p, sync, state, local } = setup({ workspaces: [noisy(A), ws(B)], sessions: [] });
+      await p.now();
+      const before = (await published(sync)).find((w) => w.id === A);
+      if (!before) throw new Error('Expected A in the first document');
+      const windows = Array.from({ length: 60 }, (_, i) => noisy(id(i)));
+      state.workspaces = [...windows, { ...ws(A, 1), kind: 'setup' }];
+      state.held = new Set([A]);
+      await p.now();
+      const after = await published(sync);
+      expect((await status(local)).omitted.workspaces).toBeGreaterThan(0);
+      expect(after.at(-1)).toEqual(before);
+      // The document keeps its order: the windows that fit come first, as listed.
+      const ids = after.slice(0, -1).map((w) => w.id);
+      expect(ids).toEqual(windows.slice(0, ids.length).map((w) => w.id));
+    });
+
+    it('keeps a held entry when open windows reach 100 workspaces', async () => {
+      const { p, sync, state, local } = setup({ workspaces: [ws(A, 3)], sessions: [] });
+      await p.now();
+      const before = (await published(sync)).find((w) => w.id === A);
+      const windows = Array.from({ length: 100 }, (_, i) => ws(id(i), 1));
+      state.workspaces = [...windows, { ...ws(A, 1), kind: 'setup' }];
+      state.held = new Set([A]);
+      await p.now();
+      const after = await published(sync);
+      expect(after).toHaveLength(100);
+      expect(after.at(-1)).toEqual(before);
+      expect(after.slice(0, -1).map((w) => w.id)).toEqual(windows.slice(0, 99).map((w) => w.id));
+      expect((await status(local)).omitted.workspaces).toBe(1);
+    });
+
+    it('writes at most 100 workspaces and counts the rest as omitted', async () => {
+      const { p, sync, local } = setup({
+        workspaces: Array.from({ length: 101 }, (_, i) => ws(id(i), 1)),
+        sessions: [],
+      });
+      await p.now();
+      expect((await published(sync)).map((w) => w.id)).toEqual(
+        Array.from({ length: 100 }, (_, i) => id(i)),
+      );
+      expect((await status(local)).omitted.workspaces).toBe(1);
+    });
+  });
+
   it('has nothing to hold on a first publish, and holds nothing when workspaces are off', async () => {
     const { p, sync, state } = setup({ workspaces: [ws(B)] });
     state.held = new Set([A]);

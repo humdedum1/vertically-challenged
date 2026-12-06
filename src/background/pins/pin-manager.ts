@@ -408,7 +408,8 @@ export class PinManager {
       }
       const bound = new Set(this.bindings.values());
       for (const [id, x] of this.layouts) {
-        if (x.incognito) this.layouts.delete(id);
+        // An empty layout no window claimed would only show up as an "Untitled setup".
+        if (x.incognito || (!bound.has(id) && isEmptyLayout(x))) this.layouts.delete(id);
         else if (!bound.has(id))
           this.layouts.set(
             id,
@@ -877,11 +878,11 @@ export class PinManager {
     return this.deps.windows().find((w) => w.id === windowId)?.incognito ?? null;
   }
 
-  /** Layouts no window is bound to, most recently used first. Incognito ones never qualify. */
+  /** Layouts no window is bound to, most recently used first. Incognito and empty ones never qualify. */
   setups(): SetupSummary[] {
     const bound = new Set(this.bindings.values());
     return [...this.layouts.values()]
-      .filter((l) => !l.incognito && !bound.has(l.id))
+      .filter((l) => !l.incognito && !bound.has(l.id) && !isEmptyLayout(l))
       .sort((a, b) => b.lastUsed - a.lastUsed)
       .map((l) => ({
         id: l.id,

@@ -1148,6 +1148,94 @@ it.each(['same row', 'row edited during the hold'] as const)(
   },
 );
 
+it.each(['panel reorder', 'folder rename only', 'dormant row move only'] as const)(
+  'keeps a %s made while an unpinned replacement holds a new pin placement',
+  async (scenario) => {
+    const dormant = scenario === 'dormant row move only';
+    const w = await reviewFixture({ dormantUrl: dormant ? 'https://dormant.test/' : undefined });
+    const extra = { ...tab(60, 3), pinned: false, url: 'https://new.test/pin' };
+    const plain = { ...tab(61, 4), pinned: false, url: 'https://plain.test/' };
+    let strip = [tab(10), tab(11, 1), tab(12, 2), extra, plain];
+    api.tabs.query.mockResolvedValue(strip);
+    w.attach(strip);
+    await advance();
+    const move = (id: number, index: number) => {
+      const { next, event } = moveTab(strip, id, index);
+      strip = next;
+      w.emit(api.tabs.onMoved, id, event);
+    };
+    api.tabs.move.mockImplementation(async (id, { index }) => move(id, index));
+    // Only an ordinary tab is swapped; no pinned row is part of the replacement.
+    const swapped = { ...plain, id: 71 };
+    const lookup = Promise.withResolvers<typeof swapped>();
+    api.tabs.get.mockReturnValueOnce(lookup.promise);
+    w.replace(71, 61);
+    strip = strip.map((t) => (t.id === 61 ? swapped : t));
+    api.tabs.query.mockResolvedValue(strip);
+    await advance();
+
+    await w.send({
+      type: 'pinTabs',
+      windowId: 1,
+      tabIds: [60],
+      dest: { zone: 'pinned', folderId: null, index: 0 },
+    });
+    expect(api.tabs.update).toHaveBeenCalledWith(60, { pinned: true });
+    const pinned = { ...extra, pinned: true };
+    strip = strip.map((t) => (t.id === 60 ? pinned : t));
+    api.tabs.query.mockResolvedValue(strip);
+    w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
+    await advance();
+    // Live rows only: the dormant control keeps a row without a tab.
+    const order = (layout: WindowLayout) =>
+      flattenItems(layout)
+        .map((row) => row.tabId)
+        .filter((id) => id !== null);
+    expect(order(w.layout())).toEqual([60, 10, 11, 12]);
+
+    if (scenario === 'panel reorder')
+      await w.send({
+        type: 'pinMove',
+        windowId: 1,
+        toWindowId: 1,
+        nodeId: itemId(12),
+        dest: { zone: 'pinned', folderId, index: 0 },
+      });
+    else if (dormant)
+      await w.send({
+        type: 'pinMove',
+        windowId: 1,
+        toWindowId: 1,
+        nodeId: itemId(90),
+        dest: { zone: 'pinned', folderId: null, index: 0 },
+      });
+    else await w.send({ type: 'folderUpdate', windowId: 1, folderId, name: 'Renamed' });
+    const intended = scenario === 'panel reorder' ? [60, 12, 10, 11] : [60, 10, 11, 12];
+    expect(order(w.layout())).toEqual(intended);
+    if (dormant) expect(w.layout().pinned[0]?.id).toBe(itemId(90));
+    lookup.resolve(swapped);
+    await advance(6000);
+
+    expect
+      .soft(
+        strip.filter((t) => t.pinned).map((t) => t.id),
+        'browser',
+      )
+      .toEqual(intended);
+    expect.soft(order(w.layout()), 'panel').toEqual(intended);
+    expect.soft(order(savedLayout()), 'storage').toEqual(intended);
+
+    // Once the held edit is applied, a later browser drag is the user's order.
+    api.tabs.move.mockClear();
+    move(11, 1);
+    await advance(6000);
+    const dragged = [60, 11, ...intended.slice(1).filter((id) => id !== 11)];
+    expect.soft(order(w.layout()), 'panel after drag').toEqual(dragged);
+    expect.soft(order(savedLayout()), 'storage after drag').toEqual(dragged);
+    expect(api.tabs.move).not.toHaveBeenCalled();
+  },
+);
+
 it.each(['and back during the read', 'and stays'] as const)(
   'keeps an ordinary pin in its folder when it moves to another window %s',
   async (scenario) => {

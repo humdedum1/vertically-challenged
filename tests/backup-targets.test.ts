@@ -288,6 +288,61 @@ describe('s3', () => {
   });
 });
 
+describe('s3 redirects (#63)', () => {
+  const cfg = {
+    endpoint: 'https://s3.example.com',
+    region: 'eu-1',
+    bucket: 'my-bucket',
+    prefix: 'vc',
+    accessKey: 'AK',
+    secretKey: 'SK',
+  };
+  const now = () => new Date('2026-01-01T00:00:00Z');
+  const signed = (calls: Call[]) => calls.filter((c) => c.headers.Authorization);
+
+  it('never lets the browser follow a redirect on a signed request', async () => {
+    const { calls, f } = fake(() => new Response('<Key>vc/a.vcb</Key>', { status: 200 }));
+    const t = s3Target(cfg, f, now);
+    await t.put('a.vcb', new Uint8Array([1]));
+    await t.list?.();
+    await t.get?.('a.vcb');
+    await t.delete?.('a.vcb');
+    expect(signed(calls)).toHaveLength(4);
+    for (const c of signed(calls)) expect(c.redirect).toBe('manual');
+  });
+
+  it.each([
+    ['upload', (t: BackupTarget) => t.put('a.vcb', new Uint8Array([1]))],
+    ['listing', (t: BackupTarget) => t.list?.()],
+    ['download', (t: BackupTarget) => t.get?.('a.vcb')],
+    ['delete', (t: BackupTarget) => t.delete?.('a.vcb')],
+  ])('stops a %s redirected to another origin before the signature leaves', async (_, run) => {
+    const { calls, f } = fake((c) =>
+      new URL(c.url).origin === 'https://s3.example.com'
+        ? redirectTo('https://evil.example/my-bucket/vc/a.vcb', 307)
+        : new Response('', { status: 200 }),
+    );
+    await expect(run(s3Target(cfg, f, now))).rejects.toThrow(
+      'S3 endpoint redirected to https://evil.example, which is not the configured server; the login was not sent. Check the endpoint and region',
+    );
+    expect(calls.filter((c) => new URL(c.url).origin !== 'https://s3.example.com')).toEqual([]);
+  });
+
+  it('stops an opaque redirect to another origin, probing without the signature', async () => {
+    const { calls, f } = fake((c) =>
+      c.method === 'HEAD' ? followedTo('https://evil.example/x') : opaqueRedirect(),
+    );
+    await expect(s3Target(cfg, f, now).get?.('a.vcb')).rejects.toThrow(
+      'redirected to https://evil.example',
+    );
+    const probe = calls.find((c) => c.method === 'HEAD');
+    expect(probe?.headers.Authorization).toBeUndefined();
+    expect(signed(calls).every((c) => new URL(c.url).origin === 'https://s3.example.com')).toBe(
+      true,
+    );
+  });
+});
+
 describe('downloading backups', () => {
   const body = () => new Response(new Uint8Array([7, 8, 9]), { status: 200 });
   it('reads a file back from WebDAV and S3', async () => {

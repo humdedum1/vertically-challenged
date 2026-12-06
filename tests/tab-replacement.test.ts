@@ -609,6 +609,49 @@ it.each([
   }
 });
 
+it.each([
+  { edit: 'none', verify: 1100 },
+  { edit: 'none', verify: 5100 },
+  { edit: 'reorder candidate', verify: 1100 },
+])(
+  'keeps query-adoption evidence for an accepted chain (edit: $edit, verified +$verify ms)',
+  async ({ edit, verify }) => {
+    const w = await reviewFixture({ dormantUrl: 'https://unrelated.test/pin' });
+    const tail = tab(20, 2);
+    w.attach([...stablePins(), tail]);
+    await advance();
+    const copy = flattenItems(w.layout()).find((row) => row.tabId === 20);
+    if (!copy) throw new Error('Missing query-adopted row');
+
+    // The chain is accepted near the end of the adoption's own evidence window.
+    await advance(4000);
+    const lookup = Promise.withResolvers<ReturnType<typeof tab>>();
+    api.tabs.get.mockReturnValueOnce(lookup.promise);
+    w.replace(20, 10);
+    await advance(verify - 100);
+    if (edit === 'reorder candidate') {
+      const dest = { zone: 'pinned', folderId: null, index: 1 };
+      await w.send({ type: 'pinMove', windowId: 1, toWindowId: 1, nodeId: copy.id, dest });
+    }
+    // Past the adoption's original deadline; inside the chain's own deadline unless +5100.
+    await advance(100);
+    api.tabs.query.mockResolvedValue([
+      tail,
+      ...stablePins().map((t) => ({ ...t, index: t.index + 1 })),
+    ]);
+    lookup.resolve(tail);
+    await advance();
+    const separate = edit !== 'none' || verify > 5000;
+    for (const layout of [w.layout(), savedLayout()]) {
+      expect(originalRow(layout)).toMatchObject({ tabId: separate ? null : 20, homeUrl: home });
+      const hit = findNode(layout, copy.id);
+      if (separate) expect(hit?.node).toMatchObject({ tabId: 20 });
+      else expect(hit).toBeNull();
+      expect(flattenItems(layout).filter((row) => row.tabId === 20)).toHaveLength(1);
+    }
+  },
+);
+
 it.each(['expired', 'closed', 'ambiguous'])(
   'cannot claim the original row with a %s tail',
   async (kind) => {

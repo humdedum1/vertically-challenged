@@ -1041,6 +1041,13 @@ export class PinManager {
         this.replacements.set(id, chain);
         chain.ids.push(id);
       }
+      // Live adoption evidence lasts as long as the chain that may settle it; edits still drop it.
+      const adoption = this.queryAdoptions.get(id);
+      if (adoption && adoption.until > this.now() && adoption.until < chain.until)
+        this.queryAdoptions.set(id, { ...adoption, until: chain.until });
+      const queried = this.queryPins.get(id);
+      if (queried !== undefined && queried > this.now() && queried < chain.until)
+        this.queryPins.set(id, chain.until);
     }
     this.replacements.get(removed)?.departures.set(removed, null);
     chain.unchecked.add(added);

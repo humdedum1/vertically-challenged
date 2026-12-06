@@ -91,6 +91,12 @@ export interface PinManagerDeps {
    * the window list may still be restoring. Without this, a missing entry counts as gone.
    */
   windowGone?: (windowId: number) => Promise<boolean>;
+  /**
+   * Whether the store's snapshot of the window came from a complete read: no tab was
+   * dropped and the window is not held after a failed read. Without this, every snapshot
+   * counts as complete.
+   */
+  storeComplete?: (windowId: number) => boolean;
   /** Returns the pending batch that will perform this read, when supported. */
   requestResync?: (windowId: number, coherent?: true) => object;
   orderBeforeEvent?: (windowId: number) => readonly number[] | undefined;
@@ -481,9 +487,11 @@ export class PinManager {
     );
     if (!structured.length) return;
     const heldLayouts = new Map<string, Set<number>>();
+    // As in the retry, a snapshot missing a tab can't prove the window lacks a tie (#64).
     const matches = this.matchImported(
       structured,
-      (w) => this.deps.store.snapshot(w).tabs,
+      (w) =>
+        this.deps.storeComplete?.(w) === false ? undefined : this.deps.store.snapshot(w).tabs,
       (layoutId, w) => {
         const holds = heldLayouts.get(layoutId);
         if (holds) holds.add(w);

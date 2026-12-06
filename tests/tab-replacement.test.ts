@@ -1456,6 +1456,7 @@ it.each([
   'failed peer read',
   'incomplete peer read',
   'complete peer read',
+  'incomplete peer at import',
   'unread peer',
   'private peer',
 ] as const)('imports a layout through the public backup endpoint (%s)', async (scenario) => {
@@ -1465,6 +1466,7 @@ it.each([
     'failed peer read',
     'incomplete peer read',
     'complete peer read',
+    'incomplete peer at import',
   ].includes(scenario)
     ? 'normal'
     : scenario === 'unread peer'
@@ -1505,10 +1507,21 @@ it.each([
   ]);
   const read = async ({ windowId }: { windowId?: number } = {}) => windows.get(windowId ?? 1) ?? [];
   api.tabs.query.mockImplementation(read);
+  // The peer ties with window 1, but the read before the import returns one of its pins
+  // without an id, so the store holds only a partial match when the first attempt runs.
+  if (scenario === 'incomplete peer at import')
+    windows.set(2, [
+      ...matchingPeer.map((t, i) =>
+        i === 1 ? ({ ...t, id: undefined } as unknown as typeof t) : t,
+      ),
+      peerSource,
+    ]);
   w.emit(api.tabs.onAttached, 50, { newWindowId: 1 });
   if (peer === 'normal') w.emit(api.tabs.onAttached, 70, { newWindowId: 2 });
   await advance();
-  const hold = !['quiet', 'unread peer', 'private peer'].includes(scenario);
+  const hold = !['quiet', 'unread peer', 'private peer', 'incomplete peer at import'].includes(
+    scenario,
+  );
   if (hold) {
     api.tabs.get.mockReturnValueOnce(lookup.promise);
     windows.set(1, [...pins, tail]);

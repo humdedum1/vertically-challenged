@@ -35,13 +35,15 @@ const listen = (server) =>
     server.once('error', reject).listen(0, '127.0.0.1', () => done(server.address().port));
   });
 
-async function run(downloader, base) {
+// `edits` are [from, to] text replacements applied to the temporary copy.
+async function run(downloader, base, edits = []) {
   const dir = mkdtempSync(join(tmpdir(), 'vc-impeccable-test-'));
   try {
     let script = source;
-    if (downloader === 'wget') {
-      expect(script).toContain(curlLookup);
-      script = script.replace(curlLookup, 'curl_bin=""');
+    if (downloader === 'wget') edits = [[curlLookup, 'curl_bin=""'], ...edits];
+    for (const [from, to] of edits) {
+      expect(script).toContain(from);
+      script = script.replaceAll(from, to);
     }
     writeFileSync(join(dir, launcher), script);
     writeFileSync(join(dir, 'VERSION'), '1.0.0\n');
@@ -82,6 +84,10 @@ const expectFailure = (diagnostic, context) => {
   );
 };
 
+// The launchers allow a download 90 seconds; the copies under test allow one.
+const shortTimeouts = [['--max-time 90', '--max-time 1']];
+if (!windows) shortTimeouts.push(['timeout --kill-after=5s 90s', 'timeout --kill-after=1s 1s']);
+
 async function withServer(server, use) {
   const port = await listen(server);
   try {
@@ -98,14 +104,14 @@ describe.skipIf(!['linux', 'darwin', 'windows'].includes(platform)).each(downloa
     const curl = downloader === 'curl';
 
     // Serves `respond` and returns the diagnostic and the requested paths.
-    async function http(respond, path = '/releases') {
+    async function http(respond, path = '/releases', edits = []) {
       const requests = [];
       const server = createServer((request, response) => {
         requests.push(request.url);
         respond(request, response);
       });
       const diagnostic = await withServer(server, (port) =>
-        run(downloader, `http://${userinfo}@127.0.0.1:${port}${path}`),
+        run(downloader, `http://${userinfo}@127.0.0.1:${port}${path}`, edits),
       );
       return { diagnostic, requests };
     }
@@ -163,6 +169,13 @@ describe.skipIf(!['linux', 'darwin', 'windows'].includes(platform)).each(downloa
         diagnostic,
         curl ? 'curl exit 7, connection failed' : 'wget exit 4, network failure',
       );
+    }, 30000);
+
+    test('names a timeout', async () => {
+      // The server accepts the request and never answers. The copy shortens the
+      // 90-second limits to one second so the test does not wait them out.
+      const { diagnostic } = await http(() => {}, '/releases', shortTimeouts);
+      expectFailure(diagnostic, curl ? 'curl exit 28, timed out' : 'wget exit 124, timed out');
     }, 30000);
 
     test('names a TLS handshake failure', async () => {

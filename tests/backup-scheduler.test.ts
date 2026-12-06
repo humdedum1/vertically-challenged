@@ -14,6 +14,7 @@ import {
 import { decode } from '../src/backup/codec';
 import { makeTarget } from '../src/backup/make-target';
 import { backupName, selectToDelete } from '../src/backup/retention';
+import { webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
 
 function store(
@@ -67,6 +68,19 @@ describe('retention', () => {
 });
 
 describe('runBackup', () => {
+  it('reports a WebDAV redirect to another origin without sending the login there (#54)', async () => {
+    const sent: string[] = [];
+    const f = (async (url: string) => {
+      sent.push(url);
+      return new Response('', { status: 307, headers: { Location: 'https://evil.example/x' } });
+    }) as unknown as typeof fetch;
+    const t = webdavTarget({ url: 'https://cloud.example/dav', user: 'me', password: 'pw' }, f);
+    const { deps } = setup({ interval: 'daily', keep: 3 }, t);
+    const s = await runBackup(deps, true);
+    expect(s.error).toMatch(/redirected to https:\/\/evil\.example.*login was not sent/);
+    expect(sent.every((u) => u.startsWith('https://cloud.example/'))).toBe(true);
+  });
+
   it('writes a decodable backup and records status', async () => {
     const t = target();
     const { storage, deps } = setup({ interval: 'daily', passphrase: 'pw', keep: 3 }, t);

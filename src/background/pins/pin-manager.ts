@@ -969,6 +969,7 @@ export class PinManager {
     queryOnly: ReadonlySet<number> = new Set(),
     current: (windowId: number) => boolean = () => true,
     readBatch?: object,
+    complete: (windowId: number) => boolean = () => true,
   ): Promise<void> {
     const ids = [...new Set(windowIds)];
     const seq = ++this.seq;
@@ -980,7 +981,10 @@ export class PinManager {
     for (const id of queryOnly) this.queryPins.set(id, now + REPLACEMENT_TIMEOUT_MS);
     return this.exclusive(() => {
       const verified = this.verifyReplacements(reads, current);
-      const rebound = this.retryRestored(readBatch, (w) => (current(w) ? reads.get(w) : undefined));
+      // A read that dropped a tab can't prove the window lacks a tie; the setup stays manual.
+      const rebound = this.retryRestored(readBatch, (w) =>
+        current(w) && complete(w) ? reads.get(w) : undefined,
+      );
       if (verified.size || reads.size) this.scheduleRestoreRetries();
       const read = readBatch && {
         batch: readBatch,

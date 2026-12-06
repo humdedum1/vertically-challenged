@@ -422,4 +422,29 @@ describe('device identity', () => {
     await p.rename('Desk');
     expect((await p.device()).name).toBe('Desk');
   });
+
+  it('skips unpinned, unnamed windows but keeps pinned or named ones', async () => {
+    const empty = (id: string, name: string): SyncWorkspace => ({
+      ...ws(id, 0),
+      name,
+      window: {
+        tabs: [{ url: 'chrome://newtab/', title: 'New Tab', pinned: false, group: null }],
+        groups: [],
+        layout: { essentials: [], pinned: [] },
+      },
+    });
+    const { p, sync } = setup({
+      workspaces: [
+        empty('lbbbbbbbbbb', 'Untitled setup'),
+        empty('lcccccccccc', 'My work'),
+        ws('laaaaaaaaaa'),
+      ],
+    });
+    await p.now();
+    const snap = await readSync(await sync.get(null));
+    expect(snap.docs[0]?.workspaces.map((w) => w.id).sort()).toEqual([
+      'laaaaaaaaaa',
+      'lcccccccccc',
+    ]);
+  });
 });

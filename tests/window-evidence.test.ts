@@ -118,6 +118,9 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 const advance = (ms = 300) => vi.advanceTimersByTimeAsync(ms);
+/** All-tabs reads: the startup read and every fallback retry use `tabs.query({})`. */
+const allTabReads = () =>
+  api.tabs.query.mock.calls.filter(([query]) => Object.keys(query as object).length === 0).length;
 /** Calls every listener registered on the event; returns the last one's result. */
 const emit = (event: { addListener: ReturnType<typeof vi.fn> }, ...args: unknown[]) => {
   const listeners = event.addListener.mock.calls.map(([fn]) => fn as (...a: unknown[]) => unknown);
@@ -152,6 +155,9 @@ async function boot() {
 
 it('keeps a window whose targeted read fails, and repairs only that window from a fallback', async () => {
   const w = await boot();
+  // boot() already read every tab once; only reads after it count as retries.
+  const startupReads = allTabReads();
+  expect(startupReads).toBeGreaterThan(0);
   expect(await w.ids(1)).toEqual([101, 102]);
 
   reads[3] = undefined;
@@ -162,7 +168,7 @@ it('keeps a window whose targeted read fails, and repairs only that window from 
 
   expect(await w.ids(1)).toEqual([101, 102]);
   expect(await w.ids(3)).toEqual([301]);
-  expect(api.tabs.query).toHaveBeenCalledWith({});
+  expect(allTabReads()).toBeGreaterThan(startupReads);
   expect(api.alarms.create).toHaveBeenCalledWith(REPAIR_ALARM, expect.anything());
 
   // A fallback that has W3 repairs it, and still leaves W1 alone.

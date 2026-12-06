@@ -38,6 +38,11 @@ export interface PublisherDeps {
   local: Area;
   /** Open windows' workspaces first, then setups by last use (never incognito). */
   workspaces: () => Promise<SyncWorkspace[]>;
+  /**
+   * Layout ids whose window may still appear (restoring, or bound but unlisted). Each keeps
+   * its entry from this device's last published document until that settles (#61).
+   */
+  held?: () => Promise<ReadonlySet<string>>;
   /** Saved sessions, newest first. */
   sessions: () => Promise<Session[]>;
   settings: () => Promise<SyncSettings>;
@@ -57,6 +62,24 @@ const OS_NAMES: Record<string, string> = {
   cros: 'Chromebook',
   android: 'Android device',
 };
+
+/**
+ * Puts back the prior published entry of every held workspace, verbatim, after the open
+ * windows, in place of whatever the layout would publish now. A held id with no prior
+ * entry publishes as usual.
+ */
+export function holdPrior(
+  current: readonly SyncWorkspace[],
+  held: ReadonlySet<string>,
+  prior: readonly SyncWorkspace[],
+): SyncWorkspace[] {
+  const kept = prior.filter((w) => held.has(w.id));
+  if (kept.length === 0) return [...current];
+  const ids = new Set(kept.map((w) => w.id));
+  const rest = current.filter((w) => !ids.has(w.id));
+  const at = rest.filter((w) => w.kind === 'window').length;
+  return [...rest.slice(0, at), ...kept, ...rest.slice(at)];
+}
 
 function randomId(): string {
   const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
@@ -127,7 +150,9 @@ export function createSyncPublisher(deps: PublisherDeps) {
       return;
     }
 
-    const workspaces = prefs.workspaces ? await deps.workspaces() : [];
+    const held = prefs.workspaces ? await (deps.held?.() ?? new Set<string>()) : new Set<string>();
+    const prior = snap.docs.find((d) => d.device.id === me.id)?.workspaces ?? [];
+    const workspaces = prefs.workspaces ? holdPrior(await deps.workspaces(), held, prior) : [];
     const sessions = prefs.sessions ? await deps.sessions() : [];
     const others = [...snap.deviceBytes]
       .filter(([id]) => id !== me.id && !stale.has(id))

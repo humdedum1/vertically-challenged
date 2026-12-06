@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { sha256Hex, signRequest } from '../src/backup/sigv4';
-import { s3Target, webdavTarget } from '../src/backup/targets';
+import { type BackupTarget, s3Target, webdavTarget } from '../src/backup/targets';
 
 describe('sigv4', () => {
   it('matches the AWS documentation example (GET object with Range)', async () => {
@@ -21,7 +21,13 @@ describe('sigv4', () => {
   });
 });
 
-type Call = { url: string; method: string; headers: Record<string, string> };
+type Call = {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  redirect?: RequestRedirect;
+  body?: unknown;
+};
 function fake(responses: (call: Call) => Response) {
   const calls: Call[] = [];
   const f = (async (url: string, init: RequestInit) => {
@@ -29,6 +35,8 @@ function fake(responses: (call: Call) => Response) {
       url: String(url),
       method: init.method ?? 'GET',
       headers: (init.headers ?? {}) as Record<string, string>,
+      redirect: init.redirect,
+      body: init.body,
     };
     calls.push(call);
     return responses(call);
@@ -61,6 +69,192 @@ describe('webdav', () => {
     expect(await t.list?.()).toContain('vc-backup-1 x.vcb');
     const bad = webdavTarget(cfg, fake(() => new Response('', { status: 401 })).f);
     await expect(bad.put('a', new Uint8Array())).rejects.toThrow('WebDAV upload failed (HTTP 401)');
+  });
+});
+
+/** What Chrome and Firefox return for `redirect: 'manual'`: no status, no Location. */
+const opaqueRedirect = () =>
+  Object.defineProperties(new Response(null, { status: 200 }), {
+    type: { value: 'opaqueredirect' },
+    status: { value: 0 },
+    ok: { value: false },
+  });
+/** A response the browser reached by following redirects to `url`. */
+const followedTo = (url: string, status = 200) =>
+  Object.defineProperties(new Response('', { status }), {
+    redirected: { value: true },
+    url: { value: url },
+  });
+const redirectTo = (location: string, status = 302) =>
+  new Response('', { status, headers: { Location: location } });
+
+describe('webdav redirects (#54)', () => {
+  const cfg = { url: 'https://cloud.example/dav/Backups', user: 'me', password: 'pw' };
+  const authed = (calls: Call[]) => calls.filter((c) => c.headers.Authorization);
+  const offOrigin = (calls: Call[]) =>
+    authed(calls).filter((c) => new URL(c.url).origin !== 'https://cloud.example');
+
+  it('never lets the browser follow a redirect on a request that carries the login', async () => {
+    const xml = '<d:multistatus xmlns:d="DAV:"></d:multistatus>';
+    const { calls, f } = fake((c) =>
+      c.method === 'PUT' && calls.length === 1
+        ? new Response('', { status: 409 })
+        : new Response(xml, { status: 207 }),
+    );
+    const t = webdavTarget(cfg, f);
+    await t.put('a.vcb', new Uint8Array([1]));
+    await t.list?.();
+    await t.get?.('a.vcb');
+    await t.delete?.('a.vcb');
+    expect(calls.map((c) => c.method)).toEqual([
+      'PUT',
+      'MKCOL',
+      'PUT',
+      'PROPFIND',
+      'GET',
+      'DELETE',
+    ]);
+    for (const c of authed(calls)) expect(c.redirect).toBe('manual');
+  });
+
+  it.each([
+    ['upload', (t: BackupTarget) => t.put('a.vcb', new Uint8Array([1]))],
+    ['listing', (t: BackupTarget) => t.list?.()],
+    ['download', (t: BackupTarget) => t.get?.('a.vcb')],
+    ['delete', (t: BackupTarget) => t.delete?.('a.vcb')],
+  ])('stops a %s redirected to another origin before the login leaves', async (_, run) => {
+    const { calls, f } = fake((c) =>
+      c.url.startsWith('https://cloud.example/')
+        ? redirectTo('https://evil.example/steal', 307)
+        : new Response('', { status: 200 }),
+    );
+    await expect(run(webdavTarget(cfg, f))).rejects.toThrow(
+      'WebDAV server redirected to https://evil.example, which is not the configured server; the login was not sent',
+    );
+    expect(calls.some((c) => c.url.startsWith('https://evil.example'))).toBe(false);
+    expect(offOrigin(calls)).toEqual([]);
+  });
+
+  it('treats an http to https upgrade as another origin', async () => {
+    const plain = { ...cfg, url: 'http://192.168.1.5/dav' };
+    const { f } = fake(() => redirectTo('https://192.168.1.5/dav/a.vcb', 301));
+    await expect(webdavTarget(plain, f).get?.('a.vcb')).rejects.toThrow(
+      'redirected to https://192.168.1.5',
+    );
+  });
+
+  it('follows a same-origin redirect with the login (Location visible)', async () => {
+    const { calls, f } = fake((c) =>
+      c.url === 'https://cloud.example/dav/Backups/a.vcb'
+        ? redirectTo('/new/Backups/a.vcb', 301)
+        : new Response(new Uint8Array([4, 2]), { status: 200 }),
+    );
+    expect([...((await webdavTarget(cfg, f).get?.('a.vcb')) ?? [])]).toEqual([4, 2]);
+    expect(calls.map((c) => c.url)).toEqual([
+      'https://cloud.example/dav/Backups/a.vcb',
+      'https://cloud.example/new/Backups/a.vcb',
+    ]);
+    expect(calls[1]?.headers.Authorization).toBe(`Basic ${btoa('me:pw')}`);
+  });
+
+  describe('opaque redirect, as Chrome 116+ and Firefox 140 report it', () => {
+    it('finds a same-origin destination with a login-free probe and reads from there', async () => {
+      const { calls, f } = fake((c) => {
+        if (c.method === 'HEAD') return followedTo('https://cloud.example/new/Backups/a.vcb', 404);
+        if (c.url.includes('/new/')) return new Response(new Uint8Array([9]), { status: 200 });
+        return opaqueRedirect();
+      });
+      expect([...((await webdavTarget(cfg, f).get?.('a.vcb')) ?? [])]).toEqual([9]);
+      const probe = calls.find((c) => c.method === 'HEAD');
+      expect(probe?.headers.Authorization).toBeUndefined();
+      expect(probe?.body).toBeUndefined();
+      expect(calls.at(-1)).toMatchObject({
+        method: 'GET',
+        url: 'https://cloud.example/new/Backups/a.vcb',
+        redirect: 'manual',
+        headers: { Authorization: `Basic ${btoa('me:pw')}` },
+      });
+    });
+
+    it.each([
+      ['PUT', (t: BackupTarget) => t.put('a.vcb', new Uint8Array([1]))],
+      ['DELETE', (t: BackupTarget) => t.delete?.('a.vcb')],
+    ])(
+      'never repeats a %s whose redirect status is hidden, even to the same file name',
+      async (method, run) => {
+        const { calls, f } = fake((c) =>
+          c.method === 'HEAD'
+            ? followedTo('https://cloud.example/archive/a.vcb')
+            : opaqueRedirect(),
+        );
+        await expect(run(webdavTarget(cfg, f))).rejects.toThrow('so it was not repeated there');
+        expect(calls.filter((c) => c.url.includes('/archive/') && c.method === method)).toEqual([]);
+      },
+    );
+
+    it('stops when the probe lands on another origin', async () => {
+      const { calls, f } = fake((c) =>
+        c.method === 'HEAD' ? followedTo('https://evil.example/x') : opaqueRedirect(),
+      );
+      await expect(webdavTarget(cfg, f).list?.()).rejects.toThrow(
+        'redirected to https://evil.example',
+      );
+      expect(offOrigin(calls)).toEqual([]);
+    });
+
+    it('stops with a clear message when the destination cannot be checked', async () => {
+      const { f } = fake((c) => {
+        if (c.method === 'HEAD') throw new TypeError('Failed to fetch'); // CORS-blocked elsewhere
+        return opaqueRedirect();
+      });
+      await expect(webdavTarget(cfg, f).get?.('a.vcb')).rejects.toThrow(
+        'WebDAV server redirected the request and its new address couldn’t be checked, so the login was not sent',
+      );
+    });
+  });
+
+  describe('state-changing requests are not replayed onto another resource', () => {
+    const NOT_REPEATED = 'so it was not repeated there';
+    it('does not repeat a DELETE answered with 303 See Other', async () => {
+      const { calls, f } = fake(() => redirectTo('https://cloud.example/dav/Backups/', 303));
+      await expect(webdavTarget(cfg, f).delete?.('a.vcb')).rejects.toThrow(NOT_REPEATED);
+      expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
+    });
+
+    it('does not repeat an opaque-redirected DELETE onto the folder', async () => {
+      const { calls, f } = fake((c) =>
+        c.method === 'HEAD' ? followedTo('https://cloud.example/dav/Backups/') : opaqueRedirect(),
+      );
+      await expect(webdavTarget(cfg, f).delete?.('a.vcb')).rejects.toThrow(NOT_REPEATED);
+      expect(calls.filter((c) => c.method === 'DELETE')).toHaveLength(1);
+    });
+
+    it('repeats a PUT on 307 and reads through 303', async () => {
+      const { calls, f } = fake((c) => {
+        if (c.url.endsWith('/a.vcb'))
+          return redirectTo(
+            c.method === 'PUT' ? '/other/x' : '/b.vcb',
+            c.method === 'PUT' ? 307 : 303,
+          );
+        return new Response(new Uint8Array([1]), { status: 201 });
+      });
+      const t = webdavTarget(cfg, f);
+      await t.put('a.vcb', new Uint8Array([1]));
+      await t.get?.('a.vcb');
+      expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+        'PUT /dav/Backups/a.vcb',
+        'PUT /other/x',
+        'GET /dav/Backups/a.vcb',
+        'GET /b.vcb',
+      ]);
+    });
+  });
+
+  it('gives up on a redirect loop on the same origin', async () => {
+    let n = 0;
+    const { calls, f } = fake(() => redirectTo(`/loop/${n++}`));
+    await expect(webdavTarget(cfg, f).get?.('a.vcb')).rejects.toThrow('too many times');
+    expect(calls.length).toBeLessThanOrEqual(5);
   });
 });
 

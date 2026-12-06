@@ -13,6 +13,7 @@ import {
   newId,
   type PinItem,
   type PinNode,
+  parseLook,
   type WindowLayout,
   withLook,
 } from './layout';
@@ -178,11 +179,25 @@ const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 const text = (v: unknown, max: number): string =>
   typeof v === 'string' ? v.trim().slice(0, max) : '';
 
-/** One saved window through the session validator (URLs, indices, folder depth). */
+/**
+ * Whether a published window has anything for another device: a tab, or a name or
+ * appearance. The writer publishes only these and the reader keeps exactly these.
+ */
+export function isPortableWindow(win: SavedWindow): boolean {
+  return win.tabs.length > 0 || Object.keys(win.look ?? {}).length > 0;
+}
+
+/**
+ * One saved window through the session validator (URLs, indices, folder depth). The session
+ * validator drops a window without tabs; a workspace keeps one that has a name or appearance.
+ */
 function parseWindow(raw: unknown): SavedWindow | null {
-  return (
-    parseSessions([{ id: 'w', name: 'w', createdAt: 0, windows: [raw] }])[0]?.windows[0] ?? null
-  );
+  const win =
+    parseSessions([{ id: 'w', name: 'w', createdAt: 0, windows: [raw] }])[0]?.windows[0] ?? null;
+  if (win || !isObj(raw)) return win;
+  const look = parseLook(raw.look);
+  const bare: SavedWindow = { tabs: [], groups: [], ...(look ? { look } : {}) };
+  return isPortableWindow(bare) ? bare : null;
 }
 
 /**

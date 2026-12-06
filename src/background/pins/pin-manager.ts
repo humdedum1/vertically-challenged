@@ -2063,10 +2063,8 @@ export class PinManager {
           replacing.add(id);
       }
     }
-    if (replacing.size && beforeEdit && reorderedLivePins(beforeEdit, layout))
-      this.deferredReorders.add(windowId);
-    // The held reorder takes precedence over a native drag until we can issue moves.
-    const deferred = this.deferredReorders.has(windowId);
+    // A replacement anywhere in the window also holds a pending placement's moves below.
+    const held = replacing.size > 0 || this.windowHasReplacement(windowId);
     const placement = this.placements.get(windowId);
     let place: Set<number> | undefined;
     let exhausted: Set<number> | undefined;
@@ -2084,10 +2082,7 @@ export class PinManager {
       if (placement.rows.size) {
         place = new Set(placement.rows.keys());
         const blocked =
-          replacing.size > 0 ||
-          this.windowHasReplacement(windowId) ||
-          this.inFlight.has(windowId) ||
-          [...place].some((id) => !store.get(id)?.pinned);
+          held || this.inFlight.has(windowId) || [...place].some((id) => !store.get(id)?.pinned);
         // Retire a confirmed row only on a pass that can issue its move.
         const settled =
           read &&
@@ -2121,6 +2116,14 @@ export class PinManager {
     } else if (placement) {
       this.placements.delete(windowId);
     }
+    if (
+      (replacing.size || (held && waiting)) &&
+      beforeEdit &&
+      reorderedLivePins(beforeEdit, layout)
+    )
+      this.deferredReorders.add(windowId);
+    // The held reorder takes precedence over a native drag until we can issue moves.
+    const deferred = this.deferredReorders.has(windowId);
     const r = reconcile(layout, windowId, tabs, store, {
       inFlight: own || staleness !== 'none' || resumed || moving || settling || deferred,
       pending,

@@ -77,6 +77,7 @@ const url = 'https://same.test/pin';
 const home = 'https://same.test/home';
 const itemId = (id: number) => `i${String(id).padStart(10, '0')}`;
 const folderId = 'f0000000001';
+const layoutId = 'l0000000001';
 const tab = (id: number, index = 0) => ({
   id,
   index,
@@ -117,7 +118,7 @@ async function reviewFixture({
   /** What the browser reports at startup, when it differs from the saved tabs. */
   bootTabs?: ReturnType<typeof tab>[];
 } = {}) {
-  const id = 'l0000000001';
+  const id = layoutId;
   const boot = [tab(10), tab(11, 1), tab(12, 2)];
   const row = (t: ReturnType<typeof tab>, homeUrl = t.url) => ({
     kind: 'item' as const,
@@ -238,10 +239,11 @@ async function reviewFixture({
 const advance = (ms = 300) => vi.advanceTimersByTimeAsync(ms);
 
 function savedLayout(): WindowLayout {
-  const saved = api.storage.local.set.mock.calls
+  const store = api.storage.local.set.mock.calls
     .map(([value]) => value[LAYOUTS_KEY] as LayoutStore | undefined)
     .filter((value): value is LayoutStore => value !== undefined)
-    .at(-1)?.layouts[0];
+    .at(-1);
+  const saved = store?.layouts.find((layout) => layout.id === layoutId);
   if (!saved) throw new Error('Layout was never saved');
   return saved;
 }

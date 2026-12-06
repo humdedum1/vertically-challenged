@@ -153,6 +153,8 @@ export function createSyncPublisher(deps: PublisherDeps) {
     const held = prefs.workspaces ? await (deps.held?.() ?? new Set<string>()) : new Set<string>();
     const prior = snap.docs.find((d) => d.device.id === me.id)?.workspaces ?? [];
     const workspaces = prefs.workspaces ? holdPrior(await deps.workspaces(), held, prior) : [];
+    // A held entry is fitted before the rest, so the budget drops others first (#71).
+    const kept = new Set(prior.filter((w) => held.has(w.id)).map((w) => w.id));
     const sessions = prefs.sessions ? await deps.sessions() : [];
     const others = [...snap.deviceBytes]
       .filter(([id]) => id !== me.id && !stale.has(id))
@@ -169,6 +171,7 @@ export function createSyncPublisher(deps: PublisherDeps) {
       workspaces,
       sessions,
       budget,
+      kept,
     );
     const content = JSON.stringify({ ...doc, updatedAt: 0 });
     if (!force && content === lastContent) return;

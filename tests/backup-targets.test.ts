@@ -131,7 +131,8 @@ describe('webdav redirects (#54)', () => {
     await expect(run(webdavTarget(cfg, f))).rejects.toThrow(
       'WebDAV server redirected to https://evil.example, which is not the configured server; the login was not sent',
     );
-    expect(calls.some((c) => c.url.startsWith('https://evil.example'))).toBe(false);
+    // Not even a login-free request goes anywhere but the configured server.
+    expect(calls.map((c) => new URL(c.url).origin)).toEqual(['https://cloud.example']);
     expect(offOrigin(calls)).toEqual([]);
   });
 

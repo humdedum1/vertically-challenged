@@ -190,6 +190,8 @@ export function startBackground(): void {
   let applying: ChangeSet | undefined;
   const uncertainOrder = new Set<number>();
   let coherentReads = new Set<number>();
+  /** Windows whose last applied read dropped a tab (no id, or listed in another window). */
+  const incompleteReads = new Set<number>();
   /** Windows whose read failed or came back incomplete; they keep their snapshot (#61). */
   const repair = new ReadRepair({
     session: browser.storage.session,
@@ -266,7 +268,10 @@ export function startBackground(): void {
     const byWindow = new Map<number, TabInfo[]>();
     for (const tab of all.sort((a, b) => a.index - b.index)) {
       const info = toTabInfo(tab);
-      if (!info) continue;
+      if (!info) {
+        if (tab.windowId !== undefined) incompleteReads.add(tab.windowId);
+        continue;
+      }
       noteIcons([info]);
       let list = byWindow.get(info.windowId);
       if (!list) {
@@ -402,6 +407,8 @@ export function startBackground(): void {
         continue;
       }
       repair.settle(w);
+      if (tabs === undefined || completeReads.has(w)) incompleteReads.delete(w);
+      else incompleteReads.add(w);
       if (replacing) replacementWindows.add(w);
       const accepted = (tabs ?? []).filter((t) => !pins.hasReplacementDeparture(t));
       if (fresh && completeOrders.has(w) && accepted.length === tabs.length)
@@ -731,6 +738,7 @@ export function startBackground(): void {
           err instanceof Error &&
           new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
       ),
+    storeComplete: (windowId) => !incompleteReads.has(windowId) && !repair.isHeld(windowId),
     requestResync: markResync,
     orderBeforeEvent,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
@@ -738,6 +746,7 @@ export function startBackground(): void {
   });
   browser.windows.onRemoved.addListener((id) => {
     uncertainOrder.delete(id);
+    incompleteReads.delete(id);
     repair.settle(id);
     pins.onWindowRemoved(id);
     display.windowRemoved(id);

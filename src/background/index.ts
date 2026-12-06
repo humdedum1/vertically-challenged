@@ -424,6 +424,7 @@ export function startBackground(): void {
       current,
       changes,
       (w) => completeReads.has(w),
+      (w) => !uncertainOrder.has(w),
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   });

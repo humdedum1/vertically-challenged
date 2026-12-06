@@ -494,8 +494,12 @@ export class PinManager {
       const bindings = new Map(
         this.plainImportWindows().map(({ id }) => [id, this.bindings.get(id)]),
       );
+      // A held layout can also block an unheld one it ties with elsewhere, so every
+      // unmatched layout of this import waits for the holds and retries with them.
+      const allHolds = new Set([...heldLayouts.values()].flatMap((h) => [...h]));
+      const matched = new Set([...matches.values()].map((m) => m.layoutId));
       for (const layout of structured) {
-        const holds = heldLayouts.get(layout.id);
+        const holds = heldLayouts.get(layout.id) ?? (matched.has(layout.id) ? undefined : allHolds);
         if (holds) this.deferredRestores.add({ bindings, layout, layouts: structured, holds });
       }
     }
@@ -990,6 +994,7 @@ export class PinManager {
     current: (windowId: number) => boolean = () => true,
     readBatch?: object,
     complete: (windowId: number) => boolean = () => true,
+    ordered: (windowId: number) => boolean = complete,
   ): Promise<void> {
     const ids = [...new Set(windowIds)];
     const seq = ++this.seq;
@@ -1009,7 +1014,8 @@ export class PinManager {
       if (verified.size || reads.size) this.scheduleRestoreRetries();
       const read = readBatch && {
         batch: readBatch,
-        current: (w: number) => current(w) && reads.has(w),
+        // Only a whole, gap-free read can confirm and retire a pending placement.
+        current: (w: number) => current(w) && reads.has(w) && ordered(w),
       };
       const changed = this.pass([...ids, ...rebound], seq, null, undefined, read);
       for (const w of verified) changed.add(w);

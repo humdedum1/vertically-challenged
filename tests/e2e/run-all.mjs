@@ -28,6 +28,7 @@ const SCRIPTS = [
   'essentials-keys.mjs',
   'pin-transfer.mjs',
   'discard.mjs',
+  'folder-new-tab.mjs',
   'wrong-tab-click.mjs',
   'restart.mjs',
   'auto-group.mjs',

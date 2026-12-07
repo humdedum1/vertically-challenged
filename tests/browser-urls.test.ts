@@ -3,7 +3,13 @@ import { isNewTabUrl } from '../src/shared/browser-urls';
 
 describe('isNewTabUrl', () => {
   it('recognises Chrome and Firefox new-tab pages', () => {
-    for (const u of ['chrome://newtab/', 'chrome://newtab', 'about:newtab', 'about:home'])
+    for (const u of [
+      'chrome://newtab/',
+      'chrome://newtab',
+      'about:newtab',
+      'about:home',
+      'about:privatebrowsing',
+    ])
       expect(isNewTabUrl(u)).toBe(true);
   });
   it('rejects other pages', () => {

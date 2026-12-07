@@ -517,6 +517,9 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
       throw new Error(
         'OxiCloud drive layout could not be verified. Use the default personal-drive WebDAV layout.',
       );
+    // OxiCloud reads a first segment equal to the drive-root name as an old bookmark that already
+    // names the drive (`/webdav/Personal/x` is `<drive root>/x`, not `<drive root>/Personal/x`), so
+    // a folder named like the drive would write and list somewhere other than the folder entered.
     if (davPath(url, root)?.[1] === personal.displayName)
       throw new Error('Choose a folder inside the OxiCloud personal drive, below its root.');
   }

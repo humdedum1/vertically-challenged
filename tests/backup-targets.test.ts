@@ -455,12 +455,29 @@ describe('oxicloud', () => {
     expect(calls.map((c) => c.method)).toEqual(['PROPFIND']);
   });
 
-  it('does not treat the personal-drive root name as a folder', async () => {
-    const { f, calls } = fake(route);
+  // OxiCloud resolves `/webdav/<drive-root name>/x` to `<drive root>/x` (legacy bookmark tolerance),
+  // so these folders would not be the folder the user entered.
+  it.each(['Personal', 'Personal/Backups'])(
+    'does not treat the personal-drive root name as a folder: %s',
+    async (folder) => {
+      const { f, calls } = fake(route);
+      contains.mockReset().mockResolvedValue(true);
+      vi.stubGlobal('fetch', f);
+      await expect(configuredTarget(folder).list?.()).rejects.toThrow(/personal drive/);
+      expect(calls.map((c) => c.method)).toEqual(['PROPFIND', 'PROPFIND']);
+    },
+  );
+
+  it('accepts a folder that only contains the drive name deeper down', async () => {
+    const { f, calls } = fake((c) =>
+      c.method === 'PROPFIND' && c.url.endsWith('/Backups/Personal')
+        ? multistatus(davEntry('/webdav/Backups/Personal/', folderType))
+        : route(c),
+    );
     contains.mockReset().mockResolvedValue(true);
     vi.stubGlobal('fetch', f);
-    await expect(configuredTarget('Personal').list?.()).rejects.toThrow(/personal drive/);
-    expect(calls.map((c) => c.method)).toEqual(['PROPFIND', 'PROPFIND']);
+    expect(await configuredTarget('Backups/Personal').list?.()).toEqual([]);
+    expect(calls.at(-1)?.url).toBe('https://oxi.example/webdav/Backups/Personal');
   });
 
   it.each([

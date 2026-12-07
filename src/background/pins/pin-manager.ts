@@ -2794,15 +2794,22 @@ export class PinManager {
         this.publishSetups();
         return false;
       }
-      // Open pins are paired or adopted below; closed ones exist only in the replaced layout.
-      const saved = new Set(flattenItems(s).map((i) => i.homeUrl));
-      const own = this.boundLayout(windowId);
-      const dormant = (own ? flattenItems(own) : []).filter(
-        (i) => i.tabId === null && !saved.has(i.homeUrl),
-      );
-      if (flattenItems(s).length + dormant.length > MAX_ITEMS) return false;
       const pins = this.restoreWindow(windowId, false).pinned;
-      this.bindMatch(windowId, { layoutId: s.id, bind: pair(flattenItems(s), pins) });
+      const bind = pair(flattenItems(s), pins);
+      // Open pins are paired or adopted below; closed ones exist only in the replaced layout.
+      // A setup item left closed stands for one of them with its URL, an open one for none.
+      const spare = flattenItems(s)
+        .filter((i) => !bind.has(i.id))
+        .map((i) => i.homeUrl);
+      const own = this.boundLayout(windowId);
+      const dormant = (own ? flattenItems(own) : []).filter((i) => {
+        if (i.tabId !== null) return false;
+        const at = spare.indexOf(i.homeUrl);
+        if (at >= 0) spare.splice(at, 1);
+        return at < 0;
+      });
+      if (flattenItems(s).length + dormant.length > MAX_ITEMS) return false;
+      this.bindMatch(windowId, { layoutId: s.id, bind });
       // After the grace period no late tab is paired with its dormant items any more.
       if (!this.inLateRestore()) this.restartMatched.delete(windowId);
       for (const item of dormant) this.appendPinned(windowId, item);

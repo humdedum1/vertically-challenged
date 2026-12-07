@@ -4375,6 +4375,27 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     ]);
   });
 
+  it('keeps a closed pin that shares its URL with a pin still open when matched', async () => {
+    const { t, pins, saved, token } = await tied();
+    await vi.advanceTimersByTimeAsync(LATE_RESTORE_MS);
+    const ab = [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')];
+    t.resync(7, [...ab, pinned(12, 7, 'https://a.com/')]);
+    await pins.afterFlush([7]);
+    await settle();
+    pins.onTabRemoved(12, 7);
+    t.resync(7, ab);
+    await pins.afterFlush([7]);
+    await settle();
+    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(true);
+    await settle();
+    expect(flattenItems(pins.layoutOf(7)).map((i) => [i.homeUrl, i.tabId])).toEqual([
+      ['https://staple.test/', null],
+      ['https://a.com/', 10],
+      ['https://b.com/', 11],
+      ['https://a.com/', null],
+    ]);
+  });
+
   it('saves the removal of one of several ties', async () => {
     const { t, pins, saved } = await tied({ others: [{ ...work(), id: ID(2) }] });
     await pins.deleteSetup(ID(2));

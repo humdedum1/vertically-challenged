@@ -67,7 +67,7 @@ Updated builds restore v1 and v2 full backups. Older builds refuse v2 full backu
 ### Known limits
 
 - When a window can't be read for a moment, sync keeps that window's last known workspace. If the workspaces kept this way alone are bigger than the sync size limit, one of them is still left out of the synced copy.
-- You can keep up to 50 Window setups. With 50 already saved, **Keep here** in **Other devices** removes your least recently used setup to make room, without asking first.
+- Window setups holds up to 50 setups. Past that, the least recently used move to a **Recovery** list under it, kept on this device only (not synced or backed up), and move back when a slot frees up. With 50 already saved, **Keep here** in **Other devices** asks you to delete a setup first.
 
 ## Privacy
 

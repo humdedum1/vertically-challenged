@@ -251,6 +251,8 @@ export interface SetupSummary {
   itemCount: number;
   folderCount: number;
   lastUsed: number;
+  /** Past the setup cap: kept in the local Recovery list, never synced or backed up. */
+  recovered?: true;
 }
 
 const MAX_IDS = 5000;

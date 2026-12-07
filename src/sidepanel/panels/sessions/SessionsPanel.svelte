@@ -2,6 +2,7 @@
 import { onMount } from 'svelte';
 import { browser } from 'wxt/browser';
 import { displayUrl } from '../../../lib/search/search-index';
+import { MAX_SETUPS } from '../../../shared/layout';
 import type { SetupSummary } from '../../../shared/protocol';
 import { sessionToBookmarksHtml, sessionToMarkdown } from '../../../shared/session-export';
 import {
@@ -47,6 +48,8 @@ let renamingSetup = $state<{ id: string; value: string } | null>(null);
 let confirmDeleteSetup = $state<string | null>(null);
 
 const setups = $derived(tabState.setups);
+const ordinarySetups = $derived(setups.filter((u) => !u.recovered));
+const recoveredSetups = $derived(setups.filter((u) => u.recovered));
 const sorted = $derived([...sessions].sort((a, b) => b.createdAt - a.createdAt));
 const canSaveAll = $derived(tabState.windowList.length > 1);
 const canSave = $derived(tabState.windowId !== null);
@@ -263,11 +266,69 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
     </div>
   </SegmentCard>
 
+  {#snippet setupRow(u: SetupSummary)}
+    <li class="item">
+      <div class="head">
+        <div class="meta setup-meta">
+          {#if renamingSetup?.id === u.id}
+            <input
+              class="rename"
+              aria-label="Rename window setup"
+              maxlength="100"
+              value={renamingSetup.value}
+              oninput={(e) => {
+                if (renamingSetup) renamingSetup.value = e.currentTarget.value;
+              }}
+              onkeydown={onRenameSetupKey}
+              onblur={commitRenameSetup}
+              use:focusOnMount
+            />
+          {:else}
+            <span class="name" title={u.name}>{u.name}</span>
+          {/if}
+          <span class="sub">
+            {#if setupCounts(u)}{setupCounts(u)} ·{/if}
+            <time
+              datetime={new Date(u.lastUsed).toISOString()}
+              title={new Date(u.lastUsed).toLocaleString()}
+              >{relativeTime(u.lastUsed, now)}</time
+            >
+          </span>
+        </div>
+      </div>
+
+      {#if u.essentials.length > 0}
+        <div class="strip setup-strip" aria-hidden="true">
+          {#each u.essentials.slice(0, STRIP) as t, i (i)}<Favicon url={t.url} size={14} />{/each}
+          {#if u.essentials.length > STRIP}<span class="more">+{u.essentials.length - STRIP}</span>{/if}
+        </div>
+      {/if}
+
+      {#if confirmDeleteSetup === u.id}
+        <div class="actions setup-actions confirm" role="group" aria-label="Confirm delete">
+          <span>Delete this setup?</span>
+          <Button variant="danger" onclick={() => removeSetup(u)}>Delete</Button>
+          <Button variant="text" onclick={() => (confirmDeleteSetup = null)}>Keep</Button>
+        </div>
+      {:else}
+        <div class="actions setup-actions" role="group" aria-label="Actions for {u.name}">
+          <Button variant="tonal" onclick={() => openSetup(u)}>Open in new window</Button>
+          <!-- An incognito window's layout is session-only; the worker refuses there too. -->
+          {#if tabState.incognito === false}
+            <Button variant="text" onclick={() => applySetup(u)}>Apply to this window</Button>
+          {/if}
+          <Button variant="text" onclick={() => startRenameSetup(u)}>Rename</Button>
+          <Button variant="text" onclick={() => (confirmDeleteSetup = u.id)}>Delete</Button>
+        </div>
+      {/if}
+    </li>
+  {/snippet}
+
   <SegmentCard title="Window setups">
     {#snippet icon()}<Icon name="sessions" size={12} />{/snippet}
     {#snippet trailing()}
-      {#if setups.length > 0}
-        <span class="count" role="img" aria-label="{setups.length} window setups">{setups.length}</span>
+      {#if ordinarySetups.length > 0}
+        <span class="count" role="img" aria-label="{ordinarySetups.length} window setups">{ordinarySetups.length}</span>
       {/if}
     {/snippet}
 
@@ -275,64 +336,17 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
       <p class="message">No saved window setups — closing a window that has Staples or folders saves it here.</p>
     {:else}
       <ul class="list setups" aria-label="Window setups">
-        {#each setups as u (u.id)}
-          <li class="item">
-            <div class="head">
-              <div class="meta setup-meta">
-                {#if renamingSetup?.id === u.id}
-                  <input
-                    class="rename"
-                    aria-label="Rename window setup"
-                    maxlength="100"
-                    value={renamingSetup.value}
-                    oninput={(e) => {
-                      if (renamingSetup) renamingSetup.value = e.currentTarget.value;
-                    }}
-                    onkeydown={onRenameSetupKey}
-                    onblur={commitRenameSetup}
-                    use:focusOnMount
-                  />
-                {:else}
-                  <span class="name" title={u.name}>{u.name}</span>
-                {/if}
-                <span class="sub">
-                  {#if setupCounts(u)}{setupCounts(u)} ·{/if}
-                  <time
-                    datetime={new Date(u.lastUsed).toISOString()}
-                    title={new Date(u.lastUsed).toLocaleString()}
-                    >{relativeTime(u.lastUsed, now)}</time
-                  >
-                </span>
-              </div>
-            </div>
-
-            {#if u.essentials.length > 0}
-              <div class="strip setup-strip" aria-hidden="true">
-                {#each u.essentials.slice(0, STRIP) as t, i (i)}<Favicon url={t.url} size={14} />{/each}
-                {#if u.essentials.length > STRIP}<span class="more">+{u.essentials.length - STRIP}</span>{/if}
-              </div>
-            {/if}
-
-            {#if confirmDeleteSetup === u.id}
-              <div class="actions setup-actions confirm" role="group" aria-label="Confirm delete">
-                <span>Delete this setup?</span>
-                <Button variant="danger" onclick={() => removeSetup(u)}>Delete</Button>
-                <Button variant="text" onclick={() => (confirmDeleteSetup = null)}>Keep</Button>
-              </div>
-            {:else}
-              <div class="actions setup-actions" role="group" aria-label="Actions for {u.name}">
-                <Button variant="tonal" onclick={() => openSetup(u)}>Open in new window</Button>
-                <!-- An incognito window's layout is session-only; the worker refuses there too. -->
-                {#if tabState.incognito === false}
-                  <Button variant="text" onclick={() => applySetup(u)}>Apply to this window</Button>
-                {/if}
-                <Button variant="text" onclick={() => startRenameSetup(u)}>Rename</Button>
-                <Button variant="text" onclick={() => (confirmDeleteSetup = u.id)}>Delete</Button>
-              </div>
-            {/if}
-          </li>
-        {/each}
+        {#each ordinarySetups as u (u.id)}{@render setupRow(u)}{/each}
       </ul>
+      {#if recoveredSetups.length > 0}
+        <h3 class="recovery-title" id="setup-recovery">Recovery · {recoveredSetups.length}</h3>
+        <p class="message recovery-note">
+          Window setups holds {MAX_SETUPS}. These older setups are kept here, on this device only, and return to the list when a slot frees up.
+        </p>
+        <ul class="list setups" aria-labelledby="setup-recovery">
+          {#each recoveredSetups as u (u.id)}{@render setupRow(u)}{/each}
+        </ul>
+      {/if}
     {/if}
   </SegmentCard>
 
@@ -517,6 +531,21 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
 
   .setup-meta {
     padding-left: 4px;
+  }
+
+  .recovery-title {
+    margin: 0;
+    padding: 8px var(--pad-card) 0;
+    border-top: 1px solid var(--border);
+    font-size: var(--font-size-meta);
+    font-weight: 600;
+    color: var(--mOnSurfaceVariant);
+  }
+
+  .message.recovery-note {
+    padding-top: 2px;
+    padding-bottom: 0;
+    font-size: var(--font-size-meta);
   }
 
   .item .setup-strip,

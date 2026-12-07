@@ -24,6 +24,7 @@ import {
   type PinNode,
   parseBackupLayouts,
   parseLayoutStore,
+  RECOVERY_KEY,
   type WindowLayout,
   type WindowLook,
   withLook,
@@ -285,6 +286,8 @@ export class PinManager {
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private retrying = false;
   private dirty = { local: false, session: false };
+  /** RECOVERY_KEY as last read or written; it is rewritten only when it changes. */
+  private lastRecovery = 'null';
   private sessionLayoutIds = new Set<string>();
   /** Normal layouts stored in storage.session with a window binding: what a wake restores. */
   private sessionPending = new Set<string>();
@@ -355,6 +358,8 @@ export class PinManager {
       session.get(ALIVE_KEY),
       session.get(MOVING_KEY),
       session.get(LATE_KEY),
+      // Last, so the destructuring below keeps its order; a failed read stops all writes.
+      local.get(RECOVERY_KEY),
     ]);
   }
 
@@ -373,8 +378,9 @@ export class PinManager {
         return;
       }
     }
-    const [l = {}, s = {}, a = {}, mv = {}, lt = {}] = raw;
-    const saved = parseLayoutStore(l[LAYOUTS_KEY]);
+    const [l = {}, s = {}, a = {}, mv = {}, lt = {}, r = {}] = raw;
+    const saved = parseLayoutStore(withRecovery(l[LAYOUTS_KEY], r[RECOVERY_KEY]));
+    this.lastRecovery = JSON.stringify(r[RECOVERY_KEY] ?? null);
     const priv = parseLayoutStore(s[INCOGNITO_LAYOUTS_KEY]);
     const alive = a[ALIVE_KEY] === true;
     for (const x of saved.layouts) if (!x.incognito) this.layouts.set(x.id, x);
@@ -404,7 +410,7 @@ export class PinManager {
         for (const w of [...this.bindings.keys()]) {
           if (live.has(w)) continue;
           // Unconfirmed: the window keeps its layout and binding until it shows up or closes.
-          if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.unbind(w, false);
+          if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.unbind(w);
         }
       }
       const moving = mv[MOVING_KEY];
@@ -465,8 +471,6 @@ export class PinManager {
         if (listed.has(w)) continue;
         if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.closeUnconfirmed(w);
       }
-    // Setups restored from detached session copies count toward the cap once bindings are back.
-    if (this.closedPending.size) this.evictSetups(null);
     this.lastSetups = JSON.stringify(this.setups());
   }
 
@@ -542,7 +546,6 @@ export class PinManager {
           withTabIds(l, () => null),
         );
         this.closedPending.set(l.id, w);
-        this.evictSetups(null);
         out.setups = true;
         // The kept placeholder is reconciled, so it is relabeled and saved like any layout.
         out.windows.push(w);
@@ -600,7 +603,6 @@ export class PinManager {
     );
     this.closedPending.set(l.id, windowId);
     this.markDirty(false);
-    this.evictSetups(null);
   }
 
   /**
@@ -635,8 +637,7 @@ export class PinManager {
       })),
     );
     for (const [windowId, m] of matches) this.bindMatch(windowId, m);
-    // Bound layouts were exempt from the stored cap; unmatched ones are setups now, but a
-    // window still restoring may claim one, so the cap waits for late matching (#61).
+    // Unmatched layouts are setups now, but a window still restoring may claim one (#61).
     setTimeout(
       () => void this.exclusive(() => this.inLateRestore() || this.publishSetups()),
       LATE_RESTORE_MS,
@@ -888,7 +889,6 @@ export class PinManager {
     this.lateCandidates.clear();
     this.restartMatched.clear();
     this.lateDone.clear();
-    this.evictSetups(null);
     // Windows still waiting stay queued: resolveLate reconciles them without matching.
     this.lateDirty = true;
     this.markDirty(true);
@@ -1059,20 +1059,36 @@ export class PinManager {
     return this.deps.windows().find((w) => w.id === windowId)?.incognito ?? null;
   }
 
-  /** Layouts no window is bound to, most recently used first. Incognito and empty ones never qualify. */
+  /**
+   * Layouts no window is bound to, most recently used first. Incognito and empty ones never
+   * qualify. Those past MAX_SETUPS are the Recovery list: kept, listed, never synced or
+   * backed up, and back in the ordinary list once a slot frees up.
+   */
   setups(): SetupSummary[] {
+    return this.dormant().map((l, i) => ({
+      id: l.id,
+      name: setupName(l),
+      essentials: l.essentials.map((x) => ({ url: x.homeUrl, title: x.title })),
+      itemCount: flattenItems(l).length,
+      folderCount: countFolders(l.pinned),
+      lastUsed: l.lastUsed,
+      ...(i >= MAX_SETUPS ? { recovered: true as const } : {}),
+    }));
+  }
+
+  private dormant(): WindowLayout[] {
     const bound = new Set(this.bindings.values());
     return [...this.layouts.values()]
       .filter((l) => !l.incognito && !bound.has(l.id) && !isEmptyLayout(l))
-      .sort((a, b) => b.lastUsed - a.lastUsed)
-      .map((l) => ({
-        id: l.id,
-        name: setupName(l),
-        essentials: l.essentials.map((i) => ({ url: i.homeUrl, title: i.title })),
-        itemCount: flattenItems(l).length,
-        folderCount: countFolders(l.pinned),
-        lastUsed: l.lastUsed,
-      }));
+      .sort((a, b) => b.lastUsed - a.lastUsed || (a.id < b.id ? -1 : 1));
+  }
+
+  private recoveredIds(): Set<string> {
+    return new Set(
+      this.dormant()
+        .slice(MAX_SETUPS)
+        .map((l) => l.id),
+    );
   }
 
   /**
@@ -1098,6 +1114,8 @@ export class PinManager {
       });
     }
     for (const s of this.setups()) {
+      // Recovery is local only.
+      if (s.recovered) continue;
       const l = this.layouts.get(s.id);
       const window = l && savedFromLayout(l);
       if (!l || !window || !isPortableWindow(window)) continue;
@@ -1124,17 +1142,18 @@ export class PinManager {
   }
 
   /**
-   * Adds a layout (another device's workspace) as a saved setup here and returns its id,
-   * so it can be opened or applied like any setup. The setup cap applies as usual.
+   * Keeps a layout (another device's workspace) as a saved setup here. Refused ('full')
+   * when the ordinary list has no free slot: keeping it must not push a setup the user
+   * saved into Recovery.
    */
-  importSetup(layout: WindowLayout): Promise<string | null> {
+  importSetup(layout: WindowLayout): Promise<'saved' | 'full' | null> {
     return this.exclusive(() => {
       if (layout.incognito || isEmptyLayout(layout) || this.layouts.has(layout.id)) return null;
+      if (this.dormant().length >= MAX_SETUPS) return 'full';
       this.layouts.set(layout.id, { ...withTabIds(layout, () => null), lastUsed: Date.now() });
-      this.evictSetups(null);
       this.markDirty(false);
       this.publishSetups();
-      return this.layouts.has(layout.id) ? layout.id : null;
+      return 'saved';
     });
   }
 
@@ -1146,7 +1165,7 @@ export class PinManager {
   restoreBackupLayouts(raw: unknown): Promise<number> {
     return this.exclusive(async () => {
       const layouts = parseBackupLayouts(raw);
-      if (this.setups().length + layouts.length > MAX_SETUPS)
+      if (this.dormant().length + layouts.length > MAX_SETUPS)
         throw new Error(
           `Not enough room: at most ${MAX_SETUPS} saved window setups. Remove some setups and try again.`,
         );
@@ -1539,7 +1558,7 @@ export class PinManager {
       if (this.hasClosingPin(windowId)) {
         this.deferredWindowRemovals.add(windowId);
       } else {
-        this.unbind(windowId, true);
+        this.unbind(windowId);
         this.publishSetups();
       }
     });
@@ -1695,7 +1714,7 @@ export class PinManager {
           for (const windowId of this.deferredWindowRemovals) {
             if (this.hasClosingPin(windowId)) continue;
             this.deferredWindowRemovals.delete(windowId);
-            this.unbind(windowId, true);
+            this.unbind(windowId);
             this.publishSetups();
           }
         });
@@ -1720,7 +1739,7 @@ export class PinManager {
     }
   }
 
-  /** Feeds setup eviction order; throttled because focus flips constantly. */
+  /** Feeds which setups stay out of Recovery; throttled because focus flips constantly. */
   onWindowFocused(windowId: number): void {
     if (windowId < 0) return;
     void this.exclusive(() => {
@@ -2601,7 +2620,7 @@ export class PinManager {
   // --- Setups ----------------------------------------------------------------------------
 
   /** Incognito and empty layouts are dropped; anything else stays as a setup, all dormant. */
-  private unbind(windowId: number, notify: boolean): void {
+  private unbind(windowId: number): void {
     const id = this.bindings.get(windowId);
     if (id === undefined) return;
     this.bindings.delete(windowId);
@@ -2621,27 +2640,6 @@ export class PinManager {
       id,
       withTabIds(l, () => null),
     );
-    this.evictSetups(notify ? windowId : null);
-  }
-
-  /** Drops the least recently used setups past the cap; `closing` is the window that caused it. */
-  private evictSetups(closing: number | null): void {
-    // Unmatched layouts may still be claimed by a late window; inLateRestore evicts after.
-    if (this.lateUntil !== 0 && this.now() < this.lateUntil) return;
-    const bound = new Set(this.bindings.values());
-    const setups = [...this.layouts.values()]
-      .filter((l) => !l.incognito && !bound.has(l.id))
-      .sort((a, b) => a.lastUsed - b.lastUsed);
-    while (setups.length > MAX_SETUPS) {
-      const old = setups.shift() as WindowLayout;
-      this.layouts.delete(old.id);
-      this.markDirty(false);
-      if (closing === null) continue;
-      // The closing window has no panel left; tell the one the user is looking at.
-      const open = this.deps.windows().filter((w) => w.id !== closing && !this.closed.has(w.id));
-      const to = open.find((w) => w.focused) ?? open[0];
-      if (to) this.deps.notice(to.id, `Removed the oldest saved setup “${setupName(old)}”`);
-    }
   }
 
   // --- Output ----------------------------------------------------------------------------
@@ -2696,7 +2694,16 @@ export class PinManager {
     this.retrying = false;
     const { local, session } = this.dirty;
     this.dirty = { local: false, session: false };
-    const normal = this.storeFor(false);
+    const recovered = this.recoveredIds();
+    const normal = this.storeFor(false, recovered);
+    const recovery: LayoutStore = {
+      v: 1,
+      layouts: [...this.layouts.values()].filter(({ id }) => recovered.has(id)),
+      bindings: [],
+    };
+    const recoveryJson = JSON.stringify(recovery);
+    // Everything bound for local storage, for the session copies kept while it fails.
+    const onDisk = [...normal.layouts, ...recovery.layouts];
     const privateData = this.storeFor(true);
     const alive = this.aliveDue;
     this.aliveDue = false;
@@ -2727,8 +2734,13 @@ export class PinManager {
       ...applied.keys(),
     ]);
     const save = async (area: 'local' | 'session', key: string, data: unknown) => {
+      const items: Record<string, unknown> = { [key]: data };
+      // One write moves a setup between the ordinary list and Recovery, so neither a crash
+      // nor a failed write can lose it in between.
+      if (key === LAYOUTS_KEY && recoveryJson !== this.lastRecovery) items[RECOVERY_KEY] = recovery;
       try {
-        await this.deps.storage[area].set({ [key]: data });
+        await this.deps.storage[area].set(items);
+        if (RECOVERY_KEY in items) this.lastRecovery = recoveryJson;
         return true;
       } catch (err) {
         console.warn('[vc] saving layouts failed', key, err);
@@ -2747,7 +2759,7 @@ export class PinManager {
         // An already provisionally saved layout stays in session while its move to disk
         // fails: the current normal copy, with its window, or detached once it is a setup
         // (its own window may be bound to another layout here).
-        for (const l of normal.layouts) {
+        for (const l of onDisk) {
           if (!this.sessionLayoutIds.has(l.id)) continue;
           const windowId =
             normal.bindings.find(({ layoutId }) => layoutId === l.id)?.windowId ??
@@ -2792,7 +2804,7 @@ export class PinManager {
       // An earlier snapshot's failed local write also leaves local storage behind.
       const copies = !localSaved || this.dirty.local;
       // Rewrite session copies that local storage did not accept, even with no session change.
-      const keep = copies && normal.layouts.some(({ id }) => this.sessionLayoutIds.has(id));
+      const keep = copies && onDisk.some(({ id }) => this.sessionLayoutIds.has(id));
       if (first && (removed ? !copies : session || keep || applied.size > 0))
         await saveSession(copies);
 
@@ -2812,13 +2824,13 @@ export class PinManager {
    * Incognito layouts and their bindings never reach storage.local. A layout still marked
    * normal whose window holds incognito tabs is held back too, until a pass relabels it.
    */
-  private storeFor(incognito: boolean): LayoutStore {
+  private storeFor(incognito: boolean, recovered = this.recoveredIds()): LayoutStore {
     const held = new Set<string>();
     for (const [w, id] of this.bindings) {
       if (this.deps.store.snapshot(w).tabs.some((t) => t.incognito)) held.add(id);
     }
     const layouts = [...this.layouts.values()].filter(
-      (l) => l.incognito === incognito && (incognito || !held.has(l.id)),
+      (l) => l.incognito === incognito && (incognito || (!held.has(l.id) && !recovered.has(l.id))),
     );
     const ids = new Set(layouts.map((l) => l.id));
     const bindings = [...this.bindings]
@@ -2826,6 +2838,21 @@ export class PinManager {
       .map(([windowId, layoutId]) => ({ windowId, layoutId }));
     return { v: 1, layouts, bindings };
   }
+}
+
+/**
+ * LAYOUTS_KEY with RECOVERY_KEY's layouts appended, so both parse as one store (the ordinary
+ * copy wins a duplicate id). Without a usable LAYOUTS_KEY, Recovery stands on its own.
+ */
+function withRecovery(main: unknown, recovery: unknown): unknown {
+  const v1 = (x: unknown): x is { v: 1; layouts: unknown[] } =>
+    typeof x === 'object' &&
+    x !== null &&
+    (x as { v?: unknown }).v === 1 &&
+    Array.isArray((x as { layouts?: unknown }).layouts);
+  if (!v1(recovery)) return main;
+  if (!v1(main)) return { v: 1, layouts: recovery.layouts, bindings: [] };
+  return { ...main, layouts: [...main.layouts, ...recovery.layouts] };
 }
 
 /** Normal layouts a session store binds to a window. */

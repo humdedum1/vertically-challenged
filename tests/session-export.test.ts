@@ -34,23 +34,41 @@ describe('session export', () => {
     expect(html).not.toContain('<plan>');
   });
 
-  // An imported session could carry javascript: URLs, which become clickable bookmarklets.
-  it('leaves javascript: links out of both exports', () => {
-    const w = session.windows[0];
-    if (!w) throw new Error('fixture');
+  // A restored backup can carry any string as a URL, and these become clickable script links.
+  const exportsOf = (url: string): string[] => {
     const hostile = {
       ...session,
-      windows: [
-        {
-          ...w,
-          tabs: [
-            ...w.tabs,
-            { url: ' JavaScript:alert(1)', title: 'x', pinned: false, group: null },
-          ],
-        },
-      ],
-    } as Session;
-    expect(sessionToBookmarksHtml(hostile)).not.toMatch(/javascript:/i);
-    expect(sessionToMarkdown(hostile)).not.toMatch(/javascript:/i);
+      windows: [{ groups: [], tabs: [{ url, title: 'x', pinned: false, group: null }] }],
+    } as unknown as Session;
+    return [sessionToBookmarksHtml(hostile), sessionToMarkdown(hostile)];
+  };
+
+  it.each([
+    ' JavaScript:alert(1)',
+    'DATA:text/html,<script>alert(1)</script>',
+    '\u0001vbscript:msgbox(1)',
+  ])('leaves the script link %j out of both exports', (url) => {
+    const [html, md] = exportsOf(url);
+    expect(html).not.toContain('<A HREF');
+    expect(md).not.toContain('- [');
   });
+
+  // new URL() throws on these, but a laxer parser can still read the scheme.
+  it.each(['javascript://a b/%0Aalert(1)', 'data://[', 'vbscript://a b/'])(
+    'leaves the unparseable link %j out of both exports',
+    (url) => {
+      const [html, md] = exportsOf(url);
+      expect(html).not.toContain('<A HREF');
+      expect(md).not.toContain('- [');
+    },
+  );
+
+  it.each(['http://a.example/', 'file:///tmp/a', 'about:blank', 'chrome://settings/'])(
+    'keeps %j in both exports',
+    (url) => {
+      const [html, md] = exportsOf(url);
+      expect(html).toContain(`HREF="${url}"`);
+      expect(md).toContain(`](${url})`);
+    },
+  );
 });

@@ -12,13 +12,13 @@ const mdText = (s: string): string =>
 const mdUrl = (u: string): string =>
   u.replace(/[()\s]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
 
-/** executable-scheme links would become clickable script payloads in the exported file. */
+/** Script-capable schemes would become clickable payloads in the exported file. */
 const exportable = (t: { url: string }): boolean => {
   try {
     const protocol = new URL(t.url).protocol; // parsed: leading whitespace can't hide it
     return !['javascript:', 'data:', 'vbscript:'].includes(protocol);
   } catch {
-    return true;
+    return false; // unreadable here, but a laxer parser may still run its scheme
   }
 };
 

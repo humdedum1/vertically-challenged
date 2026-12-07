@@ -1,5 +1,5 @@
 import { readBody } from './codec';
-import { type BackupTarget, beforeDeadline } from './targets';
+import { type BackupTarget, beforeDeadline, sameOriginFetch } from './targets';
 
 /**
  * Dropbox via OAuth 2 + PKCE (no client secret). The user registers their own "App folder"
@@ -59,12 +59,16 @@ export function codeFromRedirect(redirectUrl: string, state: string): string {
   return code;
 }
 
+/** The refresh token and the bearer must not follow a redirect off Dropbox's API host (#63). */
+const guard = (f: Fetch): Fetch =>
+  sameOriginFetch(f, { server: 'Dropbox', hint: 'Try again later' });
+
 async function token(
   body: Record<string, string>,
   f: Fetch,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
-  const res = await f(`${API}/oauth2/token`, {
+  const res = await guard(f)(`${API}/oauth2/token`, {
     method: 'POST',
     body: new URLSearchParams(body),
     signal,
@@ -103,12 +107,13 @@ const arg = (o: unknown): string =>
   );
 
 export function dropboxTarget(c: DropboxConfig, fetcher: Fetch = fetch): BackupTarget {
-  const f = beforeDeadline(fetcher);
+  const raw = beforeDeadline(fetcher);
+  const f = guard(raw);
   let access: Promise<string> | null = null;
   const bearer = (signal?: AbortSignal) =>
     (access ??= token(
       { grant_type: 'refresh_token', refresh_token: c.refreshToken, client_id: c.appKey },
-      f,
+      raw,
       signal,
     ).then((r) => {
       if (typeof r.access_token !== 'string')

@@ -8,6 +8,7 @@ import {
   stripRemoteCss,
 } from '../src/backup/snapshot';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
+import type { WindowLayout, WindowLook } from '../src/shared/layout';
 import type { Session } from '../src/shared/sessions';
 
 const session = (id: string, createdAt: number): Session => ({
@@ -64,21 +65,112 @@ describe('backup codec', () => {
 });
 
 describe('full backup', () => {
-  it('round-trips settings, sessions and custom CSS through the codec', async () => {
-    const built = buildFullBackup(parts([session('s1', 5)]), '1.0.0');
-    const r = parseFullBackup(await decode(await encode(built, 'pw'), 'pw'), isCustom);
-    expect(r.ok).toBe(true);
-    if (!r.ok) return;
-    expect(r.value.sessions.map((s) => s.id)).toEqual(['s1']);
-    expect(r.value.customCss).toBe('body{}');
-    expect(r.value.settings).toEqual(DEFAULT_SETTINGS);
+  const look = {
+    name: 'Reading room',
+    themeId: 'nord',
+    icon: 'book',
+    density: 'compact',
+    accent: 'pink',
+  } satisfies WindowLook;
+  const groupedSession: Session = {
+    id: 'reading',
+    name: 'Saved reading',
+    createdAt: 5,
+    windows: [
+      {
+        tabs: [
+          { url: 'https://example.test/pin', title: 'Pin', pinned: true, group: null },
+          { url: 'https://example.test/read', title: 'Article', pinned: false, group: 0 },
+        ],
+        groups: [{ title: 'Later', color: 'blue', collapsed: true }],
+        layout: { essentials: [0], pinned: [] },
+      },
+    ],
+  };
+  const styledSession: Session = {
+    ...groupedSession,
+    id: 'styled',
+    windows: groupedSession.windows.map((window) => ({ ...window, look })),
+  };
+  const setup: WindowLayout = {
+    ...look,
+    id: 'lfixture000',
+    essentials: [
+      {
+        kind: 'item',
+        id: 'ifixture000',
+        title: 'Pin',
+        homeUrl: 'https://example.test/pin',
+        lastUrl: 'https://example.test/pin',
+        tabId: null,
+      },
+    ],
+    pinned: [],
+    collapsed: [],
+    incognito: false,
+    lastUsed: 1,
+  };
+
+  it('restores a v1 file with old settings and both legacy and styled saved windows', async () => {
+    const v1 = {
+      format: 'vc-full-backup',
+      version: 1,
+      appVersion: '1.0.0',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      backup: {
+        format: 'vertically-challenged',
+        kind: 'backup',
+        version: 1,
+        settings: { version: 11, appearance: { themeId: 'ember', mode: 'dark', radius: 9 } },
+        layouts: [setup],
+        themes: [],
+      },
+      sessions: [groupedSession, styledSession],
+      customCss: 'body{}',
+    };
+    const r = parseFullBackup(await decode(await encode(v1)), isCustom);
+    expect(r).toMatchObject({
+      ok: true,
+      value: { settings: { appearance: { themeId: 'velo', mode: 'dark', radius: 9 } } },
+      warnings: [],
+    });
+    expect(r.ok && r.value.sessions).toEqual([groupedSession, styledSession]);
+    expect(r.ok && r.value.layouts).toEqual([setup]);
+  });
+
+  it('round-trips a v2 full backup with every look field, empty look and no private layout', async () => {
+    const unnamed = {
+      ...groupedSession,
+      windows: groupedSession.windows.map((window) => ({ ...window, look: {} })),
+    };
+    const input = {
+      ...parts([styledSession, unnamed]),
+      layouts: [setup, { ...setup, id: 'lprivate000', incognito: true }],
+    };
+    const built = buildFullBackup(input, '1.0.0');
+    const wire = await decode(await encode(built, 'pw'), 'pw');
+    expect(wire).toMatchObject({ version: 2, backup: { version: 1 } });
+    expect(parseFullBackup(wire, isCustom)).toEqual({
+      ok: true,
+      value: {
+        settings: DEFAULT_SETTINGS,
+        themes: [],
+        layouts: [setup],
+        sessions: [styledSession, unnamed],
+        customCss: 'body{}',
+      },
+      warnings: [],
+    });
   });
 
   it('refuses a newer or foreign format and drops invalid sessions', () => {
     expect(parseFullBackup({ format: 'nope' }, isCustom).ok).toBe(false);
     const built = buildFullBackup(parts([]), '1');
-    expect(parseFullBackup({ ...built, version: 99 }, isCustom).ok).toBe(false);
-    for (const version of [0, -1, Number.NaN, 0.5, '1'])
+    expect(parseFullBackup({ ...built, version: 3 }, isCustom)).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('newer version'),
+    });
+    for (const version of [0, -1, Number.NaN, 0.5, 2.5, '1', '2', undefined])
       expect(parseFullBackup({ ...built, version }, isCustom).ok, String(version)).toBe(false);
     const r = parseFullBackup({ ...built, sessions: [session('ok', 1), { id: '../x' }] }, isCustom);
     expect(r.ok && r.value.sessions.length).toBe(1);

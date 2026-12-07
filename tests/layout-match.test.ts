@@ -32,6 +32,50 @@ const win = (windowId: number, pinned: ReturnType<typeof tabs>, incognito = fals
 });
 
 describe('matchLayouts', () => {
+  it('does not fall back to a weaker layout when the best layouts tie in an import', () => {
+    const a = 'https://a.test/';
+    const b = 'https://b.test/';
+    const best = layout('first', [item(a), item(b)], { lastUsed: 2 });
+    const tied = layout('second', [item(a), item(b)], { lastUsed: 1 });
+    const weaker = layout('weaker', [item(a)]);
+    const unique = layout('unique', [item('https://unique.test/')]);
+    const windows = [win(1, tabs(a, b)), win(2, tabs('https://unique.test/'))];
+
+    const matches = matchLayouts([best, tied, weaker, unique], windows, true);
+    expect([...matches.keys()]).toEqual([2]);
+    expect(matches.get(2)?.layoutId).toBe(unique.id);
+    expect(matchLayouts([best, weaker], windows, true).get(1)?.layoutId).toBe(best.id);
+    expect(matchLayouts([best, tied, weaker], windows).get(1)?.layoutId).toBe(best.id);
+  });
+
+  it('does not fall back to a weaker window when the best windows tie in an import', () => {
+    const a = 'https://a.test/';
+    const b = 'https://b.test/';
+    const imported = layout('imported', [item(a), item(b)]);
+    const best = win(1, tabs(a, b));
+    const tied = win(2, tabs(a, b));
+    const weaker = win(3, tabs(a, 'https://other.test/'));
+
+    expect(matchLayouts([imported], [best, tied, weaker], true).size).toBe(0);
+    expect([...matchLayouts([imported], [best, weaker], true).keys()]).toEqual([1]);
+    expect([...matchLayouts([imported], [best, tied, weaker]).keys()]).toEqual([1]);
+  });
+
+  it('leaves equally strong import candidates unmatched on either side of the assignment', () => {
+    const common = 'https://shared.test/';
+    const unique = 'https://specific.test/';
+    const one = layout('l1', [item(common)]);
+    const two = layout('l2', [item(common)], { lastUsed: 1 });
+    const three = layout('l3', [item(unique)]);
+    const matches = matchLayouts(
+      [one, two, three],
+      [win(1, tabs(common)), win(2, tabs(common)), win(3, tabs(unique))],
+      true,
+    );
+    expect([...matches.keys()]).toEqual([3]);
+    expect(matches.get(3)?.layoutId).toBe(three.id);
+  });
+
   it('binds exact URL matches in order', () => {
     const a = item('https://a.com/');
     const b = item('https://b.com/');

@@ -4,6 +4,7 @@
  * command acts on what is published now, not on what the panel last showed.
  */
 
+import { isEmptyLayout } from '../../shared/layout';
 import type { SyncMessage } from '../../shared/protocol';
 import { layoutFromSaved, type SyncDoc } from '../../shared/sync';
 import { readSync } from '../../shared/sync-store';
@@ -28,6 +29,7 @@ export interface SyncCommandDeps {
 }
 
 const GONE = 'That device no longer shares it';
+const INCOGNITO = "Workspaces can't be added to an incognito window";
 
 async function docOf(deps: SyncCommandDeps, deviceId: string): Promise<SyncDoc | null> {
   const me = await deps.publisher.device();
@@ -48,6 +50,7 @@ export async function runSyncCommand(
       );
       if (!ws) return GONE;
       await deps.pins.loaded;
+      if (msg.action === 'apply' && deps.pins.isIncognito(msg.windowId)) return INCOGNITO;
       const ordinary = ws.window.tabs.filter((t) => !t.pinned);
       const snapshot = {
         id: ws.id,
@@ -65,30 +68,40 @@ export async function runSyncCommand(
             deps.pins,
           );
       };
-      const setupId = await deps.pins.importSetup(layoutFromSaved(ws.window, ws.name));
-      if (!setupId) return `“${ws.name}” has nothing that can be opened here`;
+      const layout = layoutFromSaved(ws.window, ws.name);
+      // Open and Apply hand the layout straight to the window: going through the saved
+      // setups would evict the oldest one at the setup limit.
+      const pinned = !isEmptyLayout(layout);
+      const nothing = `“${ws.name}” has nothing that can be opened here`;
+      if (!pinned && !ordinary.length) return nothing;
       if (msg.action === 'keep') {
-        if (ordinary.length) await deps.keepSession(snapshot);
-        return `Kept “${ws.name}” in Window setups${ordinary.length ? ' and Saved sessions' : ''}`;
+        const setupId = pinned ? await deps.pins.importSetup(layout) : null;
+        if (!setupId && !ordinary.length) return nothing;
+        const savedIn = setupId ? ['Window setups'] : [];
+        if (ordinary.length) {
+          await deps.keepSession(snapshot);
+          savedIn.push('Saved sessions');
+        }
+        return `Kept “${ws.name}” in ${savedIn.join(' and ')}`;
       }
       if (msg.action === 'open') {
         const win = await deps.createWindow();
         if (win.id !== undefined) {
-          await deps.pins.bindSetup(setupId, win.id);
+          if (pinned) await deps.pins.openImported(layout, win.id);
           await restoreOrdinary(win.id);
         }
         return null;
       }
-      const refused = await deps.pins.applySetup(setupId, msg.windowId);
-      if (refused === null) {
-        await restoreOrdinary(msg.windowId);
-        return `Added “${ws.name}” to this window`;
+      if (pinned) {
+        const refused = await deps.pins.applyImported(layout, msg.windowId);
+        if (refused) {
+          return refused === 'full'
+            ? 'This window has no room for all of those pinned tabs'
+            : INCOGNITO;
+        }
       }
-      // Not applied: don't leave the copy behind as a setup the user didn't ask for.
-      await deps.pins.deleteSetup(setupId);
-      return refused === 'full'
-        ? 'This window has no room for all of those pinned tabs'
-        : "Workspaces can't be added to an incognito window";
+      await restoreOrdinary(msg.windowId);
+      return `Added “${ws.name}” to this window`;
     }
     case 'syncSession': {
       const session = (await docOf(deps, msg.deviceId))?.sessions.find(

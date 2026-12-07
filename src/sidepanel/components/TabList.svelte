@@ -48,6 +48,7 @@ import {
   planDropMulti,
   planPinDrop,
 } from '../model/drop-plan';
+import { createFocusReveal } from '../model/focus-reveal';
 import { nodeName, planKeyMove } from '../model/key-move';
 import {
   dividerMenu,
@@ -1057,35 +1058,12 @@ function onMouseDown(e: MouseEvent): void {
 }
 let mouseFocus = false;
 
-// When the panel gets focus back, the browser fires `focus` on the window and then on the tree,
-// which kept focus, in the same task. A click from the page is followed by its pointer events,
-// and revealing the focused row first would scroll the list under the pointer, so the click
-// lands on a row far from the one the user scrolled to. Tabbing in from outside is the same two
-// events with no press after them, so that reveal waits a moment; a press or a blur cancels it.
-const REFOCUS_REVEAL_MS = 100;
-let refocusing = false;
-let refocusReveal: ReturnType<typeof setTimeout> | undefined;
-function cancelRefocusReveal(): void {
-  clearTimeout(refocusReveal);
-  refocusReveal = undefined;
-}
-function onWindowFocus(): void {
-  refocusing = true;
-  setTimeout(() => (refocusing = false), 0);
-}
+// Reveals the focused row when the tree gets focus, but not during a press (see focus-reveal).
+const focusReveal = createFocusReveal(() => list?.reveal(focusedIndex));
 function onTreeFocus(): void {
-  if (mouseFocus) return;
-  if (!refocusing) {
-    list?.reveal(focusedIndex);
-    return;
-  }
-  cancelRefocusReveal();
-  refocusReveal = setTimeout(() => {
-    refocusReveal = undefined;
-    list?.reveal(focusedIndex);
-  }, REFOCUS_REVEAL_MS);
+  if (!mouseFocus) focusReveal.treeFocus();
 }
-$effect(() => cancelRefocusReveal);
+$effect(() => focusReveal.dispose);
 
 // --- Keyboard --------------------------------------------------------------------------
 
@@ -1486,7 +1464,12 @@ $effect(() => {
 });
 </script>
 
-<svelte:window onfocus={onWindowFocus} onpointerdowncapture={cancelRefocusReveal} />
+<svelte:window
+  onfocus={focusReveal.windowFocus}
+  onpointerdowncapture={focusReveal.pointerDown}
+  onpointerupcapture={focusReveal.pointerUp}
+  onpointercancelcapture={focusReveal.pointerCancel}
+/>
 
 {#if tidyOpen}
   <TidyUp tabs={tidyTabs} {send} onclose={() => (tidyOpen = false)} />
@@ -1577,7 +1560,7 @@ $effect(() => {
           aria-activedescendant={focusedRow ? `vc-row-${focusedRow.key}` : undefined}
           {onkeydown}
           onfocus={onTreeFocus}
-          onblur={cancelRefocusReveal}
+          onblur={focusReveal.treeBlur}
           onpointerdown={onPointerDown}
           onmousedown={onMouseDown}
         >

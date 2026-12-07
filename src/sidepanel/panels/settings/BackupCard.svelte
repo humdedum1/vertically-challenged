@@ -1,10 +1,11 @@
 <script lang="ts">
 import { browser } from 'wxt/browser';
-import { CONFIG_KEY, parseConfig } from '../../../background/backup/scheduler';
+import { type BackupConfig, CONFIG_KEY, parseConfig } from '../../../background/backup/scheduler';
 import type { RestoredFull } from '../../../backup/snapshot';
 import { buildUndo, type RestoreUndo, UNDO_KEY } from '../../../backup/undo';
 import { DEFAULT_SETTINGS } from '../../../settings/schema';
 import { MAX_IMPORT_BYTES, parseBackup, type RestoredBackup } from '../../../themes/transfer';
+import { FRAMED, FRAMED_NOTE } from '../../api';
 import Button from '../../components/controls/Button.svelte';
 import Field from '../../components/controls/Field.svelte';
 import TextInput from '../../components/controls/TextInput.svelte';
@@ -38,11 +39,22 @@ const summary = $derived(
 );
 let passphrase = $state('');
 // The same passphrase serves manual and automatic backups; prefill what this device saved.
+// `saved` is kept in memory so a restore click can ask for access before anything asynchronous.
+let saved = $state.raw<BackupConfig>();
 $effect(() => {
   void browser.storage.local.get(CONFIG_KEY).then((s) => {
-    const saved = parseConfig(s[CONFIG_KEY]).passphrase;
-    if (saved && !passphrase) passphrase = saved;
+    saved ??= parseConfig(s[CONFIG_KEY]);
+    if (saved.passphrase && !passphrase) passphrase = saved.passphrase;
   });
+  const on = (c: Record<string, { newValue?: unknown }>, area: string) => {
+    const change = area === 'local' ? c[CONFIG_KEY] : undefined;
+    if (!change) return;
+    saved = parseConfig(change.newValue);
+    remoteNames = null; // These names belong to the destination they were listed from.
+    s3ListError = '';
+  };
+  browser.storage.onChanged.addListener(on);
+  return () => browser.storage.onChanged.removeListener(on);
 });
 // The worker receives restored layouts and sessions through structured-clone messages.
 let fullPending = $state.raw<RestoredFull | null>(null);
@@ -80,28 +92,49 @@ async function openFull(file: File): Promise<void> {
 }
 
 let remoteNames = $state<string[] | null>(null);
+let remoteShown = $state(10);
+/** Why `remoteNames` may be incomplete, shown beside the picker so it is seen. */
+let remoteNotes = $state<string[]>([]);
 let remoteBusy = $state(false);
+let s3ListError = $state('');
+// OxiCloud reads need its origin grant, which the framed popup can't check.
+const remoteFramed = $derived(FRAMED && saved?.target === 'oxicloud');
 
 async function showRemote(): Promise<void> {
+  const cfg = saved;
+  if (!cfg) return;
   clear();
   remoteBusy = true;
   try {
-    remoteNames = await listRemoteBackups();
-    if (!remoteNames.length) status = 'No backups found on the server yet.';
+    const notes: string[] = [];
+    const names = await listRemoteBackups(
+      cfg,
+      () => cfg === saved,
+      (w) => notes.push(w),
+    );
+    if (cfg !== saved) throw new Error('The backup settings changed; list the backups again');
+    remoteShown = 10;
+    remoteNames = names;
+    remoteNotes = notes;
   } catch (err) {
     remoteNames = null;
-    error = err instanceof Error ? err.message : 'Couldn’t reach the server';
+    const message = err instanceof Error ? err.message : 'Couldn’t reach the server';
+    if (cfg.target === 's3') s3ListError = message;
+    else error = message;
   } finally {
     remoteBusy = false;
   }
 }
 
 async function openRemote(name: string): Promise<void> {
+  const cfg = saved;
+  if (!cfg) return;
   clear();
   fullPending = null;
   remoteBusy = true;
   try {
-    const r = await openRemoteBackup(name, passphrase);
+    const r = await openRemoteBackup(cfg, name, passphrase, () => cfg === saved);
+    if (cfg !== saved) throw new Error('The backup settings changed; list the backups again');
     if (!r.ok) {
       error = r.needsPassphrase
         ? 'This backup is encrypted: enter its passphrase above, then pick it again.'
@@ -188,6 +221,7 @@ let fileInput: HTMLInputElement | undefined = $state();
 function clear(): void {
   status = '';
   error = '';
+  s3ListError = '';
   warnings = [];
 }
 
@@ -300,14 +334,30 @@ function reset(): void {
         />
       </div>
       <div class="row">
-        <Button disabled={remoteBusy || applying} onclick={showRemote}>{remoteBusy ? 'Contacting server…' : 'Restore from server…'}</Button>
+        <Button disabled={!saved || remoteFramed || remoteBusy || applying} onclick={showRemote}>{remoteBusy ? 'Contacting server…' : 'Restore from server…'}</Button>
       </div>
-      {#if remoteNames?.length}
-        <ul class="remote" aria-label="Backups on the server">
-          {#each remoteNames.slice(0, 10) as n (n)}
-            <li><span>{n}</span><Button disabled={remoteBusy || applying} onclick={() => openRemote(n)}>Restore</Button></li>
-          {/each}
-        </ul>
+      {#if remoteFramed}<p class="hint">{FRAMED_NOTE}</p>{/if}
+      {#if s3ListError}<p class="error" role="alert">{s3ListError}</p>{/if}
+      {#if remoteNames}
+        {#if remoteNotes.length > 0}
+          <ul class="notes" aria-label="Server listing notes">
+            {#each remoteNotes as w (w)}<li>{w}</li>{/each}
+          </ul>
+        {/if}
+        {#if remoteNames.length}
+          <ul class="remote" aria-label="Backups on the server">
+            {#each remoteNames.slice(0, remoteShown) as n (n)}
+              <li><span>{n}</span><Button disabled={remoteBusy || applying} onclick={() => openRemote(n)}>Restore</Button></li>
+            {/each}
+          </ul>
+          {#if remoteNames.length > remoteShown}
+            <Button disabled={remoteBusy || applying} onclick={() => (remoteShown += 10)}>Show more backups</Button>
+          {/if}
+        {:else}
+          <p class="hint" role="status">
+            {remoteNotes.length ? 'No backups found in the part of the list the server returned.' : 'No backups found on the server yet.'}
+          </p>
+        {/if}
       {/if}
       <details class="how">
         <summary>What a full backup contains</summary>

@@ -25,10 +25,10 @@ import {
   CONFIG_KEY as BACKUP_CONFIG_KEY,
   STATUS_KEY as BACKUP_STATUS_KEY,
   type BackupConfig,
-  type BackupStatus,
   backupHealth,
   intervalMinutes,
   parseConfig,
+  parseStatus,
   runBackup,
 } from './backup/scheduler';
 import { createBatcher } from './batcher';
@@ -544,8 +544,9 @@ export function startBackground(): void {
       console.debug('[vc] child tab placement failed', err),
     );
     // Browser-opened blank tabs (Ctrl+T, + button) are swapped for the configured new-tab URL.
+    // Not pinned ones: those are a pin reopening on its own new-tab home, and a swap unpins it.
     const id = tab.id;
-    if (id !== undefined && isNewTabUrl(tab.pendingUrl ?? tab.url))
+    if (id !== undefined && !tab.pinned && isNewTabUrl(tab.pendingUrl ?? tab.url))
       void settingsNow()
         .then(async ({ tabs }) => {
           if (!tabs.newTabUrl) return;
@@ -802,7 +803,6 @@ export function startBackground(): void {
       const d = (await browser.storage.local.get(DEVICE_KEY))[DEVICE_KEY] as
         | { id?: string; name?: string }
         | undefined;
-      // Readable name first, then the stable id that retention groups by.
       return [d?.name, d?.id].filter(Boolean).join('-');
     },
     collect: async () => {
@@ -826,7 +826,7 @@ export function startBackground(): void {
     const s = await browser.storage.local.get([BACKUP_CONFIG_KEY, BACKUP_STATUS_KEY]);
     const health = backupHealth(
       parseConfig(s[BACKUP_CONFIG_KEY]),
-      (s[BACKUP_STATUS_KEY] ?? {}) as BackupStatus,
+      parseStatus(s[BACKUP_STATUS_KEY]),
       Date.now(),
     );
     const warn = health === 'failed' || health === 'stale';
@@ -975,7 +975,8 @@ export function startBackground(): void {
       return true;
     }
     if (raw?.type === 'runBackup') {
-      void runBackup(backupDeps, true).then((s) => {
+      const clicked = raw.config === undefined ? undefined : parseConfig(raw.config);
+      void runBackup(backupDeps, true, clicked).then((s) => {
         respond(s);
         void refreshBackupBadge();
       });
@@ -1136,6 +1137,7 @@ export function startBackground(): void {
           msg.type === 'moveToNewWindow' ||
           msg.type === 'autoGroup' ||
           msg.type === 'setupOpen' ||
+          msg.type === 'folderNewTab' ||
           isSyncMessage(msg)
         ) {
           const text = `Couldn't complete that: ${err instanceof Error ? err.message : 'unknown error'}`;

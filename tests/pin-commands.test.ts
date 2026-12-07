@@ -230,6 +230,7 @@ function sim(opts: {
   const order = (w: number) => (tabs.get(w) ?? []).map((t) => t.id);
   return {
     pins,
+    pinDeps,
     deps,
     store,
     tabs,
@@ -337,6 +338,26 @@ describe('pinOpen', () => {
     expect(b.tabId).toBe(900);
     // Moved into place in Chrome: between a and c.
     expect(s.order(1)).toEqual([1, 900, 2, 3]);
+  });
+
+  it('reopens a dormant item on the native new-tab home without passing its URL to tabs.create', async () => {
+    const s = sim({
+      windows: { 1: [pinned(1, 1, 'https://a.com/'), tab(3, { active: true })] },
+      layouts: [
+        layout(1, {
+          essentials: [item(IT('a'), 'https://a.com/', 1), item(IT('n'), 'about:newtab')],
+        }),
+      ],
+      bindings: [{ windowId: 1, layoutId: ID(1) }],
+    });
+    await s.flush();
+    const create = s.pinDeps.tabsApi.create;
+    const spy = vi.fn(create);
+    s.pinDeps.tabsApi.create = spy;
+    await s.run({ type: 'pinOpen', windowId: 1, itemId: IT('n') });
+    await s.flush();
+    expect(spy.mock.calls[0]?.[0]).not.toHaveProperty('url');
+    expect(itemIn(s.pins.layoutOf(1), IT('n'))?.tabId).toBe(900);
   });
 
   it('keeps the new tab bound while the store has not seen it yet', async () => {
@@ -659,6 +680,80 @@ describe('folders', () => {
       ],
       bindings: [{ windowId: 1, layoutId: ID(1) }],
     });
+
+  it('folderNewTab opens a pinned new-tab page at the end of the folder', async () => {
+    const s = withFolder();
+    await s.flush();
+    await s.run({ type: 'folderNewTab', windowId: 1, folderId: FO('x') });
+    expect(s.creates()).toBe(1);
+    await s.flush();
+    await s.flush();
+    const f = findNode(s.pins.layoutOf(1), FO('x'))?.node;
+    const last = f?.kind === 'folder' ? (f.children.at(-1) as PinItem) : undefined;
+    expect(last).toMatchObject({ tabId: 900, homeUrl: 'chrome://newtab/' });
+    expect(flattenItems(s.pins.layoutOf(1))).toHaveLength(5);
+    // In Chrome's strip it sits after the folder's live tabs, before the next pin.
+    expect(s.order(1)).toEqual([1, 2, 900, 4, 3]);
+    expect(s.tabs.get(1)?.find((t) => t.id === 900)).toMatchObject({ pinned: true, active: true });
+    // The panel may show a folder of another window, so that window comes forward too.
+    expect(s.calls).toContain('windows.update 1 {"focused":true}');
+  });
+
+  it('folderNewTab opens the custom new-tab URL when one is set', async () => {
+    const s = withFolder();
+    s.deps.newTabUrl = async () => 'https://start.example/';
+    await s.flush();
+    await s.run({ type: 'folderNewTab', windowId: 1, folderId: FO('x') });
+    expect(s.calls).toContain('create https://start.example/');
+  });
+
+  it('folderDelete(keepTabs: false) also closes a folder tab whose creation was queued first', async () => {
+    const s = withFolder();
+    await s.flush();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const create = s.pinDeps.tabsApi.create;
+    s.pinDeps.tabsApi.create = async (p) => {
+      entered.resolve();
+      await release.promise;
+      return create(p);
+    };
+    const opening = runPinCommand(
+      { type: 'folderNewTab', windowId: 1, folderId: FO('x') },
+      s.pins,
+      s.deps,
+    );
+    await entered.promise;
+    const deleting = runPinCommand(
+      { type: 'folderDelete', windowId: 1, folderId: FO('x'), keepTabs: false },
+      s.pins,
+      s.deps,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    release.resolve();
+    await Promise.all([opening, deleting]);
+    await s.flush();
+    await s.flush();
+    expect(findNode(s.pins.layoutOf(1), FO('x'))).toBeNull();
+    // The new tab was in the folder when the delete ran, so it closes with the rest.
+    expect(s.calls).toContain('remove 1,2,900');
+    expect(s.order(1)).toEqual([4, 3]);
+  });
+
+  it('folderNewTab rejects when the browser refuses the tab, and a later command still works', async () => {
+    const s = withFolder();
+    await s.flush();
+    const create = s.pinDeps.tabsApi.create;
+    s.pinDeps.tabsApi.create = vi.fn(create).mockRejectedValueOnce(new Error('Illegal URL'));
+    const msg = { type: 'folderNewTab', windowId: 1, folderId: FO('x') } as const;
+    await expect(runPinCommand(msg, s.pins, s.deps)).rejects.toThrow('Illegal URL');
+    expect(flattenItems(s.pins.layoutOf(1))).toHaveLength(4);
+    expect(s.calls).not.toContain('windows.update 1 {"focused":true}');
+    await s.run(msg);
+    await s.flush();
+    expect(s.creates()).toBe(1);
+    expect(flattenItems(s.pins.layoutOf(1))).toHaveLength(5);
+  });
 
   it('folderDelete(keepTabs: false) closes the live tabs and removes every item', async () => {
     const s = withFolder();

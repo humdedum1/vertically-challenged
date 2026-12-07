@@ -19,6 +19,8 @@ import {
   MAX_ITEMS,
   MAX_SETUPS,
   type PinItem,
+  parseLayoutStore,
+  RECOVERY_KEY,
   type WindowLayout,
 } from '../src/shared/layout';
 import type { WorkerMessage } from '../src/shared/protocol';
@@ -376,6 +378,29 @@ describe('synced workspace commands', () => {
     },
   );
 
+  it('keep at the setup limit says Window setups is full and keeps every saved setup', async () => {
+    const saved = Array.from({ length: MAX_SETUPS }, (_, i) =>
+      layout(i + 1, [item(`s${i}`, `https://saved${i}.test/`)], { lastUsed: i + 1 }),
+    );
+    const t = await synced(
+      {
+        ...plain,
+        tabs: [{ url: 'https://pinned.test/', title: 'Pinned', pinned: true, group: null }],
+        layout: { essentials: [0], pinned: [] },
+      },
+      2,
+      { [LAYOUTS_KEY]: stored(saved) },
+    );
+    await t.pins.loaded;
+    const before = t.pins.setups().map((s) => s.id);
+    expect(await t.act('keep')).toBe(
+      'Window setups is full. Delete a saved setup before keeping “Display name”.',
+    );
+    await settle();
+    expect(t.pins.setups().map((s) => s.id)).toEqual(before);
+    expect(t.keepSession).not.toHaveBeenCalled();
+  });
+
   it('refuses an empty workspace or one with no importable pins and no ordinary tabs', async () => {
     const empty = await synced({ ...plain, tabs: [] });
     const noImportablePins = await synced({
@@ -396,6 +421,8 @@ describe('synced workspace commands', () => {
     }
   });
 });
+
+const disk = (t: ReturnType<typeof setup>) => t.local.data.get(LAYOUTS_KEY) as LayoutStore;
 
 describe('PinManager loading', () => {
   it('syncs ordinary tabs in windows without pins and excludes incognito and extension pages', async () => {
@@ -650,35 +677,210 @@ describe('PinManager window close', () => {
     expect(t.sent.some(({ msg }) => msg.type === 'setups')).toBe(true);
   });
 
-  it('evicts the least recently used setup past the cap and says so', async () => {
-    const setups = Array.from({ length: MAX_SETUPS }, (_, k) =>
-      layout(k + 1, [item(`i${k}`, `https://s${k}.com/`)], { name: `Setup ${k + 1}` }),
-    );
-    const mine = layout(100, [item('mine', 'https://a.com/', 10)], { lastUsed: 1e12 });
-    const t = setup({
-      windows: { 1: [pinned(10, 1, 'https://a.com/')], 2: [tab(20, { windowId: 2 })] },
-      focused: 2,
-      local: { [LAYOUTS_KEY]: stored([...setups, mine], [{ windowId: 1, layoutId: ID(100) }]) },
-      session: { [ALIVE_KEY]: true },
+  describe('Recovery list', () => {
+    const recovery = (t: ReturnType<typeof setup>) => t.local.data.get(RECOVERY_KEY) as LayoutStore;
+    const full = () =>
+      Array.from({ length: MAX_SETUPS }, (_, k) =>
+        layout(k + 1, [item(`i${k}`, `https://s${k}.com/`)], { name: `Setup ${k + 1}` }),
+      );
+    const atCap = (extra: Record<string, unknown> = {}) => {
+      const mine = layout(100, [item('mine', 'https://a.com/', 10)], { lastUsed: 1e12 });
+      return setup({
+        windows: { 1: [pinned(10, 1, 'https://a.com/')], 2: [tab(20, { windowId: 2 })] },
+        focused: 2,
+        local: {
+          [LAYOUTS_KEY]: stored([...full(), mine], [{ windowId: 1, layoutId: ID(100) }]),
+          ...extra,
+        },
+        session: { [ALIVE_KEY]: true },
+      });
+    };
+
+    it('moves the oldest setup to Recovery instead of deleting it when a window closes at the cap', async () => {
+      const t = atCap();
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      pins.onWindowRemoved(1);
+      await settle();
+
+      const listed = pins.setups();
+      expect(listed.filter((s) => !s.recovered).map((s) => s.id)).toHaveLength(MAX_SETUPS);
+      expect(listed.filter((s) => !s.recovered).map((s) => s.id)).toContain(ID(100));
+      expect(listed.filter((s) => s.recovered)).toEqual([
+        expect.objectContaining({ id: ID(1), name: 'Setup 1', recovered: true }),
+      ]);
+      expect(t.notices).toEqual([]);
+      expect(disk(t).layouts.map((l) => l.id)).not.toContain(ID(1));
+      expect(recovery(t)).toEqual({
+        v: 1,
+        layouts: [expect.objectContaining({ id: ID(1) })],
+        bindings: [],
+      });
+      // Both keys change in one write, so no crash in between loses the moved setup.
+      expect(t.local.sets.at(-1)).toHaveProperty(RECOVERY_KEY);
+      expect(t.local.sets.at(-1)).toHaveProperty(LAYOUTS_KEY);
     });
-    const pins = new PinManager(t.deps);
-    await pins.loaded;
-    await settle();
-    expect(pins.setups()).toHaveLength(MAX_SETUPS);
 
-    pins.onWindowRemoved(1);
-    await settle();
+    it('writes a layouts store the released v1 parser reads back in full', async () => {
+      const t = atCap();
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      await pins.mutate(2, (l) => ({ ...l, name: 'Open window' }));
+      pins.onWindowRemoved(1);
+      await settle();
 
-    const ids = pins.setups().map((s) => s.id);
-    expect(ids).toHaveLength(MAX_SETUPS);
-    expect(ids).toContain(ID(100));
-    expect(ids).not.toContain(ID(1));
-    expect(t.notices).toEqual([{ windowId: 2, text: 'Removed the oldest saved setup “Setup 1”' }]);
+      const written = disk(t);
+      expect(written.v).toBe(1);
+      const old = releasedParseLayoutStore(written);
+      expect(old.layouts.map((l) => l.id).sort()).toEqual(written.layouts.map((l) => l.id).sort());
+      expect(old.bindings).toEqual(written.bindings);
+      expect(old.bindings).toEqual([{ windowId: 2, layoutId: pins.layoutOf(2).id }]);
+      // Recovery is the only place the 51st setup lives, and an old build never reads it.
+      const everything = [...written.layouts, ...recovery(t).layouts].map((l) => l.id);
+      for (let k = 1; k <= MAX_SETUPS; k++) expect(everything).toContain(ID(k));
+      expect(everything).toContain(ID(100));
+    });
+
+    it('keeps every layout a stored list holds past the cap, and Recovery across restarts', async () => {
+      const extra = layout(101, [item('x', 'https://x.com/')], { lastUsed: 0 });
+      const kept = layout(102, [item('y', 'https://y.com/')], { lastUsed: 1e12 });
+      const t = setup({
+        windows: { 1: [tab(20, { windowId: 1 })] },
+        local: {
+          [LAYOUTS_KEY]: stored([...full(), extra]),
+          [RECOVERY_KEY]: stored([kept]),
+        },
+        session: { [ALIVE_KEY]: true },
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      const listed = pins.setups();
+      expect(listed).toHaveLength(MAX_SETUPS + 2);
+      // The most recently used 50 are ordinary; the rest wait in Recovery.
+      expect(listed.filter((s) => s.recovered).map((s) => s.id)).toEqual([ID(1), ID(101)]);
+      expect(listed.filter((s) => !s.recovered).map((s) => s.id)).toContain(ID(102));
+    });
+
+    it('returns a recovered setup to the ordinary list once a slot frees up', async () => {
+      const t = atCap();
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      pins.onWindowRemoved(1);
+      await settle();
+      await pins.deleteSetup(ID(50));
+      await settle();
+      expect(pins.setups().some((s) => s.recovered)).toBe(false);
+      expect(pins.setups().map((s) => s.id)).toContain(ID(1));
+      expect(recovery(t).layouts).toEqual([]);
+      expect(disk(t).layouts.map((l) => l.id)).toContain(ID(1));
+    });
+
+    it('opens a recovered setup like any setup', async () => {
+      const t = atCap();
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      pins.onWindowRemoved(1);
+      await settle();
+      await pins.bindSetup(ID(1), 2);
+      await settle();
+      expect(pins.layoutOf(2).id).toBe(ID(1));
+      expect(pins.setups().some((s) => s.recovered)).toBe(false);
+    });
+
+    it('keeps Recovery out of sync and backups', async () => {
+      const t = atCap();
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      pins.onWindowRemoved(1);
+      await settle();
+      expect(pins.syncWorkspaces().map((w) => w.id)).not.toContain(ID(1));
+      expect((await pins.backupLayouts()).map((l) => l.id)).not.toContain(ID(1));
+    });
+
+    it('never lets an incognito layout into Recovery', async () => {
+      const priv = layout(200, [item('p', 'https://p.com/')], { incognito: true });
+      const t = setup({
+        windows: { 1: [tab(20, { windowId: 1 })] },
+        local: { [LAYOUTS_KEY]: stored(full()), [RECOVERY_KEY]: stored([priv]) },
+        session: { [ALIVE_KEY]: true },
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      await pins.mutate(1, (l) => ({ ...l, name: 'Edit' }));
+      await settle();
+      expect(pins.setups().map((s) => s.id)).not.toContain(ID(200));
+      expect(JSON.stringify(recovery(t))).not.toContain('p.com');
+    });
+
+    it('does not write Recovery when it could not be read', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const t = atCap({ [RECOVERY_KEY]: stored([layout(300, [item('r', 'https://r.com/')])]) });
+      const get = t.local.get.bind(t.local);
+      vi.spyOn(t.local, 'get').mockImplementation(async (key: string) => {
+        if (key === RECOVERY_KEY) throw new Error('read failed');
+        return get(key);
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await pins.mutate(2, (l) => ({ ...l, name: 'Edit' }));
+      await settle();
+      expect(t.local.sets).toEqual([]);
+    });
   });
 });
 
+/**
+ * parseLayoutStore as released in v2.0.0, kept to prove a downgrade still reads what this
+ * build writes. Per-layout validation is unchanged, so it is borrowed from today's parser.
+ */
+function releasedParseLayoutStore(raw: unknown): LayoutStore {
+  const isObj = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null;
+  if (!isObj(raw) || raw.v !== 1 || !Array.isArray(raw.layouts)) {
+    return { v: 1, layouts: [], bindings: [] };
+  }
+  const parsed: WindowLayout[] = [];
+  const seen = new Set<string>();
+  for (const r of raw.layouts) {
+    if (!isObj(r)) continue;
+    const l = parseLayoutStore({ v: 1, layouts: [r], bindings: [] }).layouts[0];
+    if (!l || seen.has(l.id)) continue;
+    seen.add(l.id);
+    parsed.push(l);
+  }
+  const known = new Set(parsed.map((l) => l.id));
+  const bindings: LayoutStore['bindings'] = [];
+  const bound = new Set<string>();
+  for (const b of Array.isArray(raw.bindings) ? raw.bindings : []) {
+    if (!isObj(b)) continue;
+    const { windowId, layoutId } = b;
+    if (typeof windowId !== 'number' || !Number.isInteger(windowId)) continue;
+    if (typeof layoutId !== 'string' || !known.has(layoutId)) continue;
+    if (bound.has(layoutId) || bindings.some((x) => x.windowId === windowId)) continue;
+    bindings.push({ windowId, layoutId });
+    bound.add(layoutId);
+  }
+  const unbound = parsed
+    .filter((l) => !bound.has(l.id))
+    .sort((a, b) => b.lastUsed - a.lastUsed)
+    .slice(0, MAX_SETUPS);
+  const keep = new Set([...bound, ...unbound.map((l) => l.id)]);
+  const layouts = parsed
+    .filter((l) => keep.has(l.id))
+    .map((l) => ({
+      ...l,
+      collapsed: [...new Set(l.collapsed)].filter((id) => id !== l.id && keep.has(id)),
+    }));
+  return { v: 1, layouts, bindings };
+}
+
 describe('PinManager persistence', () => {
-  const disk = (t: ReturnType<typeof setup>) => t.local.data.get(LAYOUTS_KEY) as LayoutStore;
   const session = (t: ReturnType<typeof setup>) =>
     t.session.data.get(INCOGNITO_LAYOUTS_KEY) as LayoutStore;
 
@@ -2901,13 +3103,22 @@ describe('PinManager at capacity while a window is unsettled (#61)', () => {
     await settle();
 
     expect(probed).toEqual([7]);
-    const ids = pins.setups().map((s) => s.id);
+    const ids = pins
+      .setups()
+      .filter((s) => !s.recovered)
+      .map((s) => s.id);
     expect(ids).toHaveLength(MAX_SETUPS);
     const persisted = t.local.data.get(LAYOUTS_KEY) as LayoutStore | undefined;
     if (gone) {
-      // A confirmed close is an ordinary close: least recently used eviction applies.
+      // A confirmed close is an ordinary close: the least recently used moves to Recovery.
       expect(ids).toContain(ID(100));
       expect(ids).not.toContain(ID(1));
+      expect(
+        pins
+          .setups()
+          .filter((s) => s.recovered)
+          .map((s) => s.id),
+      ).toEqual([ID(1)]);
     } else {
       expect(ids).not.toContain(ID(100));
       expect(ids).toContain(ID(1));
@@ -2955,16 +3166,18 @@ describe('PinManager at capacity while a window is unsettled (#61)', () => {
     expect(t.notices).toEqual([]);
   });
 
-  it('applies the cap once late matching ends with the layout still unclaimed', async () => {
+  it('keeps the layout late matching left unclaimed, moving the oldest to Recovery', async () => {
     const { pins, advance } = await coldStart();
     expect(pins.setups()).toHaveLength(MAX_SETUPS + 1);
 
     advance(61_000);
     await vi.advanceTimersByTimeAsync(61_000);
-    const ids = pins.setups().map((s) => s.id);
-    expect(ids).toHaveLength(MAX_SETUPS);
-    expect(ids).toContain(ID(100));
-    expect(ids).not.toContain(ID(1));
+    const setups = pins.setups();
+    expect(setups).toHaveLength(MAX_SETUPS + 1);
+    const ordinary = setups.filter((s) => !s.recovered).map((s) => s.id);
+    expect(ordinary).toHaveLength(MAX_SETUPS);
+    expect(ordinary).toContain(ID(100));
+    expect(setups.filter((s) => s.recovered).map((s) => s.id)).toEqual([ID(1)]);
   });
 });
 

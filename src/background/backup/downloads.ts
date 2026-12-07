@@ -12,9 +12,10 @@ function base64(bytes: Uint8Array): string {
 
 /** Saves into the browser's Downloads folder (optional `downloads` permission). No pruning. */
 export const downloadsTarget = (): BackupTarget => ({
-  async put(name, bytes) {
+  async put(name, bytes, signal) {
     if (!(await browser.permissions.contains({ permissions: ['downloads'] })))
       throw new Error('Downloads permission was not granted');
+    signal?.throwIfAborted();
     await browser.downloads.download({
       url: `data:application/octet-stream;base64,${base64(bytes)}`,
       filename: `${FOLDER}/${name}`,

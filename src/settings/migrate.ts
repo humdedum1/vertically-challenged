@@ -1,6 +1,7 @@
 import { normalizeCombo } from '../lib/keymap';
 import { isNewTabUrl } from '../shared/browser-urls';
 import { normalizeHostPattern } from '../shared/host-pattern';
+import { isLayoutUrl } from '../shared/layout';
 import { isRestorableUrl } from '../shared/sessions';
 import {
   AGE_DAYS,
@@ -169,6 +170,8 @@ export function normalizeNewTabUrl(value: string): string | null {
   if (!url) return '';
   // A new-tab page here would make the new-tab redirect re-trigger itself forever.
   if (url.length > 2048 || !isRestorableUrl(url) || isNewTabUrl(url)) return null;
+  // "New tab in folder" stores this URL in a pinned layout, which drops what it can't keep.
+  if (!isLayoutUrl(url)) return null;
   try {
     return new URL(url).href;
   } catch {

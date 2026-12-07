@@ -1193,6 +1193,8 @@ describe('PinManager window close', () => {
       const source = t.entries[0]?.window;
       if (!source) throw new Error('Missing source window session');
       const changed = 'https://changed.test/';
+      // The listed arm replaces the array, so the restore result keeps the original.
+      const original = source.tabs;
       if (stage === 'listed')
         source.tabs = source.tabs.map((tab, i) => (i === 1 ? { ...tab, url: changed } : tab));
       await pins.restoreRecentlyClosed('closed-a', async () => ({
@@ -1200,7 +1202,7 @@ describe('PinManager window close', () => {
         window: {
           ...source,
           id: 4,
-          tabs: source.tabs.map((tab, i) => ({
+          tabs: original.map((tab, i) => ({
             ...tab,
             id: i + 40,
             windowId: 4,
@@ -1212,6 +1214,29 @@ describe('PinManager window close', () => {
       expect(pins.setups().map((s) => s.id)).toContain(t.a.id);
     },
   );
+
+  it('keeps restored bindings until the store has seen the tabs', async () => {
+    const t = closedWindows();
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    t.close(pins, 1);
+    await settle();
+    const source = t.entries[0]?.window;
+    if (!source) throw new Error('Missing source window session');
+    const tabs = source.tabs.map((tab, i) => ({ ...tab, id: i + 40, windowId: 4 }));
+    await pins.restoreRecentlyClosed('closed-a', async () => {
+      t.setWindows([...t.deps.windows(), t.normal(4)]);
+      return { lastModified: 100, window: { ...source, id: 4, tabs } };
+    });
+    // A flush can run before the store has the restored pins.
+    await pins.afterFlush([4]);
+    await settle();
+    t.resync(4, tabs);
+    await pins.afterFlush([4]);
+    await settle();
+    expect(flattenItems(pins.layoutOf(4)).map((i) => [i.id, i.tabId])).toEqual([['ia', 40]]);
+  });
 
   it('never lets an existing window pin consume a recently closed setup', async () => {
     const t = closedWindows();
@@ -1480,6 +1505,25 @@ describe('PinManager window close', () => {
     await t.reopen(pins, 'closed-a', 4);
     expect(pins.layoutOf(4).id).toBe(t.a.id);
     expect(pins.layoutOf(4).essentials.map((item) => [item.id, item.tabId])).toEqual([['ia', 40]]);
+  });
+
+  it('keeps the binding when the close arrives while the window is being checked', async () => {
+    const t = closedWindows();
+    const before = new PinManager(t.deps);
+    await before.loaded;
+    await settle();
+
+    t.setWindows([t.normal(2), t.normal(3)]);
+    let pins: PinManager | undefined;
+    t.deps.windowGone = async () => {
+      if (pins) t.close(pins, 1);
+      return true;
+    };
+    pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+
+    expect(closeEvidence(t).candidates.map((c) => c.sessionId)).toEqual(['closed-a']);
   });
 
   it('evicts the least recently used setup past the cap and says so', async () => {

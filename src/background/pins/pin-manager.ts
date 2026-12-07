@@ -1583,6 +1583,8 @@ export class PinManager {
       }
       const [layoutId, { windowId: source }] = candidate;
       if (this.bindReopened(w.id, source, layoutId, w.tabs, bind)) {
+        // The store may not have these tabs yet; a pass until then must keep the binding.
+        for (const tabId of bind.values()) this.expect(tabId, w.id);
         this.publish(new Set([w.id]));
         this.publishSetups();
       }

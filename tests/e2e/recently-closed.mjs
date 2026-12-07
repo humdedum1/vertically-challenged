@@ -42,9 +42,9 @@ function holdWindowKind() {
 
 const ext = extensionDir();
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'vc-recently-closed-'));
-const server = createServer((req, res) => {
+const server = createServer((_req, res) => {
   res.setHeader('content-type', 'text/html');
-  res.end(`<!doctype html><title>Restore fixture ${req.url}</title>`);
+  res.end('<!doctype html><title>Restore fixture</title>');
 });
 let run;
 let cdp;

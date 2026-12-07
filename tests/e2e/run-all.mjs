@@ -34,6 +34,8 @@ const SCRIPTS = [
   'incognito.mjs',
   'sync.mjs',
   'backup.mjs',
+  'backup-remote.mjs',
+  'backup-queued.mjs',
   'popup.mjs',
   'hostile-titles.mjs',
   'touch.mjs',

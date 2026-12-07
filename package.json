@@ -53,6 +53,7 @@
     "selenium-webdriver": "^4.53.0",
     "svelte": "^5.59.1",
     "svelte-check": "^4.7.8",
+    "saxes": "^6.0.0",
     "typescript": "~6.0.3",
     "vitest": "^5.1.1",
     "web-ext": "^10.8.0",

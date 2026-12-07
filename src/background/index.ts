@@ -258,6 +258,11 @@ export function startBackground(): void {
    * suspension in session storage. Waking up re-reads every window. Events that arrive before
    * this finishes accumulate in `pending` and are applied by the first flush.
    */
+  /**
+   * Windows the startup read found or held, with whether each is incognito. The window
+   * list is queried separately and can miss one, but restart matching must still see it.
+   */
+  const startupWindows = new Map<number, boolean>();
   const ready: Promise<void> = (async () => {
     await detachedReady;
     const [all, listed, prior] = await Promise.all([
@@ -301,6 +306,8 @@ export function startBackground(): void {
       byWindow.set(w, [...(byWindow.get(w) ?? []), ...tabs.filter((t) => !seen.has(t.id))]);
     }
     store.apply(new ChangeSet(), byWindow, groupsByWindow);
+    for (const [w, tabs] of byWindow) startupWindows.set(w, tabs[0]?.incognito ?? true);
+    for (const [w, incognito] of held) startupWindows.set(w, incognito);
     for (const [w, incognito] of held) {
       repair.hold(w, incognito);
       markResync(w);
@@ -716,7 +723,13 @@ export function startBackground(): void {
     ready: Promise.all([ready, windowsReady]).then(() => {}),
     tabsApi: browser.tabs,
     storage: { local: browser.storage.local, session: browser.storage.session },
-    windows: () => windowList,
+    windows: () => {
+      const listed = new Set(windowList.map((w) => w.id));
+      const unlisted = [...startupWindows]
+        .filter(([id]) => !listed.has(id))
+        .map(([id, incognito]) => ({ id, incognito, focused: false }));
+      return unlisted.length ? [...windowList, ...unlisted] : windowList;
+    },
     broadcast,
     notice: noticeTo,
     closingWindow: async (tabId, windowId) => {
@@ -738,7 +751,11 @@ export function startBackground(): void {
           err instanceof Error &&
           new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
       ),
-    storeComplete: (windowId) => !incompleteReads.has(windowId) && !repair.isHeld(windowId),
+    // A listed window whose tabs have not reached the store yet is unread, not empty.
+    storeComplete: (windowId) =>
+      store.order(windowId).length > 0 &&
+      !incompleteReads.has(windowId) &&
+      !repair.isHeld(windowId),
     requestResync: markResync,
     orderBeforeEvent,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
@@ -747,6 +764,7 @@ export function startBackground(): void {
   browser.windows.onRemoved.addListener((id) => {
     uncertainOrder.delete(id);
     incompleteReads.delete(id);
+    startupWindows.delete(id);
     repair.settle(id);
     pins.onWindowRemoved(id);
     display.windowRemoved(id);

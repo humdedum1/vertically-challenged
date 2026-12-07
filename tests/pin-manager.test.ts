@@ -3031,6 +3031,38 @@ describe('restart matching binds only a confirmed unique match (#110)', () => {
     await expectKept(t, pins, b);
   });
 
+  it('keeps a late window that gave up waiting as a rival for its copied pins', async () => {
+    const saved = work();
+    const t = setup({
+      windows: { 9: [tab(1, { windowId: 9 })] },
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+    });
+    let clock = 1_000_000;
+    t.deps.now = () => clock;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+
+    // Windows 7 and 8 come back late, both with copies of Work's pins.
+    t.setWindows([9, 7, 8].map((id) => ({ id, incognito: false, focused: false })));
+    t.resync(7, [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')]);
+    const copies = [pinned(20, 8, 'https://a.com/'), pinned(21, 8, 'https://b.com/')];
+    t.resync(8, copies);
+    await pins.afterFlush([7, 8]);
+    // Window 8 keeps changing past its maximum wait, so it is reconciled on its own.
+    for (let i = 0; i < 8; i++) {
+      clock += 1000;
+      t.resync(8, [...copies, tab(30 + i, { windowId: 8, url: `https://n${i}.test/` })]);
+      await pins.afterFlush([8]);
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    clock += 2000;
+    await settle();
+
+    expect(pins.layoutOf(8).id).not.toBe(saved.id);
+    await expectKept(t, pins, saved);
+  });
+
   it('still binds a unique match when the peer windows are readable', async () => {
     const saved = work();
     const t = setup({

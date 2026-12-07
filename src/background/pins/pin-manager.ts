@@ -280,6 +280,12 @@ export class PinManager {
   private readonly lateWaiting = new Map<number, { since: number; signature: string }>();
   /** Late windows already matched (or found unmatched); they are reconciled normally. */
   private readonly lateDone = new Set<number>();
+  /**
+   * Windows matching left unmatched during the grace period (at startup, or after waiting
+   * their maximum). They may have a layout of their own by now, but their evidence still
+   * competes: a later window must not win a layout they could equally own (#110).
+   */
+  private readonly contenders = new Set<number>();
   private lateTimer: ReturnType<typeof setTimeout> | null = null;
   /** The grace period changed and LATE_KEY needs writing. */
   private lateDirty = false;
@@ -637,6 +643,7 @@ export class PinManager {
       this.witnesses(),
     );
     for (const [windowId, m] of matches) this.bindMatch(windowId, m);
+    for (const w of open) if (!matches.has(w.id)) this.contenders.add(w.id);
     // Bound layouts were exempt from the stored cap; unmatched ones are setups now, but a
     // window still restoring may claim one, so the cap waits for late matching (#61).
     setTimeout(
@@ -915,12 +922,10 @@ export class PinManager {
     const own = new Set(windows.map((w) => w.windowId));
     const witnesses = this.witnesses([...ids, ...this.lateWaiting.keys()]);
     const rivals = witnesses.filter((w) => {
+      if (own.has(w.windowId) || this.restartMatched.has(w.windowId)) return false;
+      if (this.contenders.has(w.windowId)) return true;
       const l = this.boundLayout(w.windowId);
-      return (
-        !own.has(w.windowId) &&
-        (this.lateWaiting.has(w.windowId) || w.missing) &&
-        (!l || isEmptyLayout(l))
-      );
+      return (this.lateWaiting.has(w.windowId) || w.missing) && (!l || isEmptyLayout(l));
     });
     return matchLayouts(
       this.lateCandidateLayouts(),
@@ -936,6 +941,7 @@ export class PinManager {
     this.lateCandidates.clear();
     this.restartMatched.clear();
     this.lateDone.clear();
+    this.contenders.clear();
     this.evictSetups(null);
     // Windows still waiting stay queued: resolveLate reconciles them without matching.
     this.lateDirty = true;
@@ -946,7 +952,7 @@ export class PinManager {
   /** Picks up a grace period saved by the previous worker, if it hasn't ended. */
   private resumeLate(raw: unknown): void {
     if (typeof raw !== 'object' || raw === null) return;
-    const { until, candidates, matched } = raw as Record<string, unknown>;
+    const { until, candidates, matched, contenders } = raw as Record<string, unknown>;
     if (typeof until !== 'number' || until <= this.now()) return;
     this.lateUntil = until;
     if (Array.isArray(candidates)) {
@@ -956,6 +962,9 @@ export class PinManager {
     if (Array.isArray(matched)) {
       for (const w of matched)
         if (typeof w === 'number' && this.bindings.has(w)) this.restartMatched.add(w);
+    }
+    if (Array.isArray(contenders)) {
+      for (const w of contenders) if (typeof w === 'number') this.contenders.add(w);
     }
   }
 
@@ -2321,6 +2330,7 @@ export class PinManager {
         // Waited its maximum: matched on its own, now (and again on a later change if not).
         late = this.matchOneLate(windowId, tabs);
         if (late) this.lateDone.add(windowId);
+        else if (this.contenders.add(windowId)) this.lateDirty = true;
       }
       late = this.pairDormant(windowId, tabs) || late;
     }
@@ -2753,6 +2763,7 @@ export class PinManager {
           until: this.lateUntil,
           candidates: [...this.lateCandidates],
           matched: [...this.restartMatched],
+          contenders: [...this.contenders],
         }
       : null;
     this.lateDirty = false;

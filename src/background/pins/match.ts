@@ -1,6 +1,6 @@
 /**
- * Restart matching: after a Chrome restart every tab and window id changes, so saved
- * layouts are re-attached by pinned-tab URLs and saved URLs from named windows.
+ * Browser IDs are scoped to a session. Reattach saved layouts using pinned-tab URLs
+ * and saved URLs from named windows when continuity is unknown.
  * Pure; the worker applies the result.
  */
 import { flattenItems, MAX_ITEMS, type PinItem, type WindowLayout } from '../../shared/layout';
@@ -14,14 +14,6 @@ export interface PinnedTabLite {
 export interface Match {
   layoutId: string;
   bind: Map<string, number>;
-}
-
-export interface MatchWindow {
-  windowId: number;
-  incognito: boolean;
-  pinned: readonly PinnedTabLite[];
-  urls?: readonly string[];
-  held?: boolean;
 }
 
 /** Fragments change without the page changing, so they never count. Unparseable URLs stay raw. */
@@ -74,83 +66,255 @@ export function pair(
   return bind;
 }
 
-/**
- * Assigns layouts to windows one-to-one. A pair qualifies when at least half the
- * window's pinned tabs find an item, so one shared site does not claim a whole layout.
- * Saved URLs break pinned-match ties and recover named windows without pins when a
- * strict majority overlaps. Ambiguous named windows stay unmatched.
- */
+export interface MatchWindow {
+  windowId: number;
+  incognito: boolean;
+  pinned: readonly PinnedTabLite[];
+  /** An empty URL represents one observed tab whose URL is unresolved. */
+  urls?: readonly string[];
+  /** The window is known to exist, but its tabs could not be read. */
+  missing?: boolean;
+  /** A settling window can hold a rival even before it can commit. */
+  ready?: boolean;
+  /** A native replacement may still own any layout it plausibly matches. */
+  held?: boolean;
+}
+
+type Score = readonly [
+  tier: number,
+  primary: number,
+  secondary: number,
+  binds: number,
+  overlap: number,
+];
+
+interface Candidate {
+  window: MatchWindow;
+  match: Match;
+  known: Score;
+  possible: Score;
+}
+
+function compare(a: Score, b: Score): number {
+  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || a[4] - b[4];
+}
+
+const noMatch: Score = [0, 0, 0, 0, 0];
+
+function score(
+  pinned: boolean,
+  distinctive: number,
+  bound: number,
+  items: number,
+  fingerprint: boolean,
+  overlap: number,
+): Score {
+  if (pinned && distinctive) return [3, distinctive, bound / items, bound, overlap];
+  if (fingerprint) return [2, overlap, 0, 0, 0];
+  if (pinned) return [1, bound, overlap, 0, 0];
+  return noMatch;
+}
+
+function candidatesFor(
+  layouts: readonly WindowLayout[],
+  windows: readonly MatchWindow[],
+  witnesses: readonly MatchWindow[],
+): Candidate[] {
+  const flat = layouts.map((layout) => ({ layout, items: flattenItems(layout) }));
+  const candidates: Candidate[] = [];
+  for (const window of windows) {
+    const { pinned, missing } = window;
+    const knownPins = pinned.filter((t) => t.url);
+    const unknownPins = pinned.length - knownPins.length;
+    const sightings = new Map<string, number>();
+    const unresolvedWindows = new Set<number>();
+    let unresolvedPeerPins = 0;
+    let unknownPinSlots = 0;
+    for (const peer of witnesses) {
+      if (peer.incognito !== window.incognito) continue;
+      if (peer.missing) {
+        unknownPinSlots += MAX_ITEMS;
+        unresolvedWindows.add(peer.windowId);
+        if (peer.windowId !== window.windowId) unresolvedPeerPins += MAX_ITEMS;
+      }
+      const peerUrls = new Set<string>();
+      for (const tab of peer.pinned) {
+        if (tab.url) peerUrls.add(normalise(tab.url));
+        else {
+          unknownPinSlots++;
+          unresolvedWindows.add(peer.windowId);
+          if (peer.windowId !== window.windowId) unresolvedPeerPins++;
+        }
+      }
+      for (const url of peerUrls) sightings.set(url, (sightings.get(url) ?? 0) + 1);
+    }
+    const copied = (url: string) => (sightings.get(url) ?? 0) > 1;
+    const couldBeCopied = (url: string) => {
+      if (sightings.has(url)) {
+        return witnesses.some(
+          (peer) =>
+            peer.incognito === window.incognito &&
+            unresolvedWindows.has(peer.windowId) &&
+            !peer.pinned.some((tab) => tab.url && normalise(tab.url) === url),
+        );
+      }
+      return unresolvedWindows.size >= 2;
+    };
+    // Discount a copied pin on both sides, including in a window that shows it unpinned.
+    const urls = window.urls?.slice(0, MAX_ITEMS) ?? [];
+    const liveUrls = urls.filter(Boolean).map(normalise);
+    const live = new Set(liveUrls.filter((url) => !copied(url)));
+    const unknownUrls = urls.length - liveUrls.length;
+    const byId = new Map(knownPins.map((t) => [t.id, normalise(t.url)]));
+    const pinNeed = Math.max(1, Math.ceil(pinned.length / 2));
+    for (const { layout, items } of flat) {
+      if (layout.incognito !== window.incognito) continue;
+      const bind = pair(items, knownPins);
+      const savedUrls = layout.tabUrls?.map(normalise) ?? [];
+      const saved = new Set(savedUrls.filter((url) => !copied(url)));
+      const hits = [...live].filter((url) => saved.has(url));
+      const knownHits = hits.filter((url) => !couldBeCopied(url)).length;
+      const possibleHits = Math.min(saved.size, hits.length + unknownUrls);
+      const exact = new Map<string, number>();
+      for (const item of items) {
+        const id = bind.get(item.id);
+        const url = id === undefined ? undefined : byId.get(id);
+        if (
+          url !== undefined &&
+          !copied(url) &&
+          (normalise(item.homeUrl) === url || normalise(item.lastUrl) === url)
+        ) {
+          exact.set(url, (exact.get(url) ?? 0) + 1);
+        }
+      }
+      let distinctive = 0;
+      let certainDistinct = 0;
+      // A missing peer pin can make at most one distinct exact URL shared.
+      for (const [index, count] of [...exact.values()].sort((a, b) => b - a).entries()) {
+        distinctive += count;
+        if (index >= unresolvedPeerPins) certainDistinct += count;
+      }
+      const possibleDistinct = Math.min(items.length, distinctive + unknownPins);
+      const possibleBinds = Math.min(items.length, bind.size + unknownPins);
+      const minHits = savedUrls.some(copied) || liveUrls.some(copied) ? 2 : 1;
+      const minKnownHits =
+        minHits === 2 || savedUrls.some(couldBeCopied) || liveUrls.some(couldBeCopied) ? 2 : 1;
+      const maxSavedDiscount = [...saved].filter(
+        (url) => !live.has(url) && couldBeCopied(url),
+      ).length;
+      const maxLiveDiscount = [...live].filter(
+        (url) => !saved.has(url) && couldBeCopied(url),
+      ).length;
+      const knownFingerprint =
+        !!layout.name &&
+        knownHits >= minKnownHits &&
+        knownHits > Math.max(saved.size, live.size + unknownUrls) / 2;
+      const possibleFingerprint =
+        !!layout.name &&
+        possibleHits >= minHits &&
+        possibleHits >
+          Math.max(
+            saved.size - Math.min(unknownPinSlots, maxSavedDiscount),
+            live.size - Math.min(unknownPinSlots, maxLiveDiscount),
+            possibleHits,
+          ) /
+            2;
+      const known = missing
+        ? noMatch
+        : score(
+            bind.size >= pinNeed,
+            certainDistinct,
+            bind.size,
+            items.length,
+            knownFingerprint,
+            knownHits,
+          );
+      const possible = missing
+        ? score(
+            items.length > 0,
+            items.length,
+            items.length,
+            items.length,
+            !!layout.tabUrls?.length,
+            saved.size,
+          )
+        : score(
+            possibleBinds >= pinNeed,
+            possibleDistinct,
+            possibleBinds,
+            items.length,
+            possibleFingerprint,
+            possibleHits,
+          );
+      if (possible[0] > 0)
+        candidates.push({ window, match: { layoutId: layout.id, bind }, known, possible });
+    }
+  }
+  return candidates;
+}
+
+/** Commit only if the pair beats every possible rival at both endpoints. */
 export function matchLayouts(
   layouts: readonly WindowLayout[],
   windows: readonly MatchWindow[],
-  rejectTies = false,
-  onHeldCandidate?: (layoutId: string, windowId: number) => void,
+  witnesses: readonly MatchWindow[] = windows,
 ): Map<number, Match> {
-  const flat = new Map(layouts.map((l) => [l.id, flattenItems(l)]));
-  const candidates: {
-    windowId: number;
-    layout: WindowLayout;
-    bind: Map<string, number>;
-    overlap: number;
-  }[] = [];
-  const urlCandidates: typeof candidates = [];
-  const held = new Set<string>();
-  for (const w of windows) {
-    const need = Math.ceil(w.pinned.length / 2);
-    for (const layout of layouts) {
-      if (layout.incognito !== w.incognito) continue;
-      const bind = pair(flat.get(layout.id) ?? [], w.pinned);
-      const saved = new Set(layout.tabUrls?.map(normalise));
-      const live = new Set(w.urls?.slice(0, MAX_ITEMS).map(normalise));
-      const overlap = [...live].filter((url) => saved.has(url)).length;
-      const c = { windowId: w.windowId, layout, bind, overlap };
-      if (bind.size > 0 && bind.size >= need) candidates.push(c);
-      else if (layout.name && overlap > Math.max(saved.size, live.size) / 2) urlCandidates.push(c);
-      else continue;
-      if (w.held) {
-        held.add(layout.id);
-        onHeldCandidate?.(layout.id, w.windowId);
-      }
-    }
-  }
-  type Candidate = (typeof candidates)[number];
-  const score = (a: Candidate, b: Candidate) => a.bind.size - b.bind.size || a.overlap - b.overlap;
-  candidates.sort(
-    (a, b) => score(b, a) || b.layout.lastUsed - a.layout.lastUsed || a.windowId - b.windowId,
-  );
+  return resolveLayouts(layouts, windows, witnesses).matches;
+}
 
+/** Uncommitted pairs still have a role after automatic matching ends. */
+export function resolveLayouts(
+  layouts: readonly WindowLayout[],
+  windows: readonly MatchWindow[],
+  witnesses: readonly MatchWindow[],
+  onHeldCandidate?: (layoutId: string, windowId: number) => void,
+) {
+  let candidates = candidatesFor(layouts, windows, witnesses);
+  const held = new Set<string>();
+  for (const { window, match } of candidates) {
+    if (!window.held) continue;
+    held.add(match.layoutId);
+    onHeldCandidate?.(match.layoutId, window.windowId);
+  }
   const out = new Map<number, Match>();
   const taken = new Set<string>();
-  const available = (c: Candidate) => !out.has(c.windowId) && !taken.has(c.layout.id);
-  const competes = (c: Candidate, other: Candidate) =>
-    other !== c &&
-    available(other) &&
-    (other.windowId === c.windowId || other.layout.id === c.layout.id);
-  for (const c of candidates) {
-    // A held candidate still competes, but its layout stays available for a fresh read.
-    if (!available(c) || held.has(c.layout.id)) continue;
-    if (
-      (rejectTies || (c.layout.name && c.layout.tabUrls?.length)) &&
-      candidates.some(
-        (other) =>
-          competes(c, other) && (rejectTies ? score(other, c) >= 0 : score(other, c) === 0),
-      )
-    )
-      continue;
-    out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
-    taken.add(c.layout.id);
+  while (candidates.length) {
+    const byWindow = new Map<number, Candidate[]>();
+    const byLayout = new Map<string, Candidate[]>();
+    for (const c of candidates) {
+      const windows = byWindow.get(c.window.windowId);
+      if (windows) windows.push(c);
+      else byWindow.set(c.window.windowId, [c]);
+      const layouts = byLayout.get(c.match.layoutId);
+      if (layouts) layouts.push(c);
+      else byLayout.set(c.match.layoutId, [c]);
+    }
+    const beats = (c: Candidate, peers: readonly Candidate[]) =>
+      peers.every((other) => other === c || compare(c.known, other.possible) > 0);
+    const winners = candidates.filter(
+      (c) =>
+        !held.has(c.match.layoutId) &&
+        c.window.ready !== false &&
+        c.known[0] > 0 &&
+        beats(c, byWindow.get(c.window.windowId) ?? []) &&
+        beats(c, byLayout.get(c.match.layoutId) ?? []),
+    );
+    if (!winners.length) break;
+    for (const c of winners) {
+      out.set(c.window.windowId, c.match);
+      taken.add(c.match.layoutId);
+    }
+    // A real commit removes only its two endpoints. Copy witnesses stay open.
+    candidates = candidates.filter(
+      (c) => !out.has(c.window.windowId) && !taken.has(c.match.layoutId),
+    );
   }
-  urlCandidates.sort((a, b) => b.overlap - a.overlap);
-  for (const c of urlCandidates) {
-    if (!available(c) || held.has(c.layout.id)) continue;
-    // Identical evidence cannot identify a window safely; never choose a name by id or recency.
-    if (
-      (rejectTies && candidates.some((other) => competes(c, other))) ||
-      urlCandidates.some((other) => competes(c, other) && other.overlap >= c.overlap)
-    )
-      continue;
-    out.set(c.windowId, { layoutId: c.layout.id, bind: c.bind });
-    taken.add(c.layout.id);
-  }
-  return out;
+  return {
+    matches: out,
+    remaining: candidates.map(({ window, match, known }) => ({
+      window,
+      match,
+      observed: known[0] > 0,
+    })),
+  };
 }

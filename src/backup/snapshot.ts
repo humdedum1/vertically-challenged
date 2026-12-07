@@ -5,7 +5,7 @@ import type { ParseResult, Theme } from '../themes/palette';
 import { buildBackup, parseBackupObject, type RestoredBackup } from '../themes/transfer';
 
 export const FULL_FORMAT = 'vc-full-backup';
-export const FULL_VERSION = 1;
+export const FULL_VERSION = 2;
 export const MAX_CUSTOM_CSS = 20_000;
 
 /**
@@ -85,6 +85,7 @@ export function parseFullBackup(
       ok: false,
       error: 'This backup was made by a newer version; update the extension first',
     };
+  // Both versions restore through the same settings migration and optional session look parser.
   const inner = parseBackupObject(b.backup, isCustomId);
   if (!inner.ok) return inner;
   const sessions = parseSessions(b.sessions);

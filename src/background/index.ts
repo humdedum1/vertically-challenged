@@ -40,6 +40,7 @@ import { createEventRelay } from './event-relay';
 import { createMruCycle } from './mru';
 import { runPinCommand } from './pins/commands';
 import { PinManager } from './pins/pin-manager';
+import { fallbackRepairs, REPAIR_ALARM, ReadRepair, windowGone } from './read-repair';
 import { planRelay, runRelay } from './relay';
 import { addSession, addSessions, listSessions, restoreSessionValue } from './sessions';
 import { SNOOZE_ALARM, scheduleSnoozeAlarm, wakeDue } from './snooze';
@@ -185,6 +186,19 @@ export function startBackground(): void {
   };
   const store = new TabStore();
   let pending = new ChangeSet();
+  // A later event can arrive before the store has applied the earlier batch.
+  let applying: ChangeSet | undefined;
+  const uncertainOrder = new Set<number>();
+  let coherentReads = new Set<number>();
+  /** Windows whose last applied read dropped a tab (no id, or listed in another window). */
+  const incompleteReads = new Set<number>();
+  /** Windows whose read failed or came back incomplete; they keep their snapshot (#61). */
+  const repair = new ReadRepair({
+    session: browser.storage.session,
+    alarms: browser.alarms,
+    resync: (w) => markResync(w),
+    snapshot: (w) => store.snapshot(w).tabs,
+  });
   /**
    * Open panels: the window each one lives in, and whether that window is incognito. A
    * panel sees every window of its own kind; a panel whose kind isn't
@@ -216,16 +230,16 @@ export function startBackground(): void {
   /** Set by the "focus search" shortcut when the panel isn't connected yet. */
   const pendingFocus = new Set<number>();
 
-  async function queryWindow(windowId: number): Promise<TabInfo[]> {
+  async function queryWindow(windowId: number) {
     try {
-      const tabs = await browser.tabs.query({ windowId });
-      return tabs
-        .sort((a, b) => a.index - b.index)
-        .map(toTabInfo)
-        .filter((t): t is TabInfo => t !== null);
+      const raw = (await browser.tabs.query({ windowId })).sort((a, b) => a.index - b.index);
+      const tabs = raw.map(toTabInfo).filter((t): t is TabInfo => t !== null);
+      const complete = raw.length === tabs.length && raw.every((t) => t.windowId === windowId);
+      const completeOrder = complete && raw.every((t, i) => t.index === i);
+      return { tabs, complete, completeOrder };
     } catch {
       // Window closed between the event and the query.
-      return [];
+      return undefined;
     }
   }
 
@@ -246,11 +260,18 @@ export function startBackground(): void {
    */
   const ready: Promise<void> = (async () => {
     await detachedReady;
-    const all = await browser.tabs.query({});
+    const [all, listed, prior] = await Promise.all([
+      browser.tabs.query({}),
+      browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []),
+      repair.restore(),
+    ]);
     const byWindow = new Map<number, TabInfo[]>();
     for (const tab of all.sort((a, b) => a.index - b.index)) {
       const info = toTabInfo(tab);
-      if (!info) continue;
+      if (!info) {
+        if (tab.windowId !== undefined) incompleteReads.add(tab.windowId);
+        continue;
+      }
       noteIcons([info]);
       let list = byWindow.get(info.windowId);
       if (!list) {
@@ -267,7 +288,23 @@ export function startBackground(): void {
       list.push(g);
       groupsByWindow.set(g.windowId, list);
     }
+    // A window the previous worker held, or one the browser lists but this read omits,
+    // keeps its last good snapshot unless the read has every tab of it; then it is re-read.
+    const seen = new Set(all.map((t) => t.id));
+    const held = new Map<number, boolean>();
+    for (const w of listed)
+      if (w.id !== undefined && !byWindow.has(w.id)) held.set(w.id, w.incognito);
+    for (const [w, tabs] of prior) {
+      held.set(w, tabs === null);
+      if (!tabs || fallbackRepairs(new Map([[w, tabs]]), byWindow.get(w) ?? []).has(w)) continue;
+      // Tabs the read found stay as read; held tabs it did not see anywhere are appended.
+      byWindow.set(w, [...(byWindow.get(w) ?? []), ...tabs.filter((t) => !seen.has(t.id))]);
+    }
     store.apply(new ChangeSet(), byWindow, groupsByWindow);
+    for (const [w, incognito] of held) {
+      repair.hold(w, incognito);
+      markResync(w);
+    }
   })();
 
   /**
@@ -276,6 +313,7 @@ export function startBackground(): void {
    * Until `ready` every window counts as being queried.
    */
   let querying: Set<number> | 'all' = 'all';
+  const nativeArrivals = new Set<number>();
   void ready.then(() => {
     if (querying === 'all') querying = new Set();
   });
@@ -283,26 +321,118 @@ export function startBackground(): void {
   const batcher = createBatcher(async () => {
     await ready;
     const changes = pending;
+    const coherent = coherentReads;
     pending = new ChangeSet();
+    coherentReads = new Set();
     if (changes.isEmpty) return;
+    applying = changes;
     for (const w of store.unreplayable(changes)) changes.resync.add(w);
+    const reads = new Map<number, TabInfo[]>();
+    const completeOrders = new Set<number>();
+    const completeReads = new Set<number>();
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
+    const gone = new Set<number>();
+    let fallback = new Map<number, TabInfo[]>();
     querying = new Set(changes.resync);
     try {
       await Promise.all([
-        ...[...changes.resync].map(async (w) => resynced.set(w, await queryWindow(w))),
+        ...[...changes.resync].map(async (w) => {
+          const result = await queryWindow(w);
+          if (!result) return;
+          reads.set(w, result.tabs);
+          if (result.completeOrder) completeOrders.add(w);
+          if (result.complete) completeReads.add(w);
+        }),
         ...[...changes.groupWindows].map(async (w) => groups.set(w, await queryGroups(w))),
       ]);
+      // A failed read is not absence: only the browser's missing-window error is (#61).
+      const failed = [...changes.resync].filter(
+        (w) => !reads.has(w) && !pins.isReplacing(w) && !coherent.has(w),
+      );
+      await Promise.all(
+        failed.map((w) =>
+          browser.windows.get(w).then(
+            () => {},
+            (err: unknown) => void (windowGone(err, w) && gone.add(w)),
+          ),
+        ),
+      );
+      const due = failed.filter((w) => !gone.has(w) && repair.fallbackDue(w));
+      if (due.length > 0) {
+        const raw = await browser.tabs.query({}).catch(() => []);
+        const rows = raw.sort((a, b) => a.index - b.index).map(toTabInfo);
+        const known = new Map(due.map((w) => [w, store.snapshot(w).tabs]));
+        fallback = fallbackRepairs(
+          known,
+          rows.filter((t): t is TabInfo => t !== null),
+        );
+      }
     } finally {
       querying = new Set();
     }
+    const invalidReads = new Set<number>();
+    for (const w of coherent) {
+      const tabs = reads.get(w);
+      const incognito = windowIncognito(w);
+      if (!tabs?.length || tabs.some((t) => t.windowId !== w || t.incognito !== incognito))
+        invalidReads.add(w);
+    }
+    const current = (w: number) =>
+      !invalidReads.has(w) &&
+      !pending.resync.has(w) &&
+      !pending.unlogged.has(w) &&
+      !pending.ops.some((op) => op.windowId === w) &&
+      (!coherent.has(w) || ![...pending.upserts.values()].some((t) => t.windowId === w));
+    const queryOnly = new Set<number>();
+    const replacementWindows = new Set<number>();
+    for (const w of changes.resync) {
+      const tabs = reads.get(w);
+      const replacing = pins.isReplacing(w);
+      const fresh = tabs !== undefined && current(w);
+      uncertainOrder.add(w);
+      if ((replacing || coherent.has(w)) && !fresh) continue;
+      if (tabs === undefined && !gone.has(w)) {
+        // Held: explicit events still apply, a fallback repairs only this window.
+        const repaired = fallback.get(w);
+        if (repaired && current(w)) resynced.set(w, repaired);
+        repair.hold(w, windowIncognito(w));
+        if (repaired) void repair.persist();
+        continue;
+      }
+      if (tabs !== undefined && !fresh) {
+        // A newer event came in during the read: read again rather than undo it.
+        pending.resync.add(w);
+        batcher.schedule();
+        continue;
+      }
+      repair.settle(w);
+      if (tabs === undefined || completeReads.has(w)) incompleteReads.delete(w);
+      else incompleteReads.add(w);
+      if (replacing) replacementWindows.add(w);
+      const accepted = (tabs ?? []).filter((t) => !pins.hasReplacementDeparture(t));
+      if (fresh && completeOrders.has(w) && accepted.length === tabs.length)
+        uncertainOrder.delete(w);
+      for (const t of accepted) {
+        if (!nativeArrivals.has(t.id) && t.pinned && !store.get(t.id)) queryOnly.add(t.id);
+      }
+      resynced.set(w, accepted);
+    }
     const patches = store.apply(changes, resynced, groups);
+    applying = undefined;
     for (const patch of patches) {
       broadcast(patch.windowId, { type: 'patch', patch });
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
-    await pins.afterFlush(patches.map((p) => p.windowId));
+    await pins.afterFlush(
+      [...patches.map((p) => p.windowId), ...replacementWindows, ...coherent],
+      reads,
+      queryOnly,
+      current,
+      changes,
+      (w) => completeReads.has(w),
+      (w) => !uncertainOrder.has(w),
+    );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   });
 
@@ -336,9 +466,18 @@ export function startBackground(): void {
     }
   }
 
-  function markResync(windowId: number): void {
+  function markResync(windowId: number, coherent?: true): ChangeSet {
+    if (coherent) coherentReads.add(windowId);
     pending.resync.add(windowId);
     batcher.schedule();
+    return pending;
+  }
+
+  function noteNativeArrival(tabId: number): void {
+    pins.keepAdoptedPin(tabId);
+    if (nativeArrivals.has(tabId)) return;
+    nativeArrivals.add(tabId);
+    setTimeout(() => nativeArrivals.delete(tabId), 5000);
   }
 
   /**
@@ -354,6 +493,11 @@ export function startBackground(): void {
       pending.ops.push(op);
     }
     batcher.schedule();
+  }
+
+  function orderBeforeEvent(windowId: number): number[] | undefined {
+    if (querying === 'all' || uncertainOrder.has(windowId)) return undefined;
+    return store.orderBeforeEvent(windowId, applying ? [applying, pending] : [pending]);
   }
 
   // 0.3s after the redirected page loads, move focus from the address bar to the page's
@@ -384,8 +528,11 @@ export function startBackground(): void {
 
   browser.tabs.onCreated.addListener((tab) => {
     const info = toTabInfo(tab);
-    if (info) logOp({ kind: 'create', windowId: tab.windowId, tab: info, index: tab.index });
-    else markResync(tab.windowId);
+    if (info) {
+      pins.onTabInserted(info.windowId, info.id, tab.index, info.incognito);
+      noteNativeArrival(info.id);
+      logOp({ kind: 'create', windowId: tab.windowId, tab: info, index: tab.index });
+    } else markResync(tab.windowId);
     void placeChildTab(tab).catch((err: unknown) =>
       console.debug('[vc] child tab placement failed', err),
     );
@@ -420,6 +567,10 @@ export function startBackground(): void {
       );
     const info = toTabInfo(tab);
     if (!info) return;
+    if (changeInfo.pinned !== undefined) {
+      pins.onPinUpdated(info, tab.index);
+      noteNativeArrival(info.id);
+    }
     if (changeInfo.favIconUrl) noteIcons([info]);
     pending.upserts.set(info.id, info);
     // Pinning reorders the tab strip; group changes may too.
@@ -428,8 +579,8 @@ export function startBackground(): void {
     batcher.schedule();
   });
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
-    pins.onTabRemoved(tabId, windowId);
-    if (isWindowClosing) pins.onWindowClosing(windowId);
+    pins.onTabRemoved(tabId, windowId, isWindowClosing);
+    pins.keepAdoptedPin(tabId, null);
     suspender.onRemoved(tabId);
     void detachedReady.then(async () => {
       if (detachedTabs.delete(tabId)) await saveDetached();
@@ -445,23 +596,39 @@ export function startBackground(): void {
     pending.activations.set(windowId, tabId);
     batcher.schedule();
   });
-  browser.tabs.onMoved.addListener((tabId, { windowId, fromIndex, toIndex }) =>
-    logOp({ kind: 'move', windowId, tabId, from: fromIndex, to: toIndex }),
-  );
+  browser.tabs.onMoved.addListener((tabId, { windowId, fromIndex, toIndex }) => {
+    if (fromIndex !== toIndex) pins.onPinMoved(windowId, tabId, fromIndex, toIndex);
+    logOp({ kind: 'move', windowId, tabId, from: fromIndex, to: toIndex });
+  });
   // The new window is queried rather than given the tab's last known state: Chrome
   // changes a tab on the way (a pinned tab moved by the API arrives unpinned) and reports
   // that against the old window, before the detach.
-  browser.tabs.onAttached.addListener((_id, { newWindowId }) => markResync(newWindowId));
-  browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) =>
-    logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition }),
-  );
+  browser.tabs.onAttached.addListener((id, { newWindowId, newPosition }) => {
+    pins.onTabInserted(newWindowId, id, newPosition);
+    noteNativeArrival(id);
+    markResync(newWindowId);
+  });
+  browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) => {
+    pins.onTabDeparted(oldWindowId, tabId, oldPosition);
+    pins.keepAdoptedPin(tabId, oldWindowId);
+    logOp({ kind: 'detach', windowId: oldWindowId, tabId, position: oldPosition });
+  });
   browser.tabs.onReplaced.addListener((added, removed) => {
     // Discards and prerender/instant swaps replace the tab id in place.
-    pins.onReplaced(added, removed);
+    const swap = pins.onReplaced(added, removed);
     pending.removed.add(removed);
+    if (swap.windowId !== undefined) markResync(swap.windowId);
+    else batcher.schedule();
     browser.tabs.get(added).then(
-      (t) => markResync(t.windowId),
-      () => {},
+      (t) => {
+        const source = swap.lookup(toTabInfo(t) ?? undefined);
+        if (source !== undefined && source !== t.windowId) markResync(source);
+        markResync(t.windowId);
+      },
+      () => {
+        const source = swap.lookup();
+        if (source !== undefined) markResync(source);
+      },
     );
   });
 
@@ -563,10 +730,24 @@ export function startBackground(): void {
       ]);
       return closed && tab?.id === tabId && tab.windowId === windowId;
     },
+    // Only the browser's own missing-window error confirms absence (#61).
+    windowGone: (windowId) =>
+      browser.windows.get(windowId).then(
+        () => false,
+        (err: unknown) =>
+          err instanceof Error &&
+          new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
+      ),
+    storeComplete: (windowId) => !incompleteReads.has(windowId) && !repair.isHeld(windowId),
+    requestResync: markResync,
+    orderBeforeEvent,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
     onChange: () => publisher.schedule(),
   });
   browser.windows.onRemoved.addListener((id) => {
+    uncertainOrder.delete(id);
+    incompleteReads.delete(id);
+    repair.settle(id);
     pins.onWindowRemoved(id);
     display.windowRemoved(id);
   });
@@ -585,6 +766,10 @@ export function startBackground(): void {
     workspaces: async () => {
       await pins.loaded;
       return pins.syncWorkspaces();
+    },
+    held: async () => {
+      await pins.loaded;
+      return pins.heldWorkspaces();
     },
     sessions: listSessions,
     settings: async () => (await settingsNow()).sync,
@@ -676,6 +861,7 @@ export function startBackground(): void {
   }
   browser.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === SNOOZE_ALARM) void wakeDue().catch(() => {});
+    if (alarm.name === REPAIR_ALARM) repair.retryAll();
     if (alarm.name === BACKUP_ALARM) void runBackup(backupDeps).then(refreshBackupBadge);
     if (alarm.name === syncAlarm)
       void pins.loaded

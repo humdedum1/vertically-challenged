@@ -8,6 +8,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { Browser, Builder, By, Key } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
 import { Command, Name } from 'selenium-webdriver/lib/command.js';
@@ -79,6 +80,27 @@ const inPanel = (fn, ...args) =>
    Promise.resolve((${fn.toString()})(...Array.prototype.slice.call(arguments, 0, -1))).then(done, (e) => done({ error: String(e) }));`,
     ...args,
   );
+/**
+ * Clicks a button inside a Settings section. The panel tab is never visible in this harness, so
+ * CSS transitions never advance. On Firefox 143+ a section's `::details-content` transition
+ * (block-size 0 -> auto) then stays at its start: the opened section is as high as its summary
+ * and its buttons lie outside the scroll area, which WebDriver reports as "could not be
+ * scrolled into view". The panel's reduced-motion rule does not cover that pseudo-element, so
+ * switch the transition off here. Firefox 140 has no `::details-content` and is unaffected.
+ */
+async function clickCentered(el) {
+  await driver.executeScript(
+    `if (!document.getElementById('smoke-no-details-motion')) {
+       const style = document.createElement('style');
+       style.id = 'smoke-no-details-motion';
+       style.textContent = 'details::details-content { transition: none !important; }';
+       document.head.append(style);
+     }
+     arguments[0].scrollIntoView({ block: 'center' });`,
+    el,
+  );
+  await el.click();
+}
 async function waitFor(fn, ms = 8000) {
   const end = Date.now() + ms;
   for (;;) {
@@ -1094,7 +1116,7 @@ try {
       ).click();
       await (await driver.findElement(By.css('[aria-label="Backup file"]'))).sendKeys(file);
       // The confirm step only renders once the file has been read.
-      await (
+      await clickCentered(
         await waitFor(() =>
           driver
             .findElements(
@@ -1103,8 +1125,8 @@ try {
               ),
             )
             .then((t) => t[0]),
-        )
-      ).click();
+        ),
+      );
       await waitFor(async () =>
         (await driver.findElement(By.css('body')).getText()).includes(
           'Restored settings, 0 themes and 1 pinned layout in Window setups.',
@@ -1310,6 +1332,177 @@ try {
         if (s === null) await browser.storage.sync.remove('settings');
         else await browser.storage.sync.set({ settings: s });
       }, original);
+    }
+  });
+
+  await check('a full backup restores a styled session through Settings', async () => {
+    await driver.get(PANEL);
+    const session = {
+      id: 'firefox-full-restore',
+      name: 'Saved reading',
+      createdAt: 1,
+      windows: [
+        {
+          tabs: [
+            { url: `http://127.0.0.1:${port}/reading`, title: 'Reading', pinned: false, group: 0 },
+          ],
+          groups: [{ title: 'Later', color: 'blue', collapsed: false }],
+          look: {
+            name: 'Reading room',
+            themeId: 'nord',
+            icon: 'book',
+            density: 'compact',
+            accent: 'pink',
+          },
+        },
+      ],
+    };
+    const bytes = gzipSync(
+      JSON.stringify({
+        format: 'vc-full-backup',
+        version: 2,
+        backup: { format: 'vertically-challenged', version: 1, kind: 'backup', themes: [] },
+        sessions: [session],
+      }),
+    ).toString('base64');
+    await driver
+      .findElement(By.xpath('//button[@role="tab" and normalize-space(.)="Settings"]'))
+      .click();
+    const data = By.xpath('//summary[.//strong[.="Data"]]');
+    await waitFor(async () => (await driver.findElements(data))[0]).then((summary) =>
+      summary.click(),
+    );
+    await inPanel((b64) => {
+      const input = document.querySelector('[aria-label="Full backup file"]');
+      const bytes = Uint8Array.from(atob(b64), (char) => char.charCodeAt(0));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([bytes], 'fixture.vcb'));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, bytes);
+    const confirm = By.css('[aria-label="Restore full backup"] button');
+    await waitFor(async () => (await driver.findElements(confirm))[0]).then(clickCentered);
+    const result = await waitFor(() =>
+      inPanel(() =>
+        [...document.querySelectorAll('[role="status"], [role="alert"]')]
+          .map((node) => node.textContent)
+          .find((message) => /Restored settings|cloned/.test(message)),
+      ),
+    );
+    assert.match(result, /1 new sessions/);
+    const restored = await inPanel(
+      async (id) => (await browser.storage.local.get('sessions')).sessions.find((s) => s.id === id),
+      session.id,
+    );
+    assert.deepEqual(restored, session);
+  });
+  await check('legacy restore and full-restore undo save custom themes (#56)', async () => {
+    await driver.get(PANEL);
+    const id = 'custom-smoketheme01';
+    const palette = (hex) =>
+      Object.fromEntries(
+        [
+          'mPrimary',
+          'mOnPrimary',
+          'mSecondary',
+          'mOnSecondary',
+          'mTertiary',
+          'mOnTertiary',
+          'mError',
+          'mOnError',
+          'mSurface',
+          'mOnSurface',
+          'mSurfaceVariant',
+          'mOnSurfaceVariant',
+          'mOutline',
+          'mShadow',
+          'mHover',
+          'mOnHover',
+        ].map((role) => [role, hex]),
+      );
+    const theme = (name, hex) => ({ id, name, dark: palette(hex), light: palette(hex) });
+    const stored = () =>
+      inPanel(async (key) => (await browser.storage.sync.get(key))[key] ?? null, `theme:${id}`);
+    const message = (pattern) =>
+      waitFor(() =>
+        inPanel(
+          (source) =>
+            [...document.querySelectorAll('[role="status"], [role="alert"]')]
+              .map((node) => node.textContent)
+              .find((text) => new RegExp(source).test(text)),
+          pattern,
+        ),
+      );
+    const choose = (label, name, b64) =>
+      inPanel(
+        (selector, fileName, data) => {
+          const input = document.querySelector(selector);
+          const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+          const transfer = new DataTransfer();
+          transfer.items.add(new File([bytes], fileName));
+          input.files = transfer.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        },
+        `[aria-label="${label}"]`,
+        name,
+        b64,
+      );
+    const legacy = (themes) => ({
+      format: 'vertically-challenged',
+      kind: 'backup',
+      version: 1,
+      themes,
+    });
+    try {
+      await driver
+        .findElement(By.xpath('//button[@role="tab" and normalize-space(.)="Settings"]'))
+        .click();
+      const data = By.xpath('//summary[.//strong[.="Data"]]');
+      await waitFor(async () => (await driver.findElements(data))[0]).then((summary) =>
+        summary.click(),
+      );
+      // Legacy JSON restore: the parsed backup is panel state, and the theme goes to storage.
+      await choose(
+        'Backup file',
+        'legacy.json',
+        Buffer.from(JSON.stringify(legacy([theme('Smoke theme', '#112233')]))).toString('base64'),
+      );
+      const applyLegacy = By.xpath(
+        "//*[@role='group'][@aria-label='Restore backup']//button[normalize-space()='Apply']",
+      );
+      await waitFor(async () => (await driver.findElements(applyLegacy))[0]).then(clickCentered);
+      assert.match(await message('Restored settings|cloned|Couldn'), /Restored settings, 1 theme/);
+      assert.equal((await stored())?.name, 'Smoke theme');
+
+      // A full restore that overwrites the theme, then Undo puts the first version back.
+      const full = gzipSync(
+        JSON.stringify({
+          format: 'vc-full-backup',
+          version: 2,
+          backup: legacy([theme('Smoke theme v2', '#445566')]),
+          sessions: [],
+        }),
+      ).toString('base64');
+      await choose('Full backup file', 'fixture.vcb', full);
+      const confirm = By.css('[aria-label="Restore full backup"] button');
+      await waitFor(async () => (await driver.findElements(confirm))[0]).then(clickCentered);
+      assert.match(await message('Restored settings|cloned|Couldn'), /Restored settings/);
+      assert.equal((await stored())?.name, 'Smoke theme v2');
+      const undo = By.xpath("//button[normalize-space()='Undo last restore']");
+      await waitFor(async () => (await driver.findElements(undo))[0]).then(clickCentered);
+      assert.match(await message('Restore undone|cloned|Couldn'), /Restore undone/);
+      const back = await stored();
+      assert.equal(back?.name, 'Smoke theme');
+      assert.equal(back?.dark?.mPrimary, '#112233');
+    } finally {
+      await inPanel(async (key) => {
+        await browser.storage.sync.remove(key);
+        await browser.storage.local.remove('vc:restore-undo');
+      }, `theme:${id}`);
+      await driver.get(PANEL);
+      await (
+        await waitFor(() => driver.findElements(By.css('#vc-tab-tabs')).then((t) => t[0]))
+      ).click();
     }
   });
 } finally {

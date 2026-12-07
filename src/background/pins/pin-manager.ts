@@ -34,7 +34,14 @@ import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
 import type { TabStore } from '../tab-store';
 import { isMissingTabError } from '../tab-tools';
-import { type Match, type MatchWindow, matchLayouts, type PinnedTabLite, pair } from './match';
+import {
+  type Match,
+  type MatchWindow,
+  matchLayouts,
+  type PinnedTabLite,
+  pair,
+  resolveLayouts,
+} from './match';
 import { appendLayout, insertItems, removeItem } from './ops';
 import { type ReconcileResult, reconcile } from './reconcile';
 
@@ -622,17 +629,12 @@ export class PinManager {
       return !l || isEmptyLayout(l);
     });
     const bound = new Set(this.bindings.values());
+    // Every open window is a witness: a pin copied into a bound window, or a window whose
+    // tabs could not be read, can make the evidence for an unbound one ambiguous.
     const matches = matchLayouts(
       [...this.layouts.values()].filter((x) => !bound.has(x.id)),
-      open.map((w) => ({
-        windowId: w.id,
-        incognito: w.incognito,
-        urls: this.deps.store.snapshot(w.id).tabs.map((t) => t.url),
-        pinned: this.deps.store
-          .snapshot(w.id)
-          .tabs.filter((t) => t.pinned)
-          .map((t) => ({ id: t.id, url: t.url, title: t.title })),
-      })),
+      open.map((w) => this.restoreWindow(w.id, w.incognito)),
+      this.witnesses(),
     );
     for (const [windowId, m] of matches) this.bindMatch(windowId, m);
     // Bound layouts were exempt from the stored cap; unmatched ones are setups now, but a
@@ -757,7 +759,13 @@ export class PinManager {
         });
       }
     }
-    return matchLayouts(layouts, windows, true, onHeldCandidate);
+    const witnesses = this.deps
+      .windows()
+      .map(
+        ({ id, incognito }) =>
+          windows.find((w) => w.windowId === id) ?? this.restoreWindow(id, incognito),
+      );
+    return resolveLayouts(layouts, windows, witnesses, onHeldCandidate).matches;
   }
 
   private windowHasReplacement(windowId: number): boolean {
@@ -871,14 +879,54 @@ export class PinManager {
       .filter((c): c is WindowLayout => c !== undefined);
   }
 
-  /** A window as matchLayouts sees it. */
-  private lateWindow(windowId: number, tabs: readonly TabInfo[]) {
+  /**
+   * A window as matchLayouts sees it. A tab whose URL is not known yet counts as an
+   * unknown URL (''), and a window whose snapshot is incomplete counts as unread (missing).
+   */
+  private restoreWindow(
+    windowId: number,
+    incognito = this.incognitoOf(windowId) ?? true,
+    tabs: readonly TabInfo[] = this.deps.store.snapshot(windowId).tabs,
+  ): MatchWindow {
+    const url = (t: TabInfo) => (unresolved(t) ? '' : t.url);
     return {
       windowId,
-      incognito: this.incognitoOf(windowId) ?? true,
-      urls: tabs.map((t) => t.url),
-      pinned: tabs.filter((t) => t.pinned).map((t) => ({ id: t.id, url: t.url, title: t.title })),
+      incognito,
+      missing: this.deps.storeComplete?.(windowId) === false || this.windowHasReplacement(windowId),
+      urls: tabs.map(url),
+      pinned: tabs.filter((t) => t.pinned).map((t) => ({ id: t.id, url: url(t), title: t.title })),
     };
+  }
+
+  /** Every listed window, plus `extra` windows (late restores) the list may not show yet. */
+  private witnesses(extra: readonly number[] = []): MatchWindow[] {
+    const ids = new Map(this.deps.windows().map((w) => [w.id, w.incognito]));
+    for (const id of extra)
+      if (!ids.has(id) && !this.closed.has(id)) ids.set(id, this.incognitoOf(id) ?? true);
+    return [...ids].map(([id, incognito]) => this.restoreWindow(id, incognito));
+  }
+
+  /**
+   * Late matching for `windows`, against every open window. A window still settling, or
+   * one whose tabs could not be read, may own a layout too: it is a rival that cannot
+   * commit yet, so a pair it could still tie stays unmatched.
+   */
+  private matchLate(windows: readonly MatchWindow[], ids: readonly number[]): Map<number, Match> {
+    const own = new Set(windows.map((w) => w.windowId));
+    const witnesses = this.witnesses([...ids, ...this.lateWaiting.keys()]);
+    const rivals = witnesses.filter((w) => {
+      const l = this.boundLayout(w.windowId);
+      return (
+        !own.has(w.windowId) &&
+        (this.lateWaiting.has(w.windowId) || w.missing) &&
+        (!l || isEmptyLayout(l))
+      );
+    });
+    return matchLayouts(
+      this.lateCandidateLayouts(),
+      [...windows, ...rivals.map((w) => ({ ...w, ready: false }))],
+      witnesses,
+    );
   }
 
   private inLateRestore(): boolean {
@@ -960,9 +1008,9 @@ export class PinManager {
         const tabs = this.deps.store.snapshot(windowId).tabs;
         const l = this.boundLayout(windowId);
         if ((l && !isEmptyLayout(l)) || tabs.length === 0 || this.hasReplacingTabs(tabs)) return [];
-        return [this.lateWindow(windowId, tabs)];
+        return [this.restoreWindow(windowId, undefined, tabs)];
       });
-      const matches = matchLayouts(this.lateCandidateLayouts(), windows);
+      const matches = this.matchLate(windows, ids);
       // Only a match is final: restored tabs can show about:blank until their URL arrives, so
       // an unmatched window is tried again when its tabs change, until the grace period ends.
       for (const windowId of matches.keys()) this.lateDone.add(windowId);
@@ -975,7 +1023,7 @@ export class PinManager {
   /** resolveLate for one window that has waited LATE_SETTLE_MAX_MS. */
   private matchOneLate(windowId: number, tabs: readonly TabInfo[]): boolean {
     if (this.hasReplacingTabs(tabs)) return false;
-    const m = matchLayouts(this.lateCandidateLayouts(), [this.lateWindow(windowId, tabs)]).get(
+    const m = this.matchLate([this.restoreWindow(windowId, undefined, tabs)], [windowId]).get(
       windowId,
     );
     if (!m) return false;
@@ -2848,4 +2896,9 @@ function countFolders(nodes: readonly PinNode[]): number {
 
 function setupName(l: WindowLayout): string {
   return l.name ?? (flattenItems(l)[0]?.title || 'Untitled setup');
+}
+
+/** A restored tab can show about:blank, or no URL, until its real URL arrives. */
+function unresolved(tab: TabInfo): boolean {
+  return !tab.url || (tab.url === 'about:blank' && (tab.loading || tab.discarded));
 }

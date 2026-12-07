@@ -2967,3 +2967,87 @@ describe('PinManager at capacity while a window is unsettled (#61)', () => {
     expect(ids).not.toContain(ID(1));
   });
 });
+
+describe('restart matching binds only a confirmed unique match (#110)', () => {
+  const work = () =>
+    layout(1, [item('ia', 'https://a.com/'), item('ib', 'https://b.com/')], {
+      name: 'Work',
+      lastUsed: 5,
+    });
+  /** The saved layout survives unchanged and unbound: name, items and their ids. */
+  async function expectKept(t: ReturnType<typeof setup>, pins: PinManager, saved: WindowLayout) {
+    expect(pins.setups().map((s) => s.id)).toContain(saved.id);
+    for (const w of t.deps.windows()) expect(pins.layoutOf(w.id).id).not.toBe(saved.id);
+    const persisted = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    const kept = persisted.layouts.find((l) => l.id === saved.id);
+    expect(kept?.name).toBe(saved.name);
+    expect(kept && flattenItems(kept).map((i) => [i.id, i.homeUrl, i.tabId])).toEqual(
+      flattenItems(saved).map((i) => [i.id, i.homeUrl, null]),
+    );
+    expect(persisted.bindings.some((b) => b.layoutId === saved.id)).toBe(false);
+  }
+
+  it('keeps a layout unbound when its pins were copied into two windows', async () => {
+    const saved = work();
+    const t = setup({
+      windows: {
+        7: [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')],
+        8: [pinned(20, 8, 'https://a.com/'), pinned(21, 8, 'https://b.com/')],
+      },
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    await expectKept(t, pins, saved);
+  });
+
+  it('keeps a layout unbound while a peer window could not be read', async () => {
+    const saved = work();
+    const t = setup({
+      windows: { 7: [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')], 8: [] },
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+    });
+    t.deps.storeComplete = (w) => w !== 8;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    await expectKept(t, pins, saved);
+  });
+
+  it('keeps both layouts unbound when an unresolved pin could belong to either', async () => {
+    const a = layout(1, [item('ia', 'https://a.com/'), item('ib', 'https://b.com/')]);
+    const b = layout(2, [item('ja', 'https://a.com/'), item('jc', 'https://c.com/')]);
+    const t = setup({
+      windows: {
+        7: [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'about:blank', { discarded: true })],
+      },
+      local: { [LAYOUTS_KEY]: stored([a, b]) },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    await expectKept(t, pins, a);
+    await expectKept(t, pins, b);
+  });
+
+  it('still binds a unique match when the peer windows are readable', async () => {
+    const saved = work();
+    const t = setup({
+      windows: {
+        7: [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')],
+        8: [pinned(20, 8, 'https://other.com/')],
+      },
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+    });
+    t.deps.storeComplete = () => true;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(pins.layoutOf(7).id).toBe(saved.id);
+    expect(flattenItems(pins.layoutOf(7)).map((i) => [i.id, i.tabId])).toEqual([
+      ['ia', 10],
+      ['ib', 11],
+    ]);
+  });
+});

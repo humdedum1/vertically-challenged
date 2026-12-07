@@ -88,6 +88,7 @@ export type PanelMessage =
   | { type: 'pinOpen'; windowId: number; itemId: string }
   /** Discards the tabs but keeps the tiles; an active one hands focus to the next live tab. */
   | { type: 'pinClose'; windowId: number; itemIds: string[] }
+  | { type: 'pinCloseSelection'; tabIds: number[] }
   /** `unpin` leaves a normal tab at the start of the unpinned area; `close` closes it too. */
   | { type: 'pinRemove'; windowId: number; itemId: string; mode: 'unpin' | 'close' }
   | { type: 'pinHome'; windowId: number; itemId: string }
@@ -178,6 +179,7 @@ export type PinMessage = Extract<
       | 'pinMove'
       | 'pinOpen'
       | 'pinClose'
+      | 'pinCloseSelection'
       | 'pinRemove'
       | 'pinHome'
       | 'pinSetHome'
@@ -202,6 +204,7 @@ const PIN_TYPES = new Set<string>([
   'pinMove',
   'pinOpen',
   'pinClose',
+  'pinCloseSelection',
   'pinRemove',
   'pinHome',
   'pinSetHome',
@@ -324,6 +327,8 @@ function parsePinMessage(m: Record<string, unknown>): PinMessage | null {
       return isId(m.windowId) && isNodeIds(m.itemIds)
         ? { type: 'pinClose', windowId: m.windowId, itemIds: m.itemIds }
         : null;
+    case 'pinCloseSelection':
+      return isIds(m.tabIds) ? { type: m.type, tabIds: m.tabIds } : null;
     case 'pinRemove':
       return isId(m.windowId) && isNodeId(m.itemId) && (m.mode === 'unpin' || m.mode === 'close')
         ? { type: 'pinRemove', windowId: m.windowId, itemId: m.itemId, mode: m.mode }

@@ -12,7 +12,7 @@ function noInnerHtml(): Plugin {
   const edits: Record<string, [from: string, to: string][]> = {
     'svelte/src/internal/client/dom/reconciler.js': [
       [
-        "\telem.innerHTML = create_trusted_html(html.replaceAll('<!>', '<!---->')); // XHTML compliance\n\treturn elem.content;",
+        "\tset_inner_html(elem, create_trusted_html(html.replaceAll('<!>', '<!---->'))); // XHTML compliance\n\treturn elem.content;",
         "\tvar doc = new DOMParser().parseFromString(\n\t\t'<!doctype html><body><template>' + html.replaceAll('<!>', '<!---->') + '</template>',\n\t\t'text/html'\n\t);\n\treturn document.importNode(/** @type {HTMLTemplateElement} */ (doc.querySelector('template')).content, true);",
       ],
     ],

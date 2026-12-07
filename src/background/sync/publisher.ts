@@ -38,6 +38,11 @@ export interface PublisherDeps {
   local: Area;
   /** Open windows' workspaces first, then setups by last use (never incognito). */
   workspaces: () => Promise<SyncWorkspace[]>;
+  /**
+   * Layout ids whose window may still appear (restoring, or bound but unlisted). Each keeps
+   * its entry from this device's last published document until that settles (#61).
+   */
+  held?: () => Promise<ReadonlySet<string>>;
   /** Saved sessions, newest first. */
   sessions: () => Promise<Session[]>;
   settings: () => Promise<SyncSettings>;
@@ -58,11 +63,42 @@ const OS_NAMES: Record<string, string> = {
   android: 'Android device',
 };
 
+/**
+ * Puts back the prior published entry of every held workspace, verbatim, after the open
+ * windows, in place of whatever the layout would publish now. A held id with no prior
+ * entry publishes as usual.
+ */
+export function holdPrior(
+  current: readonly SyncWorkspace[],
+  held: ReadonlySet<string>,
+  prior: readonly SyncWorkspace[],
+): SyncWorkspace[] {
+  const kept = prior.filter((w) => held.has(w.id));
+  if (kept.length === 0) return [...current];
+  const ids = new Set(kept.map((w) => w.id));
+  const rest = current.filter((w) => !ids.has(w.id));
+  const at = rest.filter((w) => w.kind === 'window').length;
+  return [...rest.slice(0, at), ...kept, ...rest.slice(at)];
+}
+
 function randomId(): string {
   const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
   const buf = new Uint8Array(10);
   crypto.getRandomValues(buf);
   return [...buf].map((b) => chars.charAt(b % 36)).join('');
+}
+
+/** The name the pin manager gives a layout that has no name and no pinned item to borrow one from. */
+const DEFAULT_EMPTY_NAME = 'Untitled setup';
+
+/**
+ * An open window with nothing pinned and no name of its own (for example, only a new tab)
+ * is noise on other devices. Anything with a pin or a chosen name is kept.
+ */
+function isWorthListing(w: SyncWorkspace): boolean {
+  const l = w.window.layout;
+  const hasPins = !!l && (l.essentials.length > 0 || l.pinned.length > 0);
+  return hasPins || w.name !== DEFAULT_EMPTY_NAME;
 }
 
 export function createSyncPublisher(deps: PublisherDeps) {
@@ -127,7 +163,13 @@ export function createSyncPublisher(deps: PublisherDeps) {
       return;
     }
 
-    const workspaces = prefs.workspaces ? await deps.workspaces() : [];
+    const held = prefs.workspaces ? await (deps.held?.() ?? new Set<string>()) : new Set<string>();
+    const prior = snap.docs.find((d) => d.device.id === me.id)?.workspaces ?? [];
+    const workspaces = prefs.workspaces
+      ? holdPrior((await deps.workspaces()).filter(isWorthListing), held, prior)
+      : [];
+    // A held entry is fitted before the rest, so the budget drops others first (#71).
+    const kept = new Set(prior.filter((w) => held.has(w.id)).map((w) => w.id));
     const sessions = prefs.sessions ? await deps.sessions() : [];
     const others = [...snap.deviceBytes]
       .filter(([id]) => id !== me.id && !stale.has(id))
@@ -144,6 +186,7 @@ export function createSyncPublisher(deps: PublisherDeps) {
       workspaces,
       sessions,
       budget,
+      kept,
     );
     const content = JSON.stringify({ ...doc, updatedAt: 0 });
     if (!force && content === lastContent) return;

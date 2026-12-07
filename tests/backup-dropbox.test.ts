@@ -95,3 +95,51 @@ describe('dropbox download', () => {
     );
   });
 });
+
+describe('dropbox redirects (#63)', () => {
+  const redirectTo = (location: string, status = 307) =>
+    new Response('', { status, headers: { Location: location } });
+  const offDropbox = (calls: Call[]) =>
+    calls.filter((c) => !new URL(c.url).hostname.endsWith('.dropboxapi.com'));
+
+  it('never lets the browser follow a redirect on a request with the token', async () => {
+    const { calls, f } = fake((c) =>
+      c.url.endsWith('/oauth2/token') ? { access_token: 'AT' } : { entries: [] },
+    );
+    await dropboxTarget({ appKey: 'K', refreshToken: 'RT' }, f).list?.();
+    expect(calls).toHaveLength(2);
+    for (const c of calls) expect(c.init.redirect).toBe('manual');
+  });
+
+  it('does not send the refresh token to another origin', async () => {
+    const { calls, f } = fake((c) =>
+      c.url.endsWith('/oauth2/token') ? redirectTo('https://evil.example/token') : {},
+    );
+    await expect(
+      dropboxTarget({ appKey: 'K', refreshToken: 'RT' }, f).put('a.vcb', new Uint8Array([1])),
+    ).rejects.toThrow(
+      'Dropbox redirected to https://evil.example, which is not the configured server; the login was not sent',
+    );
+    expect(offDropbox(calls)).toEqual([]);
+  });
+
+  it('does not send the bearer to another origin', async () => {
+    const { calls, f } = fake((c) =>
+      c.url.endsWith('/oauth2/token')
+        ? { access_token: 'AT' }
+        : redirectTo('https://evil.example/upload'),
+    );
+    await expect(
+      dropboxTarget({ appKey: 'K', refreshToken: 'RT' }, f).put('a.vcb', new Uint8Array([1])),
+    ).rejects.toThrow('Dropbox redirected to https://evil.example');
+    expect(offDropbox(calls)).toEqual([]);
+  });
+
+  it('does not send the authorization code to another origin', async () => {
+    const { calls, f } = fake(() => redirectTo('https://evil.example/token'));
+    await expect(exchangeCode('K', 'CODE', 'V', 'https://x.chromiumapp.org/', f)).rejects.toThrow(
+      'Dropbox redirected to https://evil.example',
+    );
+    expect(offDropbox(calls)).toEqual([]);
+  });
+});

@@ -1,4 +1,5 @@
 import type { SortKey } from '../../background/tab-tools';
+import { FIREFOX } from '../../shared/browser-urls';
 import { hostOf, matchesHostPattern } from '../../shared/host-pattern';
 import {
   FOLDER_ICONS,
@@ -586,6 +587,7 @@ const NEW_FOLDER = 'New folder';
 export function pinMenu(c: PinMenuContext): MenuItem[] {
   const { item, tab, windowId } = c;
   const itemId = item.id;
+  const closeSelection = FIREFOX && c.tabs.length > 1;
   return [
     ...launcherItems(c),
     SEP,
@@ -641,10 +643,13 @@ export function pinMenu(c: PinMenuContext): MenuItem[] {
     SEP,
     {
       type: 'item',
-      label: 'Close tab',
+      label: closeSelection ? `Close tabs (${c.tabs.length})` : 'Close tab',
       danger: true,
       disabled: tab === null,
-      onselect: () => c.send({ type: 'pinRemove', windowId, itemId, mode: 'close' }),
+      onselect: () => {
+        if (closeSelection) c.send({ type: 'pinCloseSelection', tabIds: c.tabs.map((t) => t.id) });
+        else c.send({ type: 'pinRemove', windowId, itemId, mode: 'close' });
+      },
     },
   ];
 }

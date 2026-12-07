@@ -8,6 +8,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { Browser, Builder, By, Key } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
 import { Command, Name } from 'selenium-webdriver/lib/command.js';
@@ -27,10 +28,14 @@ const ICON =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
 
 const site = http
-  .createServer((_q, r) => {
+  .createServer((q, r) => {
     r.setHeader('content-type', 'text/html');
+    const prompt =
+      q.url === '/pin-close-prompt'
+        ? '<script>onbeforeunload = (event) => { event.preventDefault(); return ""; };</script>'
+        : '';
     r.end(
-      `<!doctype html><title>Fixture page</title><link rel="icon" href="${ICON}"><body>fixture</body>`,
+      `<!doctype html><title>Fixture page</title><link rel="icon" href="${ICON}"><body>fixture${prompt}</body>`,
     );
   })
   .listen(0);
@@ -38,6 +43,8 @@ const port = site.address().port;
 
 const opts = new firefox.Options().setBinary(BIN).addArguments('-headless');
 opts.setPreference('dom.w3c_touch_events.enabled', 1);
+opts.setPreference('dom.require_user_interaction_for_beforeunload', false);
+opts.setAlertBehavior('ignore');
 // Let the event page go idle after 3 s instead of 30 s.
 opts.setPreference('extensions.background.idle.timeout', 3000);
 opts.setPreference('extensions.webextensions.uuids', JSON.stringify({ [ID]: UUID }));
@@ -73,6 +80,27 @@ const inPanel = (fn, ...args) =>
    Promise.resolve((${fn.toString()})(...Array.prototype.slice.call(arguments, 0, -1))).then(done, (e) => done({ error: String(e) }));`,
     ...args,
   );
+/**
+ * Clicks a button inside a Settings section. The panel tab is never visible in this harness, so
+ * CSS transitions never advance. On Firefox 143+ a section's `::details-content` transition
+ * (block-size 0 -> auto) then stays at its start: the opened section is as high as its summary
+ * and its buttons lie outside the scroll area, which WebDriver reports as "could not be
+ * scrolled into view". The panel's reduced-motion rule does not cover that pseudo-element, so
+ * switch the transition off here. Firefox 140 has no `::details-content` and is unaffected.
+ */
+async function clickCentered(el) {
+  await driver.executeScript(
+    `if (!document.getElementById('smoke-no-details-motion')) {
+       const style = document.createElement('style');
+       style.id = 'smoke-no-details-motion';
+       style.textContent = 'details::details-content { transition: none !important; }';
+       document.head.append(style);
+     }
+     arguments[0].scrollIntoView({ block: 'center' });`,
+    el,
+  );
+  await el.click();
+}
 async function waitFor(fn, ms = 8000) {
   const end = Date.now() + ms;
   for (;;) {
@@ -852,6 +880,158 @@ try {
       ids.filter((x) => x !== undefined),
     );
 
+  // The native prompt is Firefox chrome, so answer it without sending a WebExtension event.
+  const answerClosePrompt = async (leave) => {
+    await waitFor(async () => {
+      const result = await inChrome(`
+        for (const tab of w.gBrowser.tabs) {
+          if (!tab.linkedBrowser.currentURI.spec.endsWith('/pin-close-prompt')) continue;
+          const box = w.gBrowser.getTabDialogBox(tab.linkedBrowser);
+          const dialogs = [...box.getContentDialogManager()._dialogs, ...box.getTabDialogManager()._dialogs];
+          for (const dialog of dialogs) {
+            const prompt = dialog._frame.contentDocument.querySelector('dialog');
+            if (!prompt) continue;
+            prompt.${leave ? 'acceptDialog' : 'cancelDialog'}();
+            return true;
+          }
+        }
+        return false;
+      `);
+      if (result?.error) throw new Error(result.error);
+      return result === true;
+    }).catch((err) => {
+      throw new Error(`Waiting for Firefox close prompt: ${err.message}`);
+    });
+  };
+  const savedPins = () =>
+    inPanel(async () => {
+      const { layouts } = await browser.storage.local.get('layouts');
+      return (layouts?.layouts ?? []).flatMap((layout) => [...layout.essentials, ...layout.pinned]);
+    });
+  const pinCloseFixture = (kind) => ({
+    url: `http://127.0.0.1:${port}/pin-close-${kind}`,
+    tabId: null,
+  });
+  const launchPin = async (fixture) => {
+    const id = await inPanel(
+      async (url) => (await browser.tabs.create({ url, pinned: true, active: false })).id,
+      fixture.url,
+    );
+    assert(Number.isInteger(id), `Creating ${fixture.url}: ${id?.error}`);
+    fixture.tabId = id;
+    await waitFor(async () => {
+      const status = await inPanel(async (id) => (await browser.tabs.get(id)).status, id);
+      return status === 'complete';
+    });
+    return waitFor(async () => (await savedPins()).find((pin) => pin.tabId === id)).catch((err) => {
+      throw new Error(`Waiting for saved pin ${id}: ${err.message}`);
+    });
+  };
+  const clickPinClose = async (target, selected = []) => {
+    for (const { id } of [target, ...selected]) {
+      await waitFor(() => driver.findElements(By.id(`vc-row-p${id}`)).then((rows) => rows[0]));
+    }
+    const clicked = await driver.executeScript(
+      `const [target, selected] = arguments;
+       const row = (id) => document.getElementById('vc-row-p' + id);
+       for (const id of selected) {
+         const el = row(id);
+         if (el.getAttribute('aria-selected') !== 'true') {
+           el.dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true }));
+         }
+       }
+       row(target).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 }));
+       return true;`,
+      target.id,
+      selected.length ? [target.id, ...selected.map(({ id }) => id)] : [],
+    );
+    assert.equal(clicked, true);
+    const action = await waitFor(() =>
+      driver
+        .findElements(
+          By.xpath(
+            "//*[@role='menuitem' and (normalize-space(.)='Close tab' or starts-with(normalize-space(.), 'Close tabs ('))]",
+          ),
+        )
+        .then((items) => items[0]),
+    );
+    await action.click();
+  };
+  const tabOpen = (id) =>
+    inPanel(
+      (id) =>
+        browser.tabs.get(id).then(
+          () => true,
+          () => false,
+        ),
+      id,
+    );
+  const cleanPinClose = async (fixtures) => {
+    const urls = fixtures.map(({ url }) => url);
+    const ids = fixtures.map(({ tabId }) => tabId).filter((id) => id !== null);
+    const result = await inChrome(`
+      for (const tab of [...w.gBrowser.tabs]) {
+        const url = tab.linkedBrowser.currentURI.spec;
+        const id = ext.tabManager.getWrapper(tab)?.id;
+        if (${JSON.stringify(urls)}.includes(url) || ${JSON.stringify(ids)}.includes(id)) {
+          w.gBrowser.removeTab(tab, { skipPermitUnload: true });
+        }
+      }
+      return true;
+    `);
+    assert.equal(result, true, result?.error);
+    for (const pin of await savedPins()) {
+      if (urls.includes(pin.homeUrl) || ids.includes(pin.tabId)) {
+        await panelCmd({ type: 'pinRemove', itemId: pin.id, mode: 'unpin' });
+      }
+    }
+  };
+
+  await check('remove and close: Stay keeps the saved pin, Leave removes it', async () => {
+    const fixture = pinCloseFixture('prompt');
+    try {
+      const pin = await launchPin(fixture);
+      await clickPinClose(pin);
+      await answerClosePrompt(false);
+      await driver.sleep(400);
+      assert.equal(await tabOpen(pin.tabId), true);
+      assert.deepEqual(
+        (await savedPins()).find(({ id }) => id === pin.id),
+        pin,
+      );
+
+      await clickPinClose(pin);
+      await answerClosePrompt(true);
+      await waitFor(async () => !(await tabOpen(pin.tabId)));
+      await waitFor(async () => !(await savedPins()).some(({ id }) => id === pin.id));
+    } finally {
+      await cleanPinClose([fixture]);
+    }
+  });
+
+  await check(
+    'selected close: Stay keeps its pin and the next confirmed tab loses its pin',
+    async () => {
+      const fixtures = [pinCloseFixture('prompt'), pinCloseFixture('plain')];
+      try {
+        const stay = await launchPin(fixtures[0]);
+        const leave = await launchPin(fixtures[1]);
+        await clickPinClose(stay, [leave]);
+        await answerClosePrompt(false);
+        await driver.sleep(400);
+        assert.equal(await tabOpen(stay.tabId), true);
+        assert.deepEqual(
+          (await savedPins()).find(({ id }) => id === stay.id),
+          stay,
+        );
+        await waitFor(async () => !(await tabOpen(leave.tabId)));
+        await waitFor(async () => !(await savedPins()).some(({ id }) => id === leave.id));
+      } finally {
+        await cleanPinClose(fixtures);
+      }
+    },
+  );
+
   // Mirrors tests/e2e/reconnect.mjs: the background is stopped at several moments while the
   // panel loads; each time the panel must reconnect and list a tab opened after the stop.
   await check('reconnect: the panel recovers when the background stops mid-load', async () => {
@@ -936,7 +1116,7 @@ try {
       ).click();
       await (await driver.findElement(By.css('[aria-label="Backup file"]'))).sendKeys(file);
       // The confirm step only renders once the file has been read.
-      await (
+      await clickCentered(
         await waitFor(() =>
           driver
             .findElements(
@@ -945,8 +1125,8 @@ try {
               ),
             )
             .then((t) => t[0]),
-        )
-      ).click();
+        ),
+      );
       await waitFor(async () =>
         (await driver.findElement(By.css('body')).getText()).includes(
           'Restored settings, 0 themes and 1 pinned layout in Window setups.',
@@ -1152,6 +1332,177 @@ try {
         if (s === null) await browser.storage.sync.remove('settings');
         else await browser.storage.sync.set({ settings: s });
       }, original);
+    }
+  });
+
+  await check('a full backup restores a styled session through Settings', async () => {
+    await driver.get(PANEL);
+    const session = {
+      id: 'firefox-full-restore',
+      name: 'Saved reading',
+      createdAt: 1,
+      windows: [
+        {
+          tabs: [
+            { url: `http://127.0.0.1:${port}/reading`, title: 'Reading', pinned: false, group: 0 },
+          ],
+          groups: [{ title: 'Later', color: 'blue', collapsed: false }],
+          look: {
+            name: 'Reading room',
+            themeId: 'nord',
+            icon: 'book',
+            density: 'compact',
+            accent: 'pink',
+          },
+        },
+      ],
+    };
+    const bytes = gzipSync(
+      JSON.stringify({
+        format: 'vc-full-backup',
+        version: 2,
+        backup: { format: 'vertically-challenged', version: 1, kind: 'backup', themes: [] },
+        sessions: [session],
+      }),
+    ).toString('base64');
+    await driver
+      .findElement(By.xpath('//button[@role="tab" and normalize-space(.)="Settings"]'))
+      .click();
+    const data = By.xpath('//summary[.//strong[.="Data"]]');
+    await waitFor(async () => (await driver.findElements(data))[0]).then((summary) =>
+      summary.click(),
+    );
+    await inPanel((b64) => {
+      const input = document.querySelector('[aria-label="Full backup file"]');
+      const bytes = Uint8Array.from(atob(b64), (char) => char.charCodeAt(0));
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([bytes], 'fixture.vcb'));
+      input.files = transfer.files;
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }, bytes);
+    const confirm = By.css('[aria-label="Restore full backup"] button');
+    await waitFor(async () => (await driver.findElements(confirm))[0]).then(clickCentered);
+    const result = await waitFor(() =>
+      inPanel(() =>
+        [...document.querySelectorAll('[role="status"], [role="alert"]')]
+          .map((node) => node.textContent)
+          .find((message) => /Restored settings|cloned/.test(message)),
+      ),
+    );
+    assert.match(result, /1 new sessions/);
+    const restored = await inPanel(
+      async (id) => (await browser.storage.local.get('sessions')).sessions.find((s) => s.id === id),
+      session.id,
+    );
+    assert.deepEqual(restored, session);
+  });
+  await check('legacy restore and full-restore undo save custom themes (#56)', async () => {
+    await driver.get(PANEL);
+    const id = 'custom-smoketheme01';
+    const palette = (hex) =>
+      Object.fromEntries(
+        [
+          'mPrimary',
+          'mOnPrimary',
+          'mSecondary',
+          'mOnSecondary',
+          'mTertiary',
+          'mOnTertiary',
+          'mError',
+          'mOnError',
+          'mSurface',
+          'mOnSurface',
+          'mSurfaceVariant',
+          'mOnSurfaceVariant',
+          'mOutline',
+          'mShadow',
+          'mHover',
+          'mOnHover',
+        ].map((role) => [role, hex]),
+      );
+    const theme = (name, hex) => ({ id, name, dark: palette(hex), light: palette(hex) });
+    const stored = () =>
+      inPanel(async (key) => (await browser.storage.sync.get(key))[key] ?? null, `theme:${id}`);
+    const message = (pattern) =>
+      waitFor(() =>
+        inPanel(
+          (source) =>
+            [...document.querySelectorAll('[role="status"], [role="alert"]')]
+              .map((node) => node.textContent)
+              .find((text) => new RegExp(source).test(text)),
+          pattern,
+        ),
+      );
+    const choose = (label, name, b64) =>
+      inPanel(
+        (selector, fileName, data) => {
+          const input = document.querySelector(selector);
+          const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+          const transfer = new DataTransfer();
+          transfer.items.add(new File([bytes], fileName));
+          input.files = transfer.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+        },
+        `[aria-label="${label}"]`,
+        name,
+        b64,
+      );
+    const legacy = (themes) => ({
+      format: 'vertically-challenged',
+      kind: 'backup',
+      version: 1,
+      themes,
+    });
+    try {
+      await driver
+        .findElement(By.xpath('//button[@role="tab" and normalize-space(.)="Settings"]'))
+        .click();
+      const data = By.xpath('//summary[.//strong[.="Data"]]');
+      await waitFor(async () => (await driver.findElements(data))[0]).then((summary) =>
+        summary.click(),
+      );
+      // Legacy JSON restore: the parsed backup is panel state, and the theme goes to storage.
+      await choose(
+        'Backup file',
+        'legacy.json',
+        Buffer.from(JSON.stringify(legacy([theme('Smoke theme', '#112233')]))).toString('base64'),
+      );
+      const applyLegacy = By.xpath(
+        "//*[@role='group'][@aria-label='Restore backup']//button[normalize-space()='Apply']",
+      );
+      await waitFor(async () => (await driver.findElements(applyLegacy))[0]).then(clickCentered);
+      assert.match(await message('Restored settings|cloned|Couldn'), /Restored settings, 1 theme/);
+      assert.equal((await stored())?.name, 'Smoke theme');
+
+      // A full restore that overwrites the theme, then Undo puts the first version back.
+      const full = gzipSync(
+        JSON.stringify({
+          format: 'vc-full-backup',
+          version: 2,
+          backup: legacy([theme('Smoke theme v2', '#445566')]),
+          sessions: [],
+        }),
+      ).toString('base64');
+      await choose('Full backup file', 'fixture.vcb', full);
+      const confirm = By.css('[aria-label="Restore full backup"] button');
+      await waitFor(async () => (await driver.findElements(confirm))[0]).then(clickCentered);
+      assert.match(await message('Restored settings|cloned|Couldn'), /Restored settings/);
+      assert.equal((await stored())?.name, 'Smoke theme v2');
+      const undo = By.xpath("//button[normalize-space()='Undo last restore']");
+      await waitFor(async () => (await driver.findElements(undo))[0]).then(clickCentered);
+      assert.match(await message('Restore undone|cloned|Couldn'), /Restore undone/);
+      const back = await stored();
+      assert.equal(back?.name, 'Smoke theme');
+      assert.equal(back?.dark?.mPrimary, '#112233');
+    } finally {
+      await inPanel(async (key) => {
+        await browser.storage.sync.remove(key);
+        await browser.storage.local.remove('vc:restore-undo');
+      }, `theme:${id}`);
+      await driver.get(PANEL);
+      await (
+        await waitFor(() => driver.findElements(By.css('#vc-tab-tabs')).then((t) => t[0]))
+      ).click();
     }
   });
 } finally {

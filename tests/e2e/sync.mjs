@@ -84,6 +84,7 @@ await sleep(1500);
 const myId = (await me())?.id;
 check(/^[a-z0-9]{10}$/.test(myId ?? ''), 'this device got an id', String(myId));
 let mine = (await docs())[myId];
+check(mine?.v === 2, 'this device publishes version 2');
 const ws = mine?.workspaces?.[0];
 check(ws?.kind === 'window', 'its open window is published as a workspace', JSON.stringify(mine));
 check(

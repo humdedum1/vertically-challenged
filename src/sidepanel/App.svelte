@@ -20,6 +20,7 @@ import type { SettingsState } from './settings-state.svelte';
 import { TabState } from './tab-state.svelte';
 import { ThemeDraft } from './theme-draft.svelte';
 import type { ThemeRegistry } from './theme-registry.svelte';
+import { windowThemeId } from './window-theme';
 
 let { settings, themes }: { settings: SettingsState; themes: ThemeRegistry } = $props();
 
@@ -124,7 +125,7 @@ const effective = $derived.by((): Settings => {
     ...s,
     appearance: {
       ...s.appearance,
-      themeId: l.themeId ?? s.appearance.themeId,
+      themeId: windowThemeId(l.themeId, s.appearance.themeId, themes.all, themes.loaded),
       density: l.density ?? s.appearance.density,
     },
   };

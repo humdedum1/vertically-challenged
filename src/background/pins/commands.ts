@@ -26,6 +26,9 @@ import type { PinManager } from './pin-manager';
 const INCOGNITO_REFUSED = "Can't move tabs between incognito and normal windows";
 const FULL = `A window holds at most ${MAX_ITEMS} pinned tabs`;
 const SETUP_INCOGNITO = "Saved setups can't be applied to incognito windows";
+const SETUP_CHANGED = 'The window or setup changed. Choose a setup again in Window setups.';
+const SETUP_MATCH =
+  'This setup belongs to this window. Choose “Match this window” in Window setups.';
 
 /** Returns the toast text, or null when there is nothing to tell the user. */
 export async function runPinCommand(
@@ -194,8 +197,15 @@ export async function runPinCommand(
     }
     case 'setupApply': {
       const refused = await pins.applySetup(msg.setupId, msg.windowId);
+      if (refused === 'restore') return SETUP_MATCH;
       return refused === 'full' ? FULL : refused === 'incognito' ? SETUP_INCOGNITO : null;
     }
+    case 'setupAssociate':
+      // The manager refuses an incognito window too; this names why.
+      if (incognito !== false) return SETUP_INCOGNITO;
+      return (await pins.associateSetup(msg.setupId, msg.windowId, msg.token))
+        ? null
+        : SETUP_CHANGED;
     case 'setupRename':
       await pins.renameSetup(msg.setupId, msg.name);
       return null;

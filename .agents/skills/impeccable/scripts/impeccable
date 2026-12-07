@@ -162,6 +162,25 @@ setup_help() {
   echo "Set IMPECCABLE_ALLOW_DOWNLOAD=1 and run this launcher ($0) with engine-probe to install it." >&2
   echo "Alternatively, set IMPECCABLE_HOME to a writable cache location, or IMPECCABLE_BIN to a preinstalled engine binary." >&2
 }
+# Keeps only the lowercased host of URL $1, to recognize GitHub outages.
+set_download_host() {
+  download_host=${1#*://}
+  download_host=${download_host%%/*}
+  download_host=${download_host##*@}
+  case "$download_host" in
+    \[*) download_host=${download_host%%]*}] ;;
+    *) download_host=${download_host%%:*} ;;
+  esac
+  download_host=$(printf '%s' "$download_host" | tr '[:upper:]' '[:lower:]')
+}
+# Appends the HTTP status and the failure category $1 to $fetch_error. Both are
+# fixed text or three digits: downloader output can contain credentials.
+describe_failure() {
+  case "$http_status" in
+    [1-5][0-9][0-9]) fetch_error="$fetch_error, HTTP $http_status" ;;
+  esac
+  [ -z "$1" ] || fetch_error="$fetch_error, $1"
+}
 fetch_url() {
   http_status=""
   download_host=""
@@ -178,31 +197,61 @@ fetch_url() {
   fi
   if [ -n "$curl_bin" ]; then
     fetch_result=0
-    # Keep late failures from starting another full-length transfer.
-    metadata=$("$curl_bin" -q -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 1 --retry-max-time 30 \
-      -w '%{http_code} %{url_effective} %{errormsg}' -o "$tmp" -- "$1" 2>/dev/null) || fetch_result=$?
+    # Keep late failures from starting another full-length transfer. Curl's
+    # error text can contain credentials, so collect only status and redirect metadata.
+    # -g keeps braces and brackets in a mirror URL literal.
+    metadata=$("$curl_bin" -q -g -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 1 --retry-max-time 30 \
+      -w '%{http_code} %{url_effective}' -o "$tmp" -- "$1" 2>/dev/null) || fetch_result=$?
     http_status=${metadata%% *}
     effective_url=${metadata#* }
-    curl_msg=${effective_url#* }
-    effective_url=${effective_url%% *}
-    fetch_error="curl exit $fetch_result${curl_msg:+: $curl_msg}"
-    # Only the authority is needed, never the signed storage URL's query.
-    download_host=${effective_url#*://}
-    download_host=${download_host%%/*}
-    download_host=${download_host##*@}
-    case "$download_host" in
-      \[*) download_host=${download_host%%]*}] ;;
-      *) download_host=${download_host%%:*} ;;
+    fetch_error="curl exit $fetch_result"
+    category=""
+    case "$fetch_result" in
+      5) category="proxy DNS lookup failed" ;;
+      6) category="DNS lookup failed" ;;
+      7) category="connection failed" ;;
+      28) category="timed out" ;;
+      35) category="TLS handshake failed" ;;
+      47) category="too many redirects" ;;
+      51|60) category="TLS certificate verification failed" ;;
+      52|55|56) category="network failure" ;;
+      58) category="TLS client certificate problem" ;;
+      77) category="TLS CA bundle unreadable" ;;
     esac
-    download_host=$(printf '%s' "$download_host" | tr '[:upper:]' '[:lower:]')
+    describe_failure "$category"
+    set_download_host "$effective_url"
     return "$fetch_result"
   elif command -v wget >/dev/null 2>&1 && command -v timeout >/dev/null 2>&1; then
     fetch_result=0
     # Wget's own timeouts allow a steady trickle to continue indefinitely.
-    wget_out=$(timeout --kill-after=5s 90s wget --no-config --timeout=15 --tries=3 -O "$tmp" -- "$1" 2>&1) || fetch_result=$?
-    newline='
-'
-    fetch_error="wget exit $fetch_result: ${wget_out##*"$newline"}"
+    # Its output names the URL and response headers: match it, never print it.
+    # -S lists the response headers; the C locale keeps messages matchable.
+    output=$(LC_ALL=C timeout --kill-after=5s 90s wget --no-config -nv -S --timeout=15 --tries=3 -O "$tmp" -- "$1" 2>&1) || fetch_result=$?
+    fetch_error="wget exit $fetch_result"
+    # A pipe, not a here-document, which some shells back with a temporary file.
+    metadata=$(printf '%s\n' "$output" | {
+      status=""
+      location=$1
+      while IFS="$ws" read -r word value _; do
+        case "$word" in
+          HTTP/*) status=$value ;;
+          [Ll]ocation:) case "$value" in *://*) location=$value ;; esac ;;
+        esac
+      done
+      printf '%s %s' "$status" "$location"
+    })
+    http_status=${metadata%% *}
+    location=${metadata#* }
+    category=""
+    case "$fetch_result:$output" in
+      4:*"unable to resolve host address"*) category="DNS lookup failed" ;;
+      4:*"Unable to establish SSL connection"*) category="TLS handshake failed" ;;
+      4:*) category="network failure" ;;
+      5:*) category="TLS certificate verification failed" ;;
+      124:*|137:*) category="timed out" ;;
+    esac
+    describe_failure "$category"
+    set_download_host "$location"
     return "$fetch_result"
   else
     fetch_error="requires curl or wget with timeout"
@@ -226,16 +275,17 @@ sweep_stale_parts() {
 check_download() {
   download_file=${1:-$tmp}
   if [ ! -f "$download_file" ]; then
-    echo "impeccable: download completed but the file was removed before execution: $url; check your antivirus quarantine or logs. Refusing to continue; do not disable protection." >&2
+    echo "impeccable: download completed but the file was removed before execution ($asset); check your antivirus quarantine or logs. Refusing to continue; do not disable protection." >&2
     exit 127
   fi
   if [ ! -s "$download_file" ]; then
-    echo "impeccable: downloaded file is empty: $url; refusing the unverified download" >&2
+    echo "impeccable: downloaded file is empty ($asset); refusing the unverified download" >&2
     exit 127
   fi
 }
 if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
   base="${IMPECCABLE_DOWNLOAD_BASE:-https://github.com/pbakaus/impeccable/releases/download}"
+  base=${base%/}
   url="$base/engine-v$version/$asset"
   # Fail closed before any network traffic or cache write.
   if [ -z "$expected" ] && [ -z "$expected_x64" ]; then
@@ -271,8 +321,9 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
     fetched=1
   elif [ -n "$expected_x64" ]; then
     # Windows on ARM runs x64 binaries; fall back when no arm64 asset exists.
-    url="$base/engine-v$version/impeccable-windows-x64.exe"
-    cached="$cache_version/impeccable-windows-x64.exe"
+    asset=impeccable-windows-x64.exe
+    url="$base/engine-v$version/$asset"
+    cached="$cache_version/$asset"
     expected=$expected_x64
     fetch_url "$url" && fetched=1
   fi
@@ -282,23 +333,23 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
     hash_file "$tmp"
     check_download
     if [ -z "$actual" ]; then
-      echo "impeccable: cannot verify $url (no sha256 tool, or hashing failed); refusing the unverified download" >&2
+      echo "impeccable: cannot verify $asset (no sha256 tool, or hashing failed); refusing the unverified download" >&2
       exit 127
     fi
     if [ "$actual" != "$expected" ]; then
-      echo "impeccable: checksum mismatch downloading $url" >&2
+      echo "impeccable: checksum mismatch downloading $asset" >&2
       exit 127
     fi
     check_download
     if ! chmod +x "$tmp" 2>/dev/null; then
       check_download
-      echo "impeccable: could not make the verified download executable: $url" >&2
+      echo "impeccable: could not make the verified download executable: $asset" >&2
       exit 127
     fi
     check_download
     if [ -d "$cached" ] || ! mv -f "$tmp" "$cached" 2>/dev/null; then
       check_download
-      echo "impeccable: could not cache the verified download: $url" >&2
+      echo "impeccable: could not cache the verified download: $asset" >&2
       exit 127
     fi
     check_download "$cached"
@@ -314,13 +365,13 @@ if [ -n "$version" ] && [ "$os" != unknown ] && [ "$arch" != unknown ]; then
     5[0-9][0-9])
       case "$download_host" in
         github.com|*.github.com|githubusercontent.com|*.githubusercontent.com)
-          echo "impeccable: could not download engine $version: GitHub's downloads are failing right now (HTTP $http_status from $download_host). This is an outage on GitHub's side, not a problem with your setup or the CLI, so updating won't help. Check https://www.githubstatus.com and run the same command again once GitHub has recovered." >&2 ;;
+          echo "impeccable: could not download engine $version: GitHub's downloads are failing right now (HTTP $http_status). This is an outage on GitHub's side, not a problem with your setup or the CLI, so updating won't help. Check https://www.githubstatus.com and run the same command again once GitHub has recovered." >&2 ;;
         *)
-          echo "impeccable: could not download engine $version: $download_host is failing right now (HTTP $http_status), a server error on $download_host's side. Try again later." >&2 ;;
+          echo "impeccable: could not download engine $version ($asset): the release server returned HTTP $http_status. Try again later." >&2 ;;
       esac
       exit 127 ;;
   esac
-  echo "impeccable: could not download engine $version from $url${fetch_error:+ ($fetch_error)}; check network access, the release URL, and curl or wget availability." >&2
+  echo "impeccable: could not download engine $version ($asset)${fetch_error:+ ($fetch_error)}; check network access, the release URL, and curl or wget availability." >&2
   setup_help
   exit 127
 fi

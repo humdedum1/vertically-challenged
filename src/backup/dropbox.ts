@@ -1,5 +1,5 @@
 import { readBody } from './codec';
-import type { BackupTarget } from './targets';
+import { type BackupTarget, sameOriginFetch } from './targets';
 
 /**
  * Dropbox via OAuth 2 + PKCE (no client secret). The user registers their own "App folder"
@@ -59,8 +59,15 @@ export function codeFromRedirect(redirectUrl: string, state: string): string {
   return code;
 }
 
+/** The refresh token and the bearer must not follow a redirect off Dropbox's API host (#63). */
+const guard = (f: Fetch): Fetch =>
+  sameOriginFetch(f, { server: 'Dropbox', hint: 'Try again later' });
+
 async function token(body: Record<string, string>, f: Fetch): Promise<Record<string, unknown>> {
-  const res = await f(`${API}/oauth2/token`, { method: 'POST', body: new URLSearchParams(body) });
+  const res = await guard(f)(`${API}/oauth2/token`, {
+    method: 'POST',
+    body: new URLSearchParams(body),
+  });
   if (!res.ok) throw new Error(`Dropbox sign-in failed (HTTP ${res.status})`);
   return (await res.json()) as Record<string, unknown>;
 }
@@ -94,12 +101,13 @@ const arg = (o: unknown): string =>
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`,
   );
 
-export function dropboxTarget(c: DropboxConfig, f: Fetch = fetch): BackupTarget {
+export function dropboxTarget(c: DropboxConfig, fetcher: Fetch = fetch): BackupTarget {
+  const f = guard(fetcher);
   let access: Promise<string> | null = null;
   const bearer = () =>
     (access ??= token(
       { grant_type: 'refresh_token', refresh_token: c.refreshToken, client_id: c.appKey },
-      f,
+      fetcher,
     ).then((r) => {
       if (typeof r.access_token !== 'string')
         throw new Error('Dropbox did not return an access token');

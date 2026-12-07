@@ -383,14 +383,6 @@ export class PinManager {
       }
     }
     this.restoreSessionLayouts(priv);
-    // Held copies whose window closed while the worker was gone, with or without the alive
-    // marker. An empty list means the query failed: they stay held.
-    const listed = new Set(this.deps.windows().map((w) => w.id));
-    if (listed.size > 0)
-      for (const w of [...this.unconfirmed.keys()]) {
-        if (listed.has(w)) continue;
-        if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.closeUnconfirmed(w);
-      }
 
     if (alive) {
       // Windows closed while the worker was gone. An empty list means the query failed,
@@ -452,6 +444,15 @@ export class PinManager {
       this.pendingMatch = true;
       this.tryMatch();
     }
+    // Held copies whose window closed while the worker was gone, with or without the alive
+    // marker. Bindings are back by now, so an open window's layout never counts as a setup
+    // that eviction could drop. An empty list means the query failed: they stay held.
+    const listed = new Set(this.deps.windows().map((w) => w.id));
+    if (listed.size > 0)
+      for (const w of [...this.unconfirmed.keys()]) {
+        if (listed.has(w)) continue;
+        if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.closeUnconfirmed(w);
+      }
     this.lastSetups = JSON.stringify(this.setups());
   }
 

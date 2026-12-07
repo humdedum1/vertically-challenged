@@ -1300,6 +1300,26 @@ describe('PinManager persistence', () => {
     expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
   });
 
+  it('keeps an open window’s layout when a held copy closes at the setup cap without the alive marker', async () => {
+    const open = layout(1, [item('open', 'https://open.test/', 10)], { name: 'Open window' });
+    const setups = Array.from({ length: MAX_SETUPS - 1 }, (_, n) =>
+      layout(n + 2, [item(`s${n}`, `https://setup${n}.test/`)]),
+    );
+    const held = layout(100, [item('held', 'https://held.test/')], { name: 'Held' });
+    const t = setup({
+      windows: { 1: [pinned(10, 1, 'https://open.test/')] },
+      local: { [LAYOUTS_KEY]: stored([open, ...setups], [{ windowId: 1, layoutId: open.id }]) },
+      session: { [INCOGNITO_LAYOUTS_KEY]: stored([held], [{ windowId: 5, layoutId: held.id }]) },
+    });
+    t.deps.windowGone = async (w) => w === 5;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(pins.layoutOf(1).id).toBe(open.id);
+    expect(disk(t).layouts.map(({ id }) => id)).toContain(open.id);
+    expect(pins.setups().map(({ id }) => id)).toContain(held.id);
+  });
+
   it('refuses a backup import while a deleted setup’s session copy is still there', async () => {
     const { t, pins, id, failure } = await provisional();
     pins.onWindowRemoved(5);

@@ -686,6 +686,56 @@ describe('PinManager window close', () => {
     ]);
   });
 
+  it.each([false, true])(
+    'keeps a stamped Firefox reopen from giving a folder pin to a dormant Staple (wake: %s)',
+    async (wake) => {
+      const closed = layout(1, [], {
+        essentials: [item('ess', 'https://a.com/')],
+        pinned: [
+          {
+            kind: 'folder',
+            id: 'f1',
+            name: 'Work',
+            icon: 'work',
+            collapsed: false,
+            children: [item('inner', 'https://a.com/', 11)],
+          },
+        ],
+      });
+      const t = setup({
+        windows: { 1: [pinned(11, 1, 'https://a.com/')] },
+        local: { [LAYOUTS_KEY]: stored([closed], [{ windowId: 1, layoutId: ID(1) }]) },
+        session: { [ALIVE_KEY]: true },
+      });
+      const values = new Map<number, unknown>();
+      t.deps.windowIdentity = {
+        get: async (id) => values.get(id),
+        set: async (id, value) => void values.set(id, value),
+      };
+      let pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      pins.onWindowRemoved(1);
+      await settle();
+      t.setWindows([]);
+      if (wake) {
+        pins = new PinManager(t.deps);
+        await pins.loaded;
+      }
+
+      values.set(2, values.get(1));
+      t.setWindows([{ id: 2, incognito: false, focused: true }]);
+      t.resync(2, [pinned(20, 2, 'https://a.com/')]);
+      await pins.afterFlush([2]);
+      await settle();
+      expect(pins.layoutOf(2).id).toBe(ID(1));
+      expect(flattenItems(pins.layoutOf(2)).map((i) => [i.id, i.tabId])).toEqual([
+        ['ess', null],
+        ['inner', 20],
+      ]);
+    },
+  );
+
   it('deletes an empty layout', async () => {
     const t = setup({ windows: { 1: [tab(1)] }, session: { [ALIVE_KEY]: true } });
     const pins = new PinManager(t.deps);
@@ -2273,6 +2323,39 @@ describe('PinManager persistence', () => {
     expect(session(t).bindings.find(({ layoutId }) => layoutId === id)?.windowId).toBeLessThan(0);
 
     failure.mockRestore();
+    const active = await wakeClosed(t);
+    expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
+  });
+
+  it('does not restore an applied setup once local storage saved its destination', async () => {
+    const { t, pins, id, failure } = await provisional();
+    pins.onWindowRemoved(5);
+    await settle();
+    expect(session(t).layouts.map((l) => l.id)).toContain(id);
+    failure.mockRestore();
+    const sessionFailure = vi.spyOn(t.session, 'set').mockRejectedValue(new Error('Busy'));
+    expect(await pins.applySetup(id, 1)).toBeNull();
+    await settle();
+    // The destination is on disk, but the detached source is still in the session.
+    expect(disk(t).layouts.flatMap((l) => flattenItems(l).map((i) => i.homeUrl))).toContain(
+      'https://work.test/',
+    );
+    expect(session(t).layouts.map((l) => l.id)).toContain(id);
+
+    sessionFailure.mockRestore();
+    const active = await wakeClosed(t);
+    expect(active.setups()).toEqual([]);
+    expect(flattenItems(active.layoutOf(1)).map((i) => i.homeUrl)).toEqual(['https://work.test/']);
+  });
+
+  it('keeps an applied setup recoverable when its destination is not saved', async () => {
+    const { t, pins, id } = await provisional();
+    pins.onWindowRemoved(5);
+    await settle();
+    expect(await pins.applySetup(id, 1)).toBeNull();
+    await settle();
+    expect(disk(t)?.layouts.map((l) => l.id) ?? []).not.toContain(id);
+
     const active = await wakeClosed(t);
     expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
   });

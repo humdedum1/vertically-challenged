@@ -402,3 +402,43 @@ it('holds conflicting evidence while an already bound copy witness is unread', (
     matchLayouts(layouts, [first], [first, { ...unread, incognito: true }]).get(1)?.layoutId,
   ).toBe('Exact');
 });
+
+describe('CodeRabbit #134 matcher findings', () => {
+  it('does not count pins cached from an unread window as a confirmed copy', () => {
+    const b = 'https://b.test/pin';
+    const own = ['https://own.test/1', 'https://own.test/2'];
+    const layouts = [
+      layout('Exact', [item(b)]),
+      layout('Named', [], { name: 'Named', tabUrls: own }),
+    ];
+    const first = { ...win(1, tabs(b)), urls: [b, ...own] };
+    const unread = { ...win(2, tabs(b)), missing: true };
+    // The unread cache may be stale, so the exact layout can still be right: hold.
+    expect(matchLayouts(layouts, [first], [first, unread]).size).toBe(0);
+    // Two readable windows confirm the copy, so the fingerprint wins.
+    const copy = win(2, tabs(b));
+    expect(matchLayouts(layouts, [first], [first, copy]).get(1)?.layoutId).toBe('Named');
+    // A readable peer without the pin leaves the exact layout distinctive.
+    expect(matchLayouts(layouts, [first], [first, win(2, [])]).get(1)?.layoutId).toBe('Exact');
+  });
+
+  it('does not count an exact pin as confirmed when an earlier unresolved pin can displace it', () => {
+    const a = 'https://a.test/home';
+    const b = 'https://b.test/last';
+    const layouts = [layout('L', [item(a, { lastUrl: b })])];
+    const first = win(1, [
+      { id: 10, url: '', title: '' },
+      { id: 11, url: a, title: '' },
+    ]);
+    const second = win(2, tabs('https://a.test/other'));
+    const copies = [win(3, tabs(b)), win(4, tabs(b))];
+    const all = [first, second, ...copies];
+    // If the unresolved pin turns out to be B, window 1 only ties window 2: hold.
+    expect(matchLayouts(layouts, [first, second], all).size).toBe(0);
+    // Resolved, window 1 still wins on its exact pin as before.
+    const readable = win(1, tabs('https://c.test/', a));
+    expect(
+      matchLayouts(layouts, [readable, second], [readable, second, ...copies]).get(1)?.layoutId,
+    ).toBe('L');
+  });
+});

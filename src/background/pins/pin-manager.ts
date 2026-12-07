@@ -134,6 +134,11 @@ export const MOVING_KEY = 'vc:moving';
 export const LATE_KEY = 'vc:late';
 const CLOSED_KEY = 'vc:closed-windows';
 /**
+ * Ids of applied session-only setups whose destination local storage holds (#134), written
+ * in the same local write. A wake drops their detached session copy instead of restoring it.
+ */
+const APPLIED_KEY = 'layouts:applied';
+/**
  * Session bindings at or below this window id hold a setup that has no window: browser
  * window ids are never negative. A closed setup's own window may be bound to another
  * layout, and a store keeps one binding per window.
@@ -235,6 +240,37 @@ function captureClose(layout: WindowLayout, tabs: readonly TabInfo[]): CloseEvid
     if (tabId !== null) byTab.set(tabId, byTab.has(tabId) ? null : id);
   }
   return { contents, owners: tabs.map((t) => (t.pinned ? (byTab.get(t.id) ?? null) : null)) };
+}
+
+/**
+ * Binds restored tabs to the items that owned them at close (#134). Without the close
+ * order, only an owner whose URL no other closed pin had is conclusive; the rest stay dormant.
+ */
+function ownerBind(
+  evidence: CloseEvidence,
+  items: readonly PinItem[],
+  tabs: readonly { id?: number; url?: string; pinned: boolean }[],
+): Map<string, number> {
+  let rows: [string, boolean][];
+  try {
+    rows = JSON.parse(evidence.contents);
+  } catch {
+    return new Map();
+  }
+  const live = new Set(items.map((i) => i.id));
+  const aligned = tabs.length === rows.length && tabs.every((t, i) => t.pinned === rows[i]?.[1]);
+  const bind = new Map<string, number>();
+  for (const [i, [url, pin]] of rows.entries()) {
+    const owner = evidence.owners[i];
+    if (!owner || !pin || !live.has(owner)) continue;
+    let tab = aligned && tabs[i]?.url === url ? tabs[i] : undefined;
+    if (!aligned && rows.filter(([u, p]) => p && u === url).length === 1) {
+      const hits = tabs.filter((t) => t.pinned && t.url === url);
+      if (hits.length === 1) tab = hits[0];
+    }
+    if (tab?.id !== undefined) bind.set(owner, tab.id);
+  }
+  return bind;
 }
 
 function closedSessionWindows(sessions: readonly Browser.sessions.Session[]) {
@@ -387,6 +423,8 @@ export class PinManager {
   private readonly reopened = new Map<number, number>();
   private readonly reopenTimers = new Map<number, ReturnType<typeof setTimeout>>();
   private readonly closeContents = new Map<number, CloseEvidence & { layoutId: string }>();
+  /** Close-time owners of a stamped window reopened on Firefox, while its tabs restore. */
+  private readonly reopenOwners = new Map<number, CloseEvidence>();
   private readonly closingTabs = new Map<number, readonly TabInfo[] | null>();
   private readonly stamped = new Map<number, string>();
   private seenSessions: Set<string> | null = null;
@@ -421,6 +459,9 @@ export class PinManager {
    * local storage accepts the destination, so a failed save can't lose both.
    */
   private readonly appliedPending = new Map<string, WindowLayout>();
+  /** Applied setups saved to disk whose detached session copy may remain (APPLIED_KEY). */
+  private consumed = new Set<string>();
+  private lastConsumed = '[]';
   /** Held windows whose closure is being probed after a flush. */
   private readonly probing = new Set<number>();
   /** Set while a backup import commits; debounced snapshots wait for it. */
@@ -474,6 +515,7 @@ export class PinManager {
       session.get(CLOSED_KEY),
       // Last, so the destructuring below keeps its order; a failed read stops all writes.
       local.get(RECOVERY_KEY),
+      local.get(APPLIED_KEY),
     ]);
   }
 
@@ -492,7 +534,12 @@ export class PinManager {
         return;
       }
     }
-    const [l = {}, s = {}, a = {}, mv = {}, lt = {}, cw = {}, r = {}] = raw;
+    const [l = {}, s = {}, a = {}, mv = {}, lt = {}, cw = {}, r = {}, ap = {}] = raw;
+    const applied = ap[APPLIED_KEY];
+    if (Array.isArray(applied)) {
+      this.consumed = new Set(applied.filter((id) => typeof id === 'string'));
+      this.lastConsumed = JSON.stringify([...this.consumed]);
+    }
     const saved = parseLayoutStore(withRecovery(l[LAYOUTS_KEY], r[RECOVERY_KEY]));
     this.lastRecovery = JSON.stringify(r[RECOVERY_KEY] ?? null);
     const priv = parseLayoutStore(s[INCOGNITO_LAYOUTS_KEY]);
@@ -616,7 +663,7 @@ export class PinManager {
       if (!layout || this.layouts.has(layoutId) || held.has(layoutId)) continue;
       if (windowId <= DETACHED) {
         // A setup whose move to local storage had not succeeded; it has no window.
-        if (layout.incognito || isEmptyLayout(layout)) continue;
+        if (layout.incognito || isEmptyLayout(layout) || this.consumed.has(layoutId)) continue;
         this.layouts.set(
           layoutId,
           withTabIds(layout, () => null),
@@ -987,6 +1034,11 @@ export class PinManager {
     this.markDirty(true);
   }
 
+  /** Close-time ownership is kept for Chromium's Recently closed and Firefox's window stamps. */
+  private get closeEvidence(): boolean {
+    return !!(this.deps.recentlyClosed || this.deps.windowIdentity);
+  }
+
   private now(): number {
     return this.deps.now?.() ?? Date.now();
   }
@@ -1252,10 +1304,14 @@ export class PinManager {
         : !this.replacements.has(i.tabId) && !this.deps.store.get(i.tabId),
     );
     if (dormant.length === 0) return false;
-    const bind = pair(
-      dormant,
-      fresh.map((t) => ({ id: t.id, url: t.url, title: t.title })),
-    );
+    const owners = deferBlank ? this.reopenOwners.get(windowId) : undefined;
+    const freshIds = new Set(fresh.map((t) => t.id));
+    const bind = owners
+      ? new Map([...ownerBind(owners, dormant, tabs)].filter(([, id]) => freshIds.has(id)))
+      : pair(
+          dormant,
+          fresh.map((t) => ({ id: t.id, url: t.url, title: t.title })),
+        );
     if (bind.size === 0) return false;
     this.layouts.set(
       l.id,
@@ -1807,7 +1863,7 @@ export class PinManager {
     this.placements.delete(windowId);
     if (this.closed.has(windowId)) return;
     this.closed.add(windowId);
-    if (!this.deps.recentlyClosed || this.incognitoOf(windowId) === true) return;
+    if (!this.closeEvidence || this.incognitoOf(windowId) === true) return;
     const tabs = snapshot?.(windowId);
     if (tabs !== undefined) this.closingTabs.set(windowId, tabs);
   }
@@ -1835,6 +1891,7 @@ export class PinManager {
       this.closeContents.delete(windowId);
       this.closingTabs.delete(windowId);
       this.stamped.delete(windowId);
+      this.reopenOwners.delete(windowId);
       clearTimeout(this.reopenTimers.get(windowId));
       this.reopenTimers.delete(windowId);
       const hadReopened = this.reopened.delete(windowId);
@@ -1870,7 +1927,8 @@ export class PinManager {
       if (entries) this.seenSessions = sessions ? new Set(closed.map((w) => w.sessionId)) : null;
       this.pruneClosed(this.seenSessions ?? undefined);
       if (layout && this.setupLayout(layout.id)) {
-        if (this.deps.windowIdentity) this.recentlyClosed.set(layout.id, { windowId });
+        if (this.deps.windowIdentity)
+          this.recentlyClosed.set(layout.id, evidence ? { windowId, evidence } : { windowId });
         else if (sessionId && evidence)
           this.recentlyClosed.set(layout.id, {
             windowId,
@@ -1962,10 +2020,15 @@ export class PinManager {
       if (this.closed.has(id) || this.incognitoOf(id) !== false || (l && !isEmptyLayout(l)))
         continue;
       const tag = await api.get(id).catch(() => null);
-      for (const [layoutId, { windowId: source }] of this.recentlyClosed) {
+      for (const [layoutId, { windowId: source, evidence }] of this.recentlyClosed) {
         if (tag !== windowIdentity(source, layoutId)) continue;
-        if (this.bindReopened(id, source, layoutId, this.deps.store.snapshot(id).tabs))
+        const layout = this.setupLayout(layoutId);
+        const tabs = this.deps.store.snapshot(id).tabs;
+        const bind = layout && evidence && ownerBind(evidence, flattenItems(layout), tabs);
+        if (this.bindReopened(id, source, layoutId, tabs, bind || undefined)) {
+          if (evidence) this.reopenOwners.set(id, evidence);
           matched.push(id);
+        }
         break;
       }
     }
@@ -2021,7 +2084,7 @@ export class PinManager {
         if (this.stamped.get(windowId) === tag) this.stamped.delete(windowId);
       });
     }
-    if (!this.deps.recentlyClosed) return;
+    if (!this.closeEvidence) return;
     const evidence = captureClose(l, this.deps.store.snapshot(windowId).tabs);
     const old = this.closeContents.get(windowId);
     if (
@@ -2048,6 +2111,7 @@ export class PinManager {
     for (const [w, until] of this.reopened) {
       if (until <= now) {
         this.reopened.delete(w);
+        this.reopenOwners.delete(w);
         this.markDirty(true);
       }
     }
@@ -2087,7 +2151,7 @@ export class PinManager {
           this.setupLayout(layoutId)
         ) {
           if (this.deps.windowIdentity && sessionId === undefined)
-            this.recentlyClosed.set(layoutId, { windowId });
+            this.recentlyClosed.set(layoutId, evidence ? { windowId, evidence } : { windowId });
           else if (
             this.deps.recentlyClosed &&
             typeof sessionId === 'string' &&
@@ -3404,6 +3468,8 @@ export class PinManager {
     }
     const closed = new Map(this.closedPending);
     const applied = new Map(this.appliedPending);
+    const consumed = [...new Set([...this.consumed, ...applied.keys()])];
+    const consumedJson = JSON.stringify(consumed);
     const known = new Set([
       ...this.layouts.keys(),
       ...privateData.layouts.map(({ id }) => id),
@@ -3414,11 +3480,14 @@ export class PinManager {
       // One write moves a setup between the ordinary list and Recovery, so neither a crash
       // nor a failed write can lose it in between.
       if (key === LAYOUTS_KEY && recoveryJson !== this.lastRecovery) items[RECOVERY_KEY] = recovery;
+      // An applied setup's destination and the record that it consumed its source.
+      if (key === LAYOUTS_KEY && consumedJson !== this.lastConsumed) items[APPLIED_KEY] = consumed;
       // Session only, and normal windows only: written with the session layouts.
       if (key === INCOGNITO_LAYOUTS_KEY) items[CLOSED_KEY] = closeRecord;
       try {
         await this.deps.storage[area].set(items);
         if (RECOVERY_KEY in items) this.lastRecovery = recoveryJson;
+        if (APPLIED_KEY in items) this.lastConsumed = consumedJson;
         return true;
       } catch (err) {
         console.warn('[vc] saving layouts failed', key, err);
@@ -3461,6 +3530,7 @@ export class PinManager {
       }
       this.sessionLayoutIds = new Set(data.layouts.map(({ id }) => id));
       this.sessionPending = pendingIds(data);
+      for (const id of this.consumed) if (!this.sessionLayoutIds.has(id)) this.consumed.delete(id);
       // The next successful local save must also clean up the temporary copies.
       if (kept) this.dirty.session = true;
       return true;
@@ -3476,8 +3546,10 @@ export class PinManager {
       if (local && localSaved) {
         for (const [id, w] of closed)
           if (this.closedPending.get(id) === w) this.closedPending.delete(id);
-        for (const [id, x] of applied)
+        for (const [id, x] of applied) {
+          this.consumed.add(id);
           if (this.appliedPending.get(id) === x) this.appliedPending.delete(id);
+        }
       }
       // An earlier snapshot's failed local write also leaves local storage behind.
       const copies = !localSaved || this.dirty.local;

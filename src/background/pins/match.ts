@@ -136,6 +136,8 @@ function candidatesFor(
         unknownPinSlots += MAX_ITEMS;
         unresolvedWindows.add(peer.windowId);
         if (peer.windowId !== window.windowId) unresolvedPeerPins += MAX_ITEMS;
+        // Cached pins of an unread window are possible sightings only, never confirmed copies.
+        continue;
       }
       const peerUrls = new Set<string>();
       for (const tab of peer.pinned) {
@@ -155,7 +157,7 @@ function candidatesFor(
           (peer) =>
             peer.incognito === window.incognito &&
             unresolvedWindows.has(peer.windowId) &&
-            !peer.pinned.some((tab) => tab.url && normalise(tab.url) === url),
+            (peer.missing || !peer.pinned.some((tab) => tab.url && normalise(tab.url) === url)),
         );
       }
       return unresolvedWindows.size >= 2;
@@ -166,6 +168,11 @@ function candidatesFor(
     const live = new Set(liveUrls.filter((url) => !copied(url)));
     const unknownUrls = urls.length - liveUrls.length;
     const byId = new Map(knownPins.map((t) => [t.id, normalise(t.url)]));
+    // `pair` walks pins in order, so an unresolved pin can take an item before a later pin does.
+    const firstUnknown = pinned.findIndex((t) => !t.url);
+    const displaceable = new Set(
+      firstUnknown < 0 ? [] : pinned.slice(firstUnknown).map((t) => t.id),
+    );
     const pinNeed = Math.max(1, Math.ceil(pinned.length / 2));
     for (const { layout, items } of flat) {
       if (layout.incognito !== window.incognito) continue;
@@ -176,22 +183,24 @@ function candidatesFor(
       const knownHits = hits.filter((url) => !couldBeCopied(url)).length;
       const possibleHits = Math.min(saved.size, hits.length + unknownUrls);
       const exact = new Map<string, number>();
+      const sure = new Map<string, number>();
       for (const item of items) {
         const id = bind.get(item.id);
         const url = id === undefined ? undefined : byId.get(id);
-        if (
-          url !== undefined &&
-          !copied(url) &&
-          (normalise(item.homeUrl) === url || normalise(item.lastUrl) === url)
-        ) {
+        const home = normalise(item.homeUrl);
+        const last = normalise(item.lastUrl);
+        if (url !== undefined && !copied(url) && (home === url || last === url)) {
           exact.set(url, (exact.get(url) ?? 0) + 1);
+          // An earlier unresolved pin showing the item's other URL would take the item.
+          if (home === last || !displaceable.has(id as number))
+            sure.set(url, (sure.get(url) ?? 0) + 1);
         }
       }
       let distinctive = 0;
+      for (const count of exact.values()) distinctive += count;
       let certainDistinct = 0;
       // A missing peer pin can make at most one distinct exact URL shared.
-      for (const [index, count] of [...exact.values()].sort((a, b) => b - a).entries()) {
-        distinctive += count;
+      for (const [index, count] of [...sure.values()].sort((a, b) => b - a).entries()) {
         if (index >= unresolvedPeerPins) certainDistinct += count;
       }
       const possibleDistinct = Math.min(items.length, distinctive + unknownPins);

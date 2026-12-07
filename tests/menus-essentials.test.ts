@@ -97,6 +97,19 @@ describe('essentialMenu', () => {
     expect(items.get('Close tab')?.disabled).toBe(true);
   });
 
+  it('re-homes a dormant item whose home is still the new-tab page', () => {
+    for (const homeUrl of ['chrome://newtab/', 'about:newtab']) {
+      const dormant = (lastUrl: string) =>
+        menuFor(item({ tabId: null, homeUrl, lastUrl }), null).items;
+      const real = dormant('https://mail.example.com/sent');
+      expect(real.get('Set this page as home')?.disabled).toBe(false);
+      expect(real.get('Back to home URL')?.disabled).toBe(true);
+      // Neither is a page worth keeping as home.
+      for (const blank of [homeUrl, 'about:blank'])
+        expect(dormant(blank).get('Set this page as home')?.disabled).toBe(true);
+    }
+  });
+
   it('a discarded tab cannot be suspended again', () => {
     const { items } = menuFor(item(), tab(7, { discarded: true }));
     expect(items.get('Suspend')?.disabled).toBe(true);

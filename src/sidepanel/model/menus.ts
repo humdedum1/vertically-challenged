@@ -488,6 +488,10 @@ function launcherItems(c: {
   const itemId = item.id;
   // Mirrors pinSetHome in the worker: the live URL, else where the item was last.
   const current = tab?.url ?? item.lastUrl;
+  // A new-tab home can't be returned to, but any real page can still replace it.
+  const canSetHome = isNewTabUrl(item.homeUrl)
+    ? !!current && !isNewTabUrl(current) && current !== 'about:blank'
+    : awayFromHome(current, item.homeUrl);
   return [
     { type: 'item', label: 'Open', onselect: () => c.send({ type: 'pinOpen', windowId, itemId }) },
     {
@@ -508,7 +512,7 @@ function launcherItems(c: {
     {
       type: 'item',
       label: 'Set this page as home',
-      disabled: !awayFromHome(current, item.homeUrl),
+      disabled: !canSetHome,
       onselect: () => c.send({ type: 'pinSetHome', windowId, itemId }),
     },
     SEP,

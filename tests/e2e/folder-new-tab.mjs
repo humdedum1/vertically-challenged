@@ -108,17 +108,27 @@ await api(async () => {
 });
 await sleep(500);
 await send({ type: 'pinOpen', windowId: win, itemId: untouched.id });
-await sleep(1500);
-const reopened = (await layout()).pinned[0].children[2];
-const pinnedIds = await api(
-  async (w) => (await chrome.tabs.query({ windowId: w, pinned: true })).map((t) => t.id),
-  win,
+const boundPinned = async () => {
+  const item = (await layout()).pinned[0].children[2];
+  const pinnedIds = await api(
+    async (w) => (await chrome.tabs.query({ windowId: w, pinned: true })).map((t) => t.id),
+    win,
+  );
+  return pinnedIds.includes(item.tabId) ? item.tabId : null;
+};
+await waitFor(
+  'the reopened new-tab pin is pinned and bound',
+  async () => (await boundPinned()) !== null,
+  15_000,
 );
-check(
-  reopened.tabId !== null && pinnedIds.includes(reopened.tabId),
-  'the reopened new-tab pin stays pinned and bound',
-  JSON.stringify({ reopened, pinnedIds }),
-);
+// The unwanted swap would come after the create, so the same binding has to hold.
+const reopenedId = await boundPinned();
+let held = reopenedId !== null;
+for (let t = 0; held && t < 1500; t += 100) {
+  await sleep(100);
+  held = (await boundPinned()) === reopenedId;
+}
+check(held, 'the reopened new-tab pin stays pinned and bound', JSON.stringify(await layout()));
 
 await close();
 finish();

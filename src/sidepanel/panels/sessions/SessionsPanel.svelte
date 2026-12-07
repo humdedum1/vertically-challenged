@@ -181,6 +181,23 @@ function applySetup(u: SetupSummary): void {
   status = `Applying “${u.name}” to this window…`;
 }
 
+/** The tie automatic matching left between this window and the setup, if any (#112). */
+function tieOf(u: SetupSummary): { windowId: number; token: string } | undefined {
+  return tabState.incognito === false
+    ? u.restore?.find((r) => r.windowId === tabState.windowId)
+    : undefined;
+}
+
+function matchSetup(u: SetupSummary, tie: { windowId: number; token: string }): void {
+  tabState.send({
+    type: 'setupAssociate',
+    setupId: u.id,
+    windowId: tie.windowId,
+    token: tie.token,
+  });
+  status = `Matching “${u.name}” to this window…`;
+}
+
 function startRenameSetup(u: SetupSummary): void {
   confirmDeleteSetup = null;
   renamingSetup = { id: u.id, value: u.name };
@@ -267,6 +284,7 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
   </SegmentCard>
 
   {#snippet setupRow(u: SetupSummary)}
+    {@const tie = tieOf(u)}
     <li class="item">
       <div class="head">
         <div class="meta setup-meta">
@@ -314,7 +332,13 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
         <div class="actions setup-actions" role="group" aria-label="Actions for {u.name}">
           <Button variant="tonal" onclick={() => openSetup(u)}>Open in new window</Button>
           <!-- An incognito window's layout is session-only; the worker refuses there too. -->
-          {#if tabState.incognito === false}
+          {#if tie}
+            <Button
+              variant="tonal"
+              aria-label="Match this window to {u.name}"
+              onclick={() => matchSetup(u, tie)}>Match this window</Button
+            >
+          {:else if tabState.incognito === false}
             <Button variant="text" onclick={() => applySetup(u)}>Apply to this window</Button>
           {/if}
           <Button variant="text" onclick={() => startRenameSetup(u)}>Rename</Button>
@@ -335,6 +359,9 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
     {#if setups.length === 0}
       <p class="message">No saved window setups — closing a window that has Staples or folders saves it here.</p>
     {:else}
+      {#if setups.some((u) => tieOf(u))}
+        <p class="message">Automatic matching couldn't tell which saved setup belongs to this window. Choose “Match this window” on the right one.</p>
+      {/if}
       <ul class="list setups" aria-label="Window setups">
         {#each ordinarySetups as u (u.id)}{@render setupRow(u)}{/each}
       </ul>

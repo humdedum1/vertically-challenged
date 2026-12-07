@@ -4174,3 +4174,178 @@ describe('restart matching binds only a confirmed unique match (#110)', () => {
     ]);
   });
 });
+
+describe('Match this window binds a setup automatic matching left tied (#112)', () => {
+  const work = () =>
+    layout(1, [item('ia', 'https://a.com/'), item('ib', 'https://b.com/')], {
+      name: 'Work',
+      lastUsed: 5,
+      essentials: [item('is', 'https://staple.test/')],
+    });
+  const changed = 'The window or setup changed. Choose a setup again in Window setups.';
+
+  /** Windows 7 and 8 both show Work's pins, so restart matching leaves Work tied with both. */
+  async function tied(o: { incognito?: number[]; session?: Record<string, unknown> } = {}) {
+    const saved = work();
+    const t = setup({
+      windows: {
+        7: [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')],
+        8: [pinned(20, 8, 'https://a.com/'), pinned(21, 8, 'https://b.com/')],
+        9: [pinned(30, 9, 'https://a.com/', { incognito: true })],
+      },
+      incognito: [9],
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+      session: o.session,
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const token = (w: number) =>
+      pins
+        .setups()
+        .find((s) => s.id === saved.id)
+        ?.restore?.find((r) => r.windowId === w)?.token;
+    return { t, pins, saved, token };
+  }
+
+  /** The setup is still saved exactly once, unbound, with its name, Staples and item ids. */
+  async function expectKept(t: ReturnType<typeof setup>, pins: PinManager, saved: WindowLayout) {
+    await settle();
+    expect(pins.setups().filter((s) => s.id === saved.id)).toHaveLength(1);
+    for (const w of [7, 8, 9]) expect(pins.layoutOf(w).id).not.toBe(saved.id);
+    const persisted = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    const kept = persisted.layouts.filter((l) => l.id === saved.id);
+    expect(kept).toHaveLength(1);
+    expect(kept[0]?.name).toBe('Work');
+    expect(flattenItems(kept[0] as WindowLayout).map((i) => [i.id, i.tabId])).toEqual([
+      ['is', null],
+      ['ia', null],
+      ['ib', null],
+    ]);
+    expect(persisted.bindings.some((b) => b.layoutId === saved.id)).toBe(false);
+  }
+
+  it('offers the tie to both windows and binds the setup to the chosen one', async () => {
+    const { t, pins, saved, token } = await tied();
+    expect(token(7)).toMatch(/^[0-9a-f]{16}$/);
+    expect(token(8)).toMatch(/^[0-9a-f]{16}$/);
+    expect(token(9)).toBeUndefined();
+
+    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(true);
+    await settle();
+    const l = pins.layoutOf(7);
+    expect([l.id, l.name]).toEqual([saved.id, 'Work']);
+    expect(l.essentials.map((i) => i.id)).toEqual(['is']);
+    expect(flattenItems(l).map((i) => [i.id, i.tabId])).toEqual([
+      ['is', null],
+      ['ia', 10],
+      ['ib', 11],
+    ]);
+    // Bound once, to window 7 only, and no longer offered anywhere.
+    expect(pins.layoutOf(8).id).not.toBe(saved.id);
+    expect(pins.setups().map((s) => s.id)).not.toContain(saved.id);
+    const persisted = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    expect(persisted.layouts.filter((x) => x.id === saved.id)).toHaveLength(1);
+    expect(persisted.bindings.filter((b) => b.layoutId === saved.id)).toHaveLength(1);
+  });
+
+  it('binds nothing for a stale token or another window’s token', async () => {
+    const { t, pins, saved, token } = await tied();
+    const first = token(7) as string;
+    const commands = {} as CommandDeps;
+    // The other window's token never binds this one.
+    expect(await pins.associateSetup(saved.id, 7, token(8) as string)).toBe(false);
+    // Window 7 changes after the panel showed the choice.
+    t.resync(7, [
+      pinned(10, 7, 'https://a.com/'),
+      pinned(11, 7, 'https://b.com/'),
+      pinned(12, 7, 'https://new.test/'),
+    ]);
+    await pins.afterFlush([7]);
+    expect(
+      await runPinCommand(
+        { type: 'setupAssociate', setupId: saved.id, windowId: 7, token: first },
+        pins,
+        commands,
+        false,
+      ),
+    ).toBe(changed);
+    // The setup changes too.
+    const second = token(7) as string;
+    expect(second).not.toBe(first);
+    await pins.renameSetup(saved.id, 'Work 2');
+    expect(await pins.associateSetup(saved.id, 7, second)).toBe(false);
+    await pins.renameSetup(saved.id, 'Work');
+    await expectKept(t, pins, saved);
+
+    // The current token still binds, keeping the pin the browser added natively (#55's limit).
+    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(true);
+    await settle();
+    expect(flattenItems(pins.layoutOf(7)).map((i) => i.tabId)).toEqual([null, 10, 11, 12]);
+  });
+
+  it('refuses an incognito window', async () => {
+    const { t, pins, saved, token } = await tied();
+    const commands = {} as CommandDeps;
+    const normal = token(7) as string;
+    expect(
+      await runPinCommand(
+        { type: 'setupAssociate', setupId: saved.id, windowId: 9, token: normal },
+        pins,
+        commands,
+        true,
+      ),
+    ).toBe("Saved setups can't be applied to incognito windows");
+    expect(await pins.associateSetup(saved.id, 9, normal)).toBe(false);
+    expect(pins.layoutOf(9).incognito).toBe(true);
+    expect(flattenItems(pins.layoutOf(9)).map((i) => i.id)).not.toContain('ia');
+    await expectKept(t, pins, saved);
+  });
+
+  it('refuses a window that already has a setup of its own', async () => {
+    const { t, pins, saved, token } = await tied();
+    const stale = token(7) as string;
+    await runPinCommand(
+      { type: 'renameWindow', windowId: 7, name: 'Mine' },
+      pins,
+      {} as CommandDeps,
+    );
+    await settle();
+    const own = pins.layoutOf(7);
+    expect(token(7)).toBeUndefined();
+    expect(await pins.associateSetup(saved.id, 7, stale)).toBe(false);
+    await settle();
+    expect(pins.layoutOf(7)).toEqual(own);
+    await expectKept(t, pins, saved);
+    // Window 8 can still take it.
+    expect(token(8)).toBeDefined();
+  });
+
+  it('points Apply at Match this window instead of copying the setup', async () => {
+    const { t, pins, saved } = await tied();
+    expect(
+      await runPinCommand(
+        { type: 'setupApply', setupId: saved.id, windowId: 7 },
+        pins,
+        {} as CommandDeps,
+        false,
+      ),
+    ).toMatch(/Match this window/);
+    expect(flattenItems(pins.layoutOf(7)).map((i) => i.id)).not.toContain('ia');
+    await expectKept(t, pins, saved);
+  });
+
+  it('keeps the choice across a worker wake', async () => {
+    const first = await tied();
+    const late = first.t.session.data.get(LATE_KEY) as { ties?: unknown };
+    expect(late.ties).toEqual([
+      [7, first.saved.id],
+      [8, first.saved.id],
+    ]);
+    const { pins, saved, token } = await tied({
+      session: { [ALIVE_KEY]: true, [LATE_KEY]: { until: 0, ties: late.ties } },
+    });
+    expect(await pins.associateSetup(saved.id, 8, token(8) as string)).toBe(true);
+    expect(pins.layoutOf(8).id).toBe(saved.id);
+  });
+});

@@ -128,6 +128,8 @@ export type PanelMessage =
   | { type: 'setWindowCollapsed'; windowId: number; otherWindowId: number; collapsed: boolean }
   | { type: 'setupOpen'; setupId: string }
   | { type: 'setupApply'; setupId: string; windowId: number }
+  /** "Match this window": `token` names the tie the panel showed (SetupSummary.restore). */
+  | { type: 'setupAssociate'; setupId: string; windowId: number; token: string }
   | { type: 'setupRename'; setupId: string; name: string }
   | { type: 'setupDelete'; setupId: string }
   /**
@@ -194,6 +196,7 @@ export type PinMessage = Extract<
       | 'setWindowCollapsed'
       | 'setupOpen'
       | 'setupApply'
+      | 'setupAssociate'
       | 'setupRename'
       | 'setupDelete';
   }
@@ -219,6 +222,7 @@ const PIN_TYPES = new Set<string>([
   'setWindowCollapsed',
   'setupOpen',
   'setupApply',
+  'setupAssociate',
   'setupRename',
   'setupDelete',
 ] satisfies PinMessage['type'][]);
@@ -257,6 +261,8 @@ export interface SetupSummary {
   lastUsed: number;
   /** Past the setup cap: kept in the local Recovery list, never synced or backed up. */
   recovered?: true;
+  /** Windows automatic matching left tied with this setup, each with its current token. */
+  restore?: { windowId: number; token: string }[];
 }
 
 const MAX_IDS = 5000;
@@ -422,6 +428,13 @@ function parsePinMessage(m: Record<string, unknown>): PinMessage | null {
     case 'setupApply':
       return isNodeId(m.setupId) && isId(m.windowId)
         ? { type: 'setupApply', setupId: m.setupId, windowId: m.windowId }
+        : null;
+    case 'setupAssociate':
+      return isNodeId(m.setupId) &&
+        isId(m.windowId) &&
+        typeof m.token === 'string' &&
+        /^[0-9a-f]{16}$/.test(m.token)
+        ? { type: 'setupAssociate', setupId: m.setupId, windowId: m.windowId, token: m.token }
         : null;
     case 'setupRename':
       return isNodeId(m.setupId) && isLayoutName(m.name)

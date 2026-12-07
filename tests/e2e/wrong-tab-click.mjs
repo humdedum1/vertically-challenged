@@ -80,6 +80,16 @@ try {
     await waitUntil(page, () => document.querySelector('[role=tree]').scrollTop > 0);
   }
 
+  // --- 1b. Tabbing in from outside: the same two focus events, no press after them. The
+  // focused row is revealed on entry, not only on the next arrow key.
+  await scrollUpTo(0);
+  await page.evaluate(() => {
+    window.dispatchEvent(new FocusEvent('focus'));
+    document.querySelector('[role=tree]').dispatchEvent(new FocusEvent('focus'));
+  });
+  await waitUntil(page, () => document.querySelector('[role=tree]').scrollTop > 0);
+  check((await scrollTop()) > 0, 'tabbing into the panel reveals the focused row on entry');
+
   // --- 2. Focus moving to the tree inside the panel (keyboard) still reveals the focused row.
   await scrollUpTo(0);
   await page.evaluate(() => {

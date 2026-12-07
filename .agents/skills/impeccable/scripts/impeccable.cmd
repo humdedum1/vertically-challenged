@@ -56,6 +56,8 @@ if not errorlevel 1 goto run
 if not "%IMPECCABLE_ALLOW_DOWNLOAD%"=="1" goto download_disabled
 if not exist "%system_tools%\curl.exe" goto curl_missing
 if not defined IMPECCABLE_DOWNLOAD_BASE set "IMPECCABLE_DOWNLOAD_BASE=https://github.com/pbakaus/impeccable/releases/download"
+set "download_base=%IMPECCABLE_DOWNLOAD_BASE%"
+if "%download_base:~-1%"=="/" set "download_base=%download_base:~0,-1%"
 set "staging_root=%cache_version%"
 if exist "%staging_root%\" goto cache_ready
 mkdir "%staging_root%" >nul 2>nul
@@ -67,7 +69,7 @@ set "part=%staging%\impeccable.exe"
 rem Redirection failures do not reliably update ERRORLEVEL in cmd.exe;
 rem branch on the command's failure directly.
 (type nul >"%part%") 2>nul || goto staging_write_failed
-set "url=%IMPECCABLE_DOWNLOAD_BASE%/engine-v%version%/%asset%"
+set "url=%download_base%/engine-v%version%/%asset%"
 if not defined expected goto fetch_x64
 call :fetch_url
 if not errorlevel 1 goto verify
@@ -76,7 +78,7 @@ if not defined expected_x64 goto download_failed
 set "asset=impeccable-windows-x64.exe"
 set "cached=%cache_version%\%asset%"
 set "expected=%expected_x64%"
-set "url=%IMPECCABLE_DOWNLOAD_BASE%/engine-v%version%/%asset%"
+set "url=%download_base%/engine-v%version%/%asset%"
 call :fetch_url
 if errorlevel 1 goto download_failed
 
@@ -94,28 +96,31 @@ if errorlevel 1 exit /b 127
 if not defined actual goto verify_refuse
 if /I "%actual%"=="%expected%" goto place
 call :discard_staging
-echo impeccable: checksum mismatch downloading "%url%" 1>&2
+echo impeccable: checksum mismatch downloading %asset% 1>&2
 exit /b 127
 
 :verify_refuse
 call :check_download
 if errorlevel 1 exit /b 127
 call :discard_staging
-echo impeccable: cannot verify "%url%" (certutil could not hash it); refusing the unverified download 1>&2
+echo impeccable: cannot verify %asset% (certutil could not hash it); refusing the unverified download 1>&2
 exit /b 127
 
 :fetch_url
 set "http_status="
 set "effective_url="
 set "download_host="
-set "curl_error="
+set "fetch_result=1"
 pushd "%system_tools%" >nul 2>nul || exit /b 1
-"%system_tools%\curl.exe" -q -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 1 --retry-max-time 30 -w "%%{http_code} %%{url_effective} %%{errormsg}" -o "%part%" -- "%url%" >"%staging%\http.txt" 2>nul
+rem Curl error text can contain credentials. Collect only status and redirect metadata.
+rem -g keeps braces and brackets in a mirror URL literal.
+"%system_tools%\curl.exe" -q -g -fsSL --connect-timeout 10 --max-time 90 --retry 2 --retry-delay 1 --retry-max-time 30 -w "%%{http_code} %%{url_effective}" -o "%part%" -- "%url%" >"%staging%\http.txt" 2>nul
 set "fetch_result=%errorlevel%"
 popd
 for /f "usebackq tokens=1" %%a in ("%staging%\http.txt") do set "http_status=%%a"
 for /f "usebackq tokens=2" %%a in ("%staging%\http.txt") do set "effective_url=%%a"
-for /f "usebackq tokens=2,*" %%a in ("%staging%\http.txt") do set "curl_error=%%b"
+rem The effective URL can carry the mirror's credentials: do not leave it on disk.
+del "%staging%\http.txt" >nul 2>nul
 exit /b %fetch_result%
 
 :read_expected
@@ -188,12 +193,12 @@ exit /b 0
 
 :download_missing
 call :discard_staging
-echo impeccable: download completed but the file was removed before execution: "%url%"; check your antivirus quarantine or logs. Refusing to continue; do not disable protection. 1>&2
+echo impeccable: download completed but the file was removed before execution (%asset%); check your antivirus quarantine or logs. Refusing to continue; do not disable protection. 1>&2
 exit /b 127
 
 :download_empty
 call :discard_staging
-echo impeccable: downloaded file is empty: "%url%"; refusing the unverified download 1>&2
+echo impeccable: downloaded file is empty (%asset%); refusing the unverified download 1>&2
 exit /b 127
 
 :discard_staging
@@ -224,7 +229,7 @@ exit /b 127
 call :check_download
 if errorlevel 1 exit /b 127
 call :discard_staging
-echo impeccable: could not cache the verified download: "%url%" 1>&2
+echo impeccable: could not cache the verified download: %asset% 1>&2
 exit /b 127
 
 :run
@@ -273,14 +278,29 @@ if /I "!download_host!"=="github.com" goto download_github
 if /I "!download_host:~-11!"==".github.com" goto download_github
 if /I "!download_host!"=="githubusercontent.com" goto download_github
 if /I "!download_host:~-22!"==".githubusercontent.com" goto download_github
-echo impeccable: could not download engine %version%: !download_host! is failing right now (HTTP !http_status!), a server error on !download_host!'s side. Try again later. 1>&2
+echo impeccable: could not download engine %version% (%asset%): the release server returned HTTP !http_status!. Try again later. 1>&2
 exit /b 127
 :download_github
-echo impeccable: could not download engine %version%: GitHub's downloads are failing right now (HTTP !http_status! from !download_host!). This is an outage on GitHub's side, not a problem with your setup or the CLI, so updating won't help. Check https://www.githubstatus.com and run the same command again once GitHub has recovered. 1>&2
+echo impeccable: could not download engine %version%: GitHub's downloads are failing right now (HTTP !http_status!). This is an outage on GitHub's side, not a problem with your setup or the CLI, so updating won't help. Check https://www.githubstatus.com and run the same command again once GitHub has recovered. 1>&2
 exit /b 127
 :download_generic
-if defined curl_error set "curl_error=: !curl_error!"
-echo impeccable: could not download engine %version% from !url! (curl exit %fetch_result%!curl_error!); check network access and the release URL. 1>&2
+set "http_context="
+if defined http_status if not "!http_status!"=="000" set "http_context=, HTTP !http_status!"
+rem Name the failure category from the exit code, as the sh launcher does.
+if "%fetch_result%"=="5" set "http_context=!http_context!, proxy DNS lookup failed"
+if "%fetch_result%"=="6" set "http_context=!http_context!, DNS lookup failed"
+if "%fetch_result%"=="7" set "http_context=!http_context!, connection failed"
+if "%fetch_result%"=="28" set "http_context=!http_context!, timed out"
+if "%fetch_result%"=="35" set "http_context=!http_context!, TLS handshake failed"
+if "%fetch_result%"=="47" set "http_context=!http_context!, too many redirects"
+if "%fetch_result%"=="51" set "http_context=!http_context!, TLS certificate verification failed"
+if "%fetch_result%"=="52" set "http_context=!http_context!, network failure"
+if "%fetch_result%"=="55" set "http_context=!http_context!, network failure"
+if "%fetch_result%"=="56" set "http_context=!http_context!, network failure"
+if "%fetch_result%"=="58" set "http_context=!http_context!, TLS client certificate problem"
+if "%fetch_result%"=="60" set "http_context=!http_context!, TLS certificate verification failed"
+if "%fetch_result%"=="77" set "http_context=!http_context!, TLS CA bundle unreadable"
+echo impeccable: could not download engine %version% (%asset%) (curl exit %fetch_result%!http_context!); check network access and the release URL. 1>&2
 endlocal
 
 :setup_failed

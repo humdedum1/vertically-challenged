@@ -89,11 +89,13 @@ function setup(
     workspaces: o.workspaces ?? [ws('laaaaaaaaaa')],
     sessions: o.sessions ?? [],
     prefs: o.prefs ?? { workspaces: true, sessions: true },
+    held: new Set<string>(),
   };
   const p = createSyncPublisher({
     sync,
     local,
     workspaces: async () => state.workspaces,
+    held: async () => state.held,
     sessions: async () => state.sessions,
     settings: async () => ({ intervalMinutes: 1, ...state.prefs }),
     platform: async () => 'linux',
@@ -285,6 +287,129 @@ describe('sync publisher', () => {
   });
 });
 
+describe('sync publisher while a window is uncertain (#61)', () => {
+  const A = 'laaaaaaaaaa';
+  const B = 'lbbbbbbbbbb';
+  const C = 'lcccccccccc';
+  const published = async (sync: ReturnType<typeof area>) =>
+    (await readSync(await sync.get(null))).docs[0]?.workspaces ?? [];
+
+  it('keeps a held workspace’s last published entry instead of downgrading it', async () => {
+    const { p, sync, state } = setup({ workspaces: [ws(A, 3), ws(B)] });
+    await p.now();
+    const before = (await published(sync)).find((w) => w.id === A);
+    // A restoring window has not claimed A yet: the layout alone would publish as a setup.
+    state.workspaces = [ws(B), { ...ws(A, 1), kind: 'setup' }, { ...ws(C), kind: 'setup' }];
+    state.held = new Set([A]);
+    await p.now();
+    const after = await published(sync);
+    expect(after.map((w) => [w.id, w.kind])).toEqual([
+      [B, 'window'],
+      [A, 'window'],
+      [C, 'setup'],
+    ]);
+    expect(after[1]).toEqual(before);
+  });
+
+  it('keeps a held workspace the current state leaves out', async () => {
+    const { p, sync, state } = setup({ workspaces: [ws(A, 3), ws(B)] });
+    await p.now();
+    state.workspaces = [ws(B)];
+    state.held = new Set([A]);
+    await p.now();
+    expect((await published(sync)).map((w) => w.id)).toEqual([B, A]);
+  });
+
+  it('publishes the current state once the window settles', async () => {
+    const { p, sync, state } = setup({ workspaces: [ws(A, 3), ws(B)] });
+    await p.now();
+    state.workspaces = [ws(B), { ...ws(A, 1), kind: 'setup' }];
+    state.held = new Set([A]);
+    await p.now();
+    state.held = new Set();
+    await p.now();
+    const after = await published(sync);
+    expect(after.map((w) => [w.id, w.kind])).toEqual([
+      [B, 'window'],
+      [A, 'setup'],
+    ]);
+  });
+
+  describe('at the budget edges (#71)', () => {
+    const id = (i: number) => `l${String(i).padStart(10, '0')}`;
+    /** A window whose random URLs barely compress, so a few dozen fill the byte budget. */
+    const noisy = (wid: string, n = 30): SyncWorkspace => {
+      const l = layout(wid, n);
+      l.essentials = l.essentials.map((e) => {
+        const url = `https://${crypto.randomUUID()}.example/${crypto.randomUUID()}`;
+        return { ...e, homeUrl: url, lastUrl: url, title: crypto.randomUUID() };
+      });
+      return { ...ws(wid), window: savedFromLayout(l) };
+    };
+
+    it('keeps a held entry when open windows fill the byte budget', async () => {
+      const { p, sync, state, local } = setup({ workspaces: [noisy(A), ws(B)], sessions: [] });
+      await p.now();
+      const before = (await published(sync)).find((w) => w.id === A);
+      if (!before) throw new Error('Expected A in the first document');
+      const windows = Array.from({ length: 60 }, (_, i) => noisy(id(i)));
+      state.workspaces = [...windows, { ...ws(A, 1), kind: 'setup' }];
+      state.held = new Set([A]);
+      await p.now();
+      const after = await published(sync);
+      expect((await status(local)).omitted.workspaces).toBeGreaterThan(0);
+      expect(after.at(-1)).toEqual(before);
+      // fitDoc skips a window that doesn't fit and tries later ones, so the accepted
+      // windows need not be a prefix; they keep their input order.
+      const accepted = new Set(after.slice(0, -1).map((w) => w.id));
+      expect(after.slice(0, -1).map((w) => w.id)).toEqual(
+        windows.filter((w) => accepted.has(w.id)).map((w) => w.id),
+      );
+    });
+
+    it('keeps a held entry when open windows reach 100 workspaces', async () => {
+      const { p, sync, state, local } = setup({ workspaces: [ws(A, 3)], sessions: [] });
+      await p.now();
+      const before = (await published(sync)).find((w) => w.id === A);
+      const windows = Array.from({ length: 100 }, (_, i) => ws(id(i), 1));
+      state.workspaces = [...windows, { ...ws(A, 1), kind: 'setup' }];
+      state.held = new Set([A]);
+      await p.now();
+      const after = await published(sync);
+      expect(after).toHaveLength(100);
+      expect(after.at(-1)).toEqual(before);
+      expect(after.slice(0, -1).map((w) => w.id)).toEqual(windows.slice(0, 99).map((w) => w.id));
+      expect((await status(local)).omitted.workspaces).toBe(1);
+    });
+
+    it('writes at most 100 workspaces and counts the rest as omitted', async () => {
+      const { p, sync, local } = setup({
+        workspaces: Array.from({ length: 101 }, (_, i) => ws(id(i), 1)),
+        sessions: [],
+      });
+      await p.now();
+      expect((await published(sync)).map((w) => w.id)).toEqual(
+        Array.from({ length: 100 }, (_, i) => id(i)),
+      );
+      expect((await status(local)).omitted.workspaces).toBe(1);
+    });
+  });
+
+  it('has nothing to hold on a first publish, and holds nothing when workspaces are off', async () => {
+    const { p, sync, state } = setup({ workspaces: [ws(B)] });
+    state.held = new Set([A]);
+    await p.now();
+    expect((await published(sync)).map((w) => w.id)).toEqual([B]);
+    state.workspaces = [ws(A), ws(B)];
+    state.held = new Set();
+    await p.now();
+    state.held = new Set([A]);
+    state.prefs = { workspaces: false, sessions: true };
+    await p.now();
+    expect(await published(sync)).toEqual([]);
+  });
+});
+
 describe('device identity', () => {
   it('creates one id when first calls overlap', async () => {
     const { p } = setup();
@@ -296,5 +421,30 @@ describe('device identity', () => {
     const { p } = setup();
     await p.rename('Desk');
     expect((await p.device()).name).toBe('Desk');
+  });
+
+  it('skips unpinned, unnamed windows but keeps pinned or named ones', async () => {
+    const empty = (id: string, name: string): SyncWorkspace => ({
+      ...ws(id, 0),
+      name,
+      window: {
+        tabs: [{ url: 'chrome://newtab/', title: 'New Tab', pinned: false, group: null }],
+        groups: [],
+        layout: { essentials: [], pinned: [] },
+      },
+    });
+    const { p, sync } = setup({
+      workspaces: [
+        empty('lbbbbbbbbbb', 'Untitled setup'),
+        empty('lcccccccccc', 'My work'),
+        ws('laaaaaaaaaa'),
+      ],
+    });
+    await p.now();
+    const snap = await readSync(await sync.get(null));
+    expect(snap.docs[0]?.workspaces.map((w) => w.id).sort()).toEqual([
+      'laaaaaaaaaa',
+      'lcccccccccc',
+    ]);
   });
 });

@@ -48,7 +48,8 @@ export class TabState {
   setups = $state.raw<SetupSummary[]>([]);
   status = $state<ConnectionStatus>('connecting');
   error = $state<string | null>(null);
-  windowId: number | null = null;
+  /** This panel's own window; reactive, as looks derived from it read it before start() sets it. */
+  windowId = $state<number | null>(null);
   /** Whether this panel's own window is incognito; null until start() knows. */
   incognito = $state<boolean | null>(null);
 

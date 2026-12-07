@@ -184,6 +184,16 @@ export class TabStore {
     return [...(this.orders.get(windowId) ?? [])];
   }
 
+  /** Order before the next event, when all earlier structural events can be replayed. */
+  orderBeforeEvent(windowId: number, batches: readonly ChangeSet[]): number[] | undefined {
+    const ops: TabOp[] = [];
+    for (const batch of batches) {
+      if (batch.resync.has(windowId) || batch.unlogged.has(windowId)) return undefined;
+      for (const op of batch.ops) if (op.windowId === windowId) ops.push(op);
+    }
+    return this.simulate(windowId, ops, true) ?? undefined;
+  }
+
   groups(windowId: number): readonly GroupInfo[] {
     return this.groupsByWindow.get(windowId) ?? [];
   }
@@ -216,7 +226,11 @@ export class TabStore {
    * against the order it applies to, so an event that the store already reflects (or a
    * missed one) is caught here rather than scrambling the order.
    */
-  private simulate(windowId: number, ops: readonly TabOp[]): number[] | null {
+  private simulate(
+    windowId: number,
+    ops: readonly TabOp[],
+    requireRemovals = false,
+  ): number[] | null {
     const order = [...(this.orders.get(windowId) ?? [])];
     for (const op of ops) {
       switch (op.kind) {
@@ -233,6 +247,7 @@ export class TabStore {
         case 'remove': {
           const i = order.indexOf(op.tabId);
           if (i !== -1) order.splice(i, 1);
+          else if (requireRemovals) return null;
           break;
         }
         case 'detach':

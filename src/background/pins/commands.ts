@@ -150,6 +150,7 @@ export async function runPinCommand(
     }
     case 'folderNewTab': {
       const opened = await pins.openInFolder(msg.windowId, msg.folderId, await deps.newTabUrl());
+      if (opened) await focusWindow(msg.windowId, deps);
       return opened || !isFull(pins, msg.windowId, 1) ? null : FULL;
     }
     case 'clearTabs':

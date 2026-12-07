@@ -537,8 +537,9 @@ export function startBackground(): void {
       console.debug('[vc] child tab placement failed', err),
     );
     // Browser-opened blank tabs (Ctrl+T, + button) are swapped for the configured new-tab URL.
+    // Not pinned ones: those are a pin reopening on its own new-tab home, and a swap unpins it.
     const id = tab.id;
-    if (id !== undefined && isNewTabUrl(tab.pendingUrl ?? tab.url))
+    if (id !== undefined && !tab.pinned && isNewTabUrl(tab.pendingUrl ?? tab.url))
       void settingsNow()
         .then(async ({ tabs }) => {
           if (!tabs.newTabUrl) return;

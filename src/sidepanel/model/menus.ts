@@ -1,5 +1,5 @@
 import type { SortKey } from '../../background/tab-tools';
-import { FIREFOX } from '../../shared/browser-urls';
+import { FIREFOX, isNewTabUrl } from '../../shared/browser-urls';
 import { hostOf, matchesHostPattern } from '../../shared/host-pattern';
 import {
   FOLDER_ICONS,
@@ -455,10 +455,11 @@ export function windowMenu(c: WindowMenuContext): MenuItem[] {
 /**
  * Whether a pinned tab has left its home page. The hash is ignored: single-page apps
  * (mail, chat) rewrite it constantly without the user going anywhere. An empty URL is a
- * tab that hasn't committed yet, not one that navigated away.
+ * tab that hasn't committed yet, not one that navigated away. A new-tab home is not a
+ * page to return to (reconcile replaces it, and Firefox refuses to navigate there).
  */
 export function awayFromHome(url: string, homeUrl: string): boolean {
-  if (!url) return false;
+  if (!url || isNewTabUrl(homeUrl)) return false;
   const strip = (u: string): string => u.split('#', 1)[0] ?? u;
   return strip(url) !== strip(homeUrl);
 }

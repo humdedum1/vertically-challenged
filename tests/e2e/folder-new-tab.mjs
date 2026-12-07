@@ -84,5 +84,41 @@ await waitFor(
   async () => (await layout())?.pinned[0]?.children?.[1]?.homeUrl === 'about:blank#site',
 );
 
+// An untouched new-tab pin reopens as itself even with a custom new-tab URL set, which
+// otherwise swaps the browser's new-tab pages for that URL.
+await page.locator(`#vc-row-f${folderId}`).click({ button: 'right' });
+await page.getByRole('menuitem', { name: 'New tab in folder', exact: true }).click();
+await waitFor(
+  'the folder gets a third item',
+  async () => (await layout())?.pinned[0]?.children?.length === 3,
+);
+const untouched = (await layout()).pinned[0].children[2];
+await api((id) => chrome.tabs.remove(id), untouched.tabId);
+// Closed this soon, the tab can still be pending, which holds its binding up to 5 s.
+await waitFor(
+  'its item goes dormant',
+  async () => (await layout())?.pinned[0]?.children?.[2]?.tabId === null,
+  15_000,
+);
+await api(async () => {
+  const { settings } = await chrome.storage.sync.get('settings');
+  await chrome.storage.sync.set({
+    settings: { ...settings, tabs: { ...settings?.tabs, newTabUrl: 'about:blank#custom' } },
+  });
+});
+await sleep(500);
+await send({ type: 'pinOpen', windowId: win, itemId: untouched.id });
+await sleep(1500);
+const reopened = (await layout()).pinned[0].children[2];
+const pinnedIds = await api(
+  async (w) => (await chrome.tabs.query({ windowId: w, pinned: true })).map((t) => t.id),
+  win,
+);
+check(
+  reopened.tabId !== null && pinnedIds.includes(reopened.tabId),
+  'the reopened new-tab pin stays pinned and bound',
+  JSON.stringify({ reopened, pinnedIds }),
+);
+
 await close();
 finish();

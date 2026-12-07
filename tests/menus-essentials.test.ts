@@ -44,6 +44,11 @@ describe('awayFromHome', () => {
   it('an empty URL (tab still committing) is not away', () => {
     expect(awayFromHome('', 'https://a.com/x')).toBe(false);
   });
+
+  it('has nowhere to go while the home is still the new-tab page', () => {
+    expect(awayFromHome('about:blank', 'about:newtab')).toBe(false);
+    expect(awayFromHome('about:blank', 'chrome://newtab/')).toBe(false);
+  });
 });
 
 describe('essentialMenu', () => {

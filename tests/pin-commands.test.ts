@@ -695,6 +695,8 @@ describe('folders', () => {
     // In Chrome's strip it sits after the folder's live tabs, before the next pin.
     expect(s.order(1)).toEqual([1, 2, 900, 4, 3]);
     expect(s.tabs.get(1)?.find((t) => t.id === 900)).toMatchObject({ pinned: true, active: true });
+    // The panel may show a folder of another window, so that window comes forward too.
+    expect(s.calls).toContain('windows.update 1 {"focused":true}');
   });
 
   it('folderNewTab opens the custom new-tab URL when one is set', async () => {
@@ -746,6 +748,7 @@ describe('folders', () => {
     const msg = { type: 'folderNewTab', windowId: 1, folderId: FO('x') } as const;
     await expect(runPinCommand(msg, s.pins, s.deps)).rejects.toThrow('Illegal URL');
     expect(flattenItems(s.pins.layoutOf(1))).toHaveLength(4);
+    expect(s.calls).not.toContain('windows.update 1 {"focused":true}');
     await s.run(msg);
     await s.flush();
     expect(s.creates()).toBe(1);

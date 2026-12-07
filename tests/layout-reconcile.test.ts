@@ -96,6 +96,14 @@ describe('reconcile', () => {
     });
   });
 
+  it('treats a Firefox private window new-tab page as provisional', () => {
+    const fresh = { ...item('a', 1), homeUrl: 'about:newtab', lastUrl: 'about:newtab' };
+    const native = run(layout([], [fresh]), [pinnedTab(1, { url: 'about:privatebrowsing' })]);
+    expect(flattenItems(native.layout)[0]).toMatchObject({ homeUrl: 'about:newtab' });
+    const page = run(native.layout, [pinnedTab(1, { url: 'https://site.com/' })]);
+    expect(flattenItems(page.layout)[0]).toMatchObject({ homeUrl: 'https://site.com/' });
+  });
+
   it('keeps an explicitly configured about:blank home', () => {
     const own = { ...item('a', 1), homeUrl: 'about:blank', lastUrl: 'about:blank' };
     const r = run(layout([], [own]), [pinnedTab(1, { url: 'https://site.com/' })]);

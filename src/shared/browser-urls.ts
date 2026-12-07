@@ -11,7 +11,7 @@ export const SHORTCUTS_HINT = firefox
 
 /** The browser's blank new-tab page (also `pendingUrl` while it loads). */
 export function isNewTabUrl(url: string | undefined): boolean {
-  return !!url && /^(chrome:\/\/newtab|about:(newtab|home))(\/|$|[?#])/i.test(url);
+  return !!url && /^(chrome:\/\/newtab|about:(newtab|home|privatebrowsing))(\/|$|[?#])/i.test(url);
 }
 /** Home of an item opened on the new-tab page, until its first real page replaces it (see reconcile). */
 export const NEW_TAB_URL = firefox ? 'about:newtab' : 'chrome://newtab/';

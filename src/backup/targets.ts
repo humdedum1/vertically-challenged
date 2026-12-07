@@ -182,6 +182,7 @@ async function redirectTarget(
   res: Response,
   from: string,
   fetcher: Fetch,
+  signal?: AbortSignal | null,
 ): Promise<{ url: string; status: number; verified: boolean } | null> {
   if (res.type !== 'opaqueredirect')
     return {
@@ -190,10 +191,17 @@ async function redirectTarget(
       verified: true,
     };
   try {
-    const probe = await fetcher(from, { method: 'HEAD', credentials: 'omit', redirect: 'follow' });
+    signal?.throwIfAborted();
+    const probe = await fetcher(from, {
+      method: 'HEAD',
+      credentials: 'omit',
+      redirect: 'follow',
+      signal,
+    });
     if (!probe.redirected || !probe.url) return null;
     return { url: probe.url, status: 0, verified: probe.status === 401 || probe.status === 403 };
   } catch {
+    signal?.throwIfAborted(); // a missed deadline is not an address that couldn't be checked
     return null; // e.g. CORS refused at an origin the extension has no access to
   }
 }
@@ -231,11 +239,12 @@ export function sameOriginFetch(
         home = ''; // fails at fetch time; any redirect then stops
       }
     for (let hop = 0; ; hop++) {
+      init?.signal?.throwIfAborted();
       // No cookies: Nextcloud rejects (401, CSRF) a Basic-auth call that also carries a logged-in session.
       const res = await fetcher(url, { ...init, credentials: 'omit', redirect: 'manual' });
       if (!isRedirect(res)) return res;
       if (hop >= MAX_REDIRECTS) throw new Error(`${server} redirected too many times`);
-      const next = await redirectTarget(res, url, fetcher);
+      const next = await redirectTarget(res, url, fetcher, init?.signal);
       const unchecked = `${server} redirected the request and its new address couldn’t be checked, so the login was not sent. ${hint}`;
       if (!next) throw new Error(unchecked);
       const to = new URL(next.url).origin;

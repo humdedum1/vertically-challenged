@@ -33,7 +33,9 @@ const onPath = (name) => {
   }
   return ['/usr/bin', '/bin'].some((dir) => existsSync(join(dir, name)));
 };
-const toolChecks = Object.fromEntries(['curl', 'wget'].map((name) => [name, onPath(name)]));
+// impeccable.cmd downloads with curl.exe only, whatever else Windows has on PATH.
+const tools = windows ? ['curl'] : ['curl', 'wget'];
+const toolChecks = Object.fromEntries(tools.map((name) => [name, onPath(name)]));
 const downloaders = Object.keys(toolChecks).filter((name) => toolChecks[name]);
 for (const missing of Object.keys(toolChecks).filter((name) => !toolChecks[name])) {
   describe.skip(`${launcher} download diagnostics with ${missing} (skipped: ${missing} is not on PATH)`, () => {});

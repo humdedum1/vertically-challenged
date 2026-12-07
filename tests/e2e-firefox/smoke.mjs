@@ -1493,7 +1493,7 @@ try {
           By.xpath('//button[normalize-space(.)="Restore from server…"]'),
         );
         await waitFor(() => button.isEnabled());
-        await button.click();
+        await clickCentered(button);
         const result = await waitFor(() =>
           inPanel(() => {
             const rows = Array.from(
@@ -1543,7 +1543,7 @@ try {
         async () => (await browser.storage.local.get('customCss')).customCss ?? null,
       );
       const clickText = (tag, label) =>
-        driver.findElement(By.xpath(`//${tag}[normalize-space(.)="${label}"]`)).click();
+        driver.findElement(By.xpath(`//${tag}[normalize-space(.)="${label}"]`)).then(clickCentered);
       await setFixtureGrant('add');
       try {
         assert.equal(
@@ -1586,11 +1586,9 @@ try {
         ]);
         changedDrive = false;
         await listed.click();
-        await (
-          await waitFor(() =>
-            driver.findElements(By.css('.confirm button')).then((results) => results[0]),
-          )
-        ).click();
+        await waitFor(() =>
+          driver.findElements(By.css('.confirm button')).then((results) => results[0]),
+        ).then(clickCentered);
         await waitFor(() =>
           inPanel(
             async (expected) =>

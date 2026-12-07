@@ -118,14 +118,24 @@ const srv = http.createServer((req, res) => {
   if (mode.startsWith('dav:')) {
     davCalls.push(`${req.method} ${u.pathname}${u.search}`);
     const foreign = `http://127.0.0.1:${outside.address().port}/canonical/`;
-    if (mode === 'dav:query-list' && req.method === 'PROPFIND') {
+    // Like a real server, the alias redirects whatever the method (so the extension's login-free
+    // HEAD probe sees where an opaque redirect points, #102) and every resource asks for the login.
+    const listing = req.method === 'PROPFIND' || req.method === 'HEAD';
+    if (!req.headers.authorization && !(listing && u.pathname === '/alias')) {
+      const redirects =
+        (mode === 'dav:query-leaf' || mode === 'dav:foreign-file') &&
+        u.pathname === `/canonical/${first}` &&
+        !u.search;
+      if (!redirects) return res.writeHead(401).end();
+    }
+    if (mode === 'dav:query-list' && listing) {
       if (u.pathname === '/alias')
         return res.writeHead(307, { Location: '/canonical?route=archive' }).end();
       return res
         .writeHead(207, { 'Content-Type': 'application/xml' })
         .end(davListing.replace(`/canonical/${first}`, first));
     }
-    if (req.method === 'PROPFIND' && u.pathname === '/alias')
+    if (listing && u.pathname === '/alias')
       return res
         .writeHead(307, { Location: mode === 'dav:foreign-list' ? foreign : '/canonical/' })
         .end();
@@ -423,7 +433,9 @@ try {
         'redirected foreign PROPFIND cannot offer backups',
       );
       check(
-        (await page.getByText(/WebDAV listing/).count()) > 0,
+        (await page
+          .getByText(/redirected to .*not the configured server; the login was not sent/)
+          .count()) > 0,
         'rejected foreign listing explains the error',
       );
     } else {
@@ -460,13 +472,17 @@ try {
           'WebDAV follows the listing routing query',
         );
     }
-    if (m.startsWith('foreign-'))
+    if (m.startsWith('foreign-')) {
+      // Only the login-free probe may learn the foreign address; the login never goes there.
+      const away = davCalls.filter((call) => call.startsWith('foreign '));
       check(
-        davCalls.includes(`foreign ${m === 'foreign-file' ? 'GET' : 'PROPFIND'} false`),
+        away.length > 0 && away.every((call) => call.endsWith(' false')),
         'foreign redirect does not carry credentials',
+        davCalls.join(', '),
       );
+    }
     check(
-      davCalls.every((call) => /^(?:GET|PROPFIND|foreign )/.test(call)),
+      davCalls.every((call) => /^(?:GET|HEAD|PROPFIND|foreign )/.test(call)),
       'listing and restore issue no remote writes',
     );
     await page.close();

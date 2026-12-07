@@ -1061,7 +1061,7 @@ let mouseFocus = false;
 // which kept focus, in the same task. A click from the page is followed by its pointer events,
 // and revealing the focused row first would scroll the list under the pointer, so the click
 // lands on a row far from the one the user scrolled to. Tabbing in from outside is the same two
-// events with no press after them, so that reveal waits a moment and a press cancels it.
+// events with no press after them, so that reveal waits a moment; a press or a blur cancels it.
 const REFOCUS_REVEAL_MS = 100;
 let refocusing = false;
 let refocusReveal: ReturnType<typeof setTimeout> | undefined;
@@ -1577,6 +1577,7 @@ $effect(() => {
           aria-activedescendant={focusedRow ? `vc-row-${focusedRow.key}` : undefined}
           {onkeydown}
           onfocus={onTreeFocus}
+          onblur={cancelRefocusReveal}
           onpointerdown={onPointerDown}
           onmousedown={onMouseDown}
         >

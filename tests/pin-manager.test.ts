@@ -1149,6 +1149,184 @@ describe('PinManager persistence', () => {
     expect(disk(t).layouts.map(({ name }) => name)).toContain('From backup');
   });
 
+  /** Wakes a manager on `t`'s storage, with window 5 closed and window 1 open. */
+  async function wakeClosed(t: ReturnType<typeof setup>) {
+    vi.clearAllTimers();
+    const wake = setup({ windows: { 1: [] } });
+    wake.deps.windowGone = async (w) => w === 5;
+    const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+    await active.loaded;
+    await settle();
+    return active;
+  }
+
+  it('keeps a layout whose window closes before its first session copy is saved', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const t = setup({ windows: { 1: [] }, session: { [ALIVE_KEY]: true } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    const write = t.session.set;
+    let release = () => {};
+    vi.spyOn(t.session, 'set').mockImplementationOnce(async (items) => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      await write(items);
+    });
+    await pins.mutate(5, (l) => ({ ...l, name: 'Only copy' }));
+    await vi.advanceTimersByTimeAsync(250);
+    const id = pins.layoutOf(5).id;
+    const failure = vi.spyOn(t.local, 'set').mockRejectedValue(new Error('Disk full'));
+    t.setWindows([1, 5].map((id) => ({ id, focused: false, incognito: false })));
+    t.resync(5, [pinned(50, 5, 'https://work.test/')]);
+    await pins.afterFlush([5]);
+    pins.onWindowRemoved(5);
+    await vi.advanceTimersByTimeAsync(0);
+    release();
+    await settle();
+    expect(session(t).layouts).toContainEqual(
+      expect.objectContaining({ id, name: 'Only copy', incognito: false }),
+    );
+    expect(session(t).bindings).toContainEqual({ windowId: 5, layoutId: id });
+
+    failure.mockRestore();
+    const active = await wakeClosed(t);
+    expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
+  });
+
+  it('keeps the held layout’s session binding when a placeholder binds its window', async () => {
+    const { t, id, failure, windows } = await provisional();
+    vi.clearAllTimers();
+    failure.mockRestore();
+    const wake = setup({ windows: {}, windowList: [] });
+    const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+    await active.loaded;
+    expect(active.layoutOf(5).id).not.toBe(id);
+    await settle();
+    expect(session(t).bindings.filter(({ windowId }) => windowId === 5)).toEqual([
+      { windowId: 5, layoutId: id },
+    ]);
+
+    vi.clearAllTimers();
+    const next = setup({ windows: {}, windowList: [] });
+    const again = new PinManager({ ...next.deps, storage: t.deps.storage });
+    await again.loaded;
+    await settle();
+    next.resync(5, windows[5]);
+    next.setWindows([{ id: 5, incognito: false, focused: false }]);
+    await again.afterFlush([5]);
+    await settle();
+    expect(again.layoutOf(5)).toMatchObject({ id, name: 'Only copy', incognito: false });
+  });
+
+  it('keeps an applied session-only setup until its destination is saved', async () => {
+    const { t, pins, id, failure } = await provisional();
+    pins.onWindowRemoved(5);
+    await settle();
+    expect(await pins.applySetup(id, 1)).toBeNull();
+    await settle();
+    expect(session(t).layouts.map((l) => l.id)).toContain(id);
+
+    failure.mockRestore();
+    const active = await wakeClosed(t);
+    expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
+  });
+
+  it('never restores a session-only setup once its apply is saved', async () => {
+    const { t, pins, id, failure } = await provisional();
+    pins.onWindowRemoved(5);
+    await settle();
+    failure.mockRestore();
+    expect(await pins.applySetup(id, 1)).toBeNull();
+    await settle();
+    expect(session(t).layouts.map((l) => l.id)).not.toContain(id);
+    expect(disk(t).layouts.map((l) => l.id)).not.toContain(id);
+
+    const active = await wakeClosed(t);
+    expect(active.setups()).toEqual([]);
+    expect(flattenItems(active.layoutOf(1)).map((i) => i.homeUrl)).toContain('https://work.test/');
+  });
+
+  it('keeps syncing a held session-only workspace while its window is unresolved', async () => {
+    const { t, id, failure } = await provisional();
+    vi.clearAllTimers();
+    failure.mockRestore();
+    const wake = setup({ windows: {}, windowList: [] });
+    const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+    await active.loaded;
+    expect(active.heldWorkspaces()).toEqual(new Set([id]));
+  });
+
+  it.each(['placeholder', 'setup'])(
+    'tells panels about the %s that confirming a held window changes',
+    async (outcome) => {
+      const { t, id, failure, windows } = await provisional();
+      vi.clearAllTimers();
+      failure.mockRestore();
+      const wake = setup({ windows: {}, windowList: [] });
+      const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+      await active.loaded;
+      if (outcome === 'setup') await active.mutate(5, (l) => ({ ...l, name: 'Placeholder' }));
+      else active.layoutOf(5);
+      await settle();
+      wake.sent.length = 0;
+      wake.resync(5, windows[5]);
+      wake.setWindows([{ id: 5, incognito: false, focused: false }]);
+      await active.afterFlush([]);
+      const msgs = wake.sent.map(({ msg }) => msg);
+      if (outcome === 'placeholder')
+        expect(msgs).toContainEqual(
+          expect.objectContaining({
+            type: 'layout',
+            windowId: 5,
+            layout: expect.objectContaining({ id }),
+          }),
+        );
+      else
+        expect(msgs).toContainEqual(
+          expect.objectContaining({
+            type: 'setups',
+            setups: [expect.objectContaining({ id, name: 'Only copy' })],
+          }),
+        );
+    },
+  );
+
+  it('settles a held layout whose window closed when the alive marker is missing', async () => {
+    const { t, id, failure } = await provisional();
+    failure.mockRestore();
+    t.session.data.delete(ALIVE_KEY);
+    const active = await wakeClosed(t);
+    expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
+  });
+
+  it('refuses a backup import while a deleted setup’s session copy is still there', async () => {
+    const { t, pins, id, failure } = await provisional();
+    pins.onWindowRemoved(5);
+    await settle();
+    failure.mockRestore();
+    const sessionFailure = vi.spyOn(t.session, 'set').mockRejectedValue(new Error('Busy'));
+    await pins.deleteSetup(id);
+    await settle();
+    expect(session(t).layouts.map((l) => l.id)).toContain(id);
+    await expect(
+      pins.restoreBackupLayouts([
+        layout(99, [item('new', 'https://backup.test/')], { name: 'From backup' }),
+      ]),
+    ).rejects.toThrow();
+    expect(disk(t)?.layouts.map(({ name }) => name) ?? []).not.toContain('From backup');
+
+    sessionFailure.mockRestore();
+    expect(
+      await pins.restoreBackupLayouts([
+        layout(99, [item('new', 'https://backup.test/')], { name: 'From backup' }),
+      ]),
+    ).toBe(1);
+    expect(session(t).layouts.map((l) => l.id)).not.toContain(id);
+    const active = await wakeClosed(t);
+    expect(active.setups().map(({ name }) => name)).toEqual(['From backup']);
+  });
+
   it('writes incognito layouts to session storage only', async () => {
     const t = setup({
       windows: {

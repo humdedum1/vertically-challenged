@@ -290,6 +290,11 @@ export class PinManager {
   private readonly unconfirmed = new Map<number, WindowLayout>();
   /** Session-only layouts that became setups when their window closed, by layout id. */
   private readonly closedPending = new Map<string, number>();
+  /**
+   * Session-only setups applied to a window, by id. Their session copy stays until local
+   * storage accepts the destination, so a failed save can't lose both.
+   */
+  private readonly appliedPending = new Map<string, { layout: WindowLayout; windowId: number }>();
   /** Set while a backup import commits; debounced snapshots wait for it. */
   private importing: Promise<void> | null = null;
   private lastSetups = '[]';
@@ -378,6 +383,14 @@ export class PinManager {
       }
     }
     this.restoreSessionLayouts(priv);
+    // Held copies whose window closed while the worker was gone, with or without the alive
+    // marker. An empty list means the query failed: they stay held.
+    const listed = new Set(this.deps.windows().map((w) => w.id));
+    if (listed.size > 0)
+      for (const w of [...this.unconfirmed.keys()]) {
+        if (listed.has(w)) continue;
+        if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.closeUnconfirmed(w);
+      }
 
     if (alive) {
       // Windows closed while the worker was gone. An empty list means the query failed,
@@ -388,10 +401,6 @@ export class PinManager {
           if (live.has(w)) continue;
           // Unconfirmed: the window keeps its layout and binding until it shows up or closes.
           if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.unbind(w, false);
-        }
-        for (const w of [...this.unconfirmed.keys()]) {
-          if (live.has(w)) continue;
-          if (!this.deps.windowGone || (await this.deps.windowGone(w))) this.closeUnconfirmed(w);
         }
       }
       const moving = mv[MOVING_KEY];
@@ -480,7 +489,8 @@ export class PinManager {
   }
 
   /** Settles held session copies whose window is now known to be normal or private. */
-  private confirmSessionLayouts(): void {
+  private confirmSessionLayouts(): { windows: number[]; setups: boolean } {
+    const out = { windows: [] as number[], setups: false };
     for (const [w, l] of [...this.unconfirmed]) {
       const incognito = this.incognitoOf(w);
       if (incognito === null) continue;
@@ -494,6 +504,7 @@ export class PinManager {
         if (current !== undefined) this.layouts.delete(current);
         this.layouts.set(l.id, l);
         this.bindings.set(w, l.id);
+        out.windows.push(w);
       } else {
         this.layouts.set(
           l.id,
@@ -501,9 +512,19 @@ export class PinManager {
         );
         this.closedPending.set(l.id, w);
         this.evictSetups(null);
+        out.setups = true;
       }
       this.markDirty(false);
     }
+    return out;
+  }
+
+  /** Whether storage.session still holds a normal layout that was deleted since. */
+  private staleSessionCopy(): boolean {
+    const held = new Set([...this.unconfirmed.values()].map(({ id }) => id));
+    return [...this.sessionPending].some(
+      (id) => !this.layouts.has(id) && !held.has(id) && !this.appliedPending.has(id),
+    );
   }
 
   /** A held session copy whose window closed becomes a setup, like any closed window's layout. */
@@ -1037,6 +1058,8 @@ export class PinManager {
     const listed = new Set(this.deps.windows().map((w) => w.id));
     for (const [w, id] of this.bindings) if (!listed.has(w) && !this.closed.has(w)) held.add(id);
     for (const id of held) if (this.layouts.get(id)?.incognito !== false) held.delete(id);
+    // Session-only copies whose window is not yet known to be normal, private or closed.
+    for (const l of this.unconfirmed.values()) if (!l.incognito) held.add(l.id);
     return held;
   }
 
@@ -1085,6 +1108,14 @@ export class PinManager {
         // Flush older snapshots first, then save before reporting a successful restore.
         await this.writes;
         if (this.persistTimer !== null && !this.retrying) this.persist();
+        // A deleted setup's session copy must go before local storage forgets the setup,
+        // or a later wake brings it back.
+        if (this.staleSessionCopy()) {
+          this.persist();
+          await this.writes;
+          if (this.staleSessionCopy())
+            throw new Error('Couldn’t save layouts right now; try importing the backup again');
+        }
         const data = this.storeFor(false);
         data.layouts.push(...restored);
         const write = this.writes.then(() => this.deps.storage.local.set({ [LAYOUTS_KEY]: data }));
@@ -1124,7 +1155,9 @@ export class PinManager {
     for (const id of queryOnly) this.queryPins.set(id, now + REPLACEMENT_TIMEOUT_MS);
     return this.exclusive(() => {
       this.readFresh = current;
-      if (this.unconfirmed.size) this.confirmSessionLayouts();
+      const confirmed = this.unconfirmed.size
+        ? this.confirmSessionLayouts()
+        : { windows: [], setups: false };
       const verified = this.verifyReplacements(reads, current);
       // A read that dropped a tab can't prove the window lacks a tie; the setup stays manual.
       const rebound = this.retryRestored(readBatch, (w) =>
@@ -1136,11 +1169,16 @@ export class PinManager {
         // Only a whole, gap-free read can confirm and retire a pending placement.
         current: (w: number) => current(w) && reads.has(w) && ordered(w),
       };
-      const changed = this.pass([...ids, ...rebound], seq, null, undefined, read);
-      for (const w of verified) changed.add(w);
-      for (const w of rebound) changed.add(w);
+      const changed = this.pass(
+        [...ids, ...rebound, ...confirmed.windows],
+        seq,
+        null,
+        undefined,
+        read,
+      );
+      for (const w of [...verified, ...rebound, ...confirmed.windows]) changed.add(w);
       this.publish(changed);
-      if (rebound.length) this.publishSetups();
+      if (rebound.length || confirmed.setups) this.publishSetups();
     });
   }
 
@@ -2057,6 +2095,9 @@ export class PinManager {
       if (!s || this.closed.has(windowId)) return null;
       const refused = this.appendInto(s, windowId);
       if (refused) return refused;
+      const closedWith = this.closedPending.get(s.id);
+      if (closedWith !== undefined && this.sessionLayoutIds.has(s.id))
+        this.appliedPending.set(s.id, { layout: s, windowId: closedWith });
       this.layouts.delete(s.id);
       this.markDirty(false);
       this.publishSetups();
@@ -2513,8 +2554,9 @@ export class PinManager {
       this.layouts.delete(id);
       return;
     }
-    // Until local storage accepts it, its session copy stays recoverable with this window.
-    if (this.sessionLayoutIds.has(id)) this.closedPending.set(id, windowId);
+    // Until local storage accepts it, a session copy stays recoverable with this window,
+    // including one whose first session write is still in flight.
+    this.closedPending.set(id, windowId);
     this.layouts.set(
       id,
       withTabIds(l, () => null),
@@ -2607,11 +2649,23 @@ export class PinManager {
       : null;
     this.lateDirty = false;
     for (const [windowId, l] of this.unconfirmed) {
+      // A session store keeps one binding per window: the held layout's. A placeholder made
+      // while the window was unknown is left out; its pinned tabs are still in the window.
+      const placeholder = privateData.bindings.find((b) => b.windowId === windowId)?.layoutId;
+      if (placeholder !== undefined) {
+        privateData.bindings = privateData.bindings.filter((b) => b.windowId !== windowId);
+        privateData.layouts = privateData.layouts.filter(({ id }) => id !== placeholder);
+      }
       privateData.layouts.push(l);
       privateData.bindings.push({ windowId, layoutId: l.id });
     }
     const closed = new Map(this.closedPending);
-    const known = new Set([...this.layouts.keys(), ...privateData.layouts.map(({ id }) => id)]);
+    const applied = new Map(this.appliedPending);
+    const known = new Set([
+      ...this.layouts.keys(),
+      ...privateData.layouts.map(({ id }) => id),
+      ...applied.keys(),
+    ]);
     const save = async (area: 'local' | 'session', key: string, data: unknown) => {
       try {
         await this.deps.storage[area].set({ [key]: data });
@@ -2641,6 +2695,13 @@ export class PinManager {
           kept++;
         }
       }
+      // An applied setup's source, until local storage accepts its destination.
+      for (const [id, { layout, windowId }] of applied) {
+        if (this.appliedPending.get(id)?.layout !== layout) continue;
+        data.layouts.push(layout);
+        data.bindings.push({ windowId, layoutId: id });
+        kept++;
+      }
       if (!(await save('session', INCOGNITO_LAYOUTS_KEY, data))) {
         this.dirty.session = true;
         return false;
@@ -2659,12 +2720,18 @@ export class PinManager {
       const first = !removed || (await saveSession(true));
       const localSaved = first && (!local || (await save('local', LAYOUTS_KEY, normal)));
       if (local && !localSaved) this.dirty.local = true;
-      if (local && localSaved)
+      if (local && localSaved) {
         for (const [id, w] of closed)
           if (this.closedPending.get(id) === w) this.closedPending.delete(id);
+        for (const [id, x] of applied)
+          if (this.appliedPending.get(id) === x) this.appliedPending.delete(id);
+      }
       // An earlier snapshot's failed local write also leaves local storage behind.
       const copies = !localSaved || this.dirty.local;
-      if (first && (removed ? !copies : session)) await saveSession(copies);
+      // Rewrite session copies that local storage did not accept, even with no session change.
+      const keep = copies && normal.layouts.some(({ id }) => this.sessionLayoutIds.has(id));
+      if (first && (removed ? !copies : session || keep || applied.size > 0))
+        await saveSession(copies);
 
       // Publish startup metadata after its local snapshot is durable. A failed marker
       // must not block the layout data or the other marker.

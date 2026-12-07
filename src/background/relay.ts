@@ -1,5 +1,11 @@
 import { browser } from 'wxt/browser';
-import { RELAY_METHODS, type RelayMethod, type RelayResponse } from '../shared/relay';
+import {
+  isPrivateSession,
+  RELAY_METHODS,
+  type RelayMethod,
+  type RelayResponse,
+  type SessionEntry,
+} from '../shared/relay';
 import { parseSurface, popupTokenOk } from '../shared/surface';
 
 export interface RelaySender {
@@ -81,11 +87,17 @@ export function planRelay(
   }
 }
 
-interface SessionEntry {
-  tab?: { sessionId?: string; incognito?: boolean };
-  window?: { sessionId?: string; incognito?: boolean };
+/** Backstop for a list that changed between checking and restoring. */
+export async function rejectPrivateSessionRestore({ tab, window }: SessionEntry): Promise<void> {
+  if (window && isPrivateSession({ window })) {
+    if (window.id !== undefined) await browser.windows.remove(window.id);
+  } else if (tab?.incognito) {
+    if (tab.id !== undefined) await browser.tabs.remove(tab.id);
+  } else {
+    return;
+  }
+  throw new Error('Relay refused: private session');
 }
-const isPrivate = (e: SessionEntry | undefined) => !!(e?.tab?.incognito || e?.window?.incognito);
 
 export async function runRelay(plan: Plan, senderWindowId: number): Promise<RelayResponse> {
   try {
@@ -103,21 +115,16 @@ export async function runRelay(plan: Plan, senderWindowId: number): Promise<Rela
       }
       case 'sessions.getRecentlyClosed': {
         const list: SessionEntry[] = await b.sessions.getRecentlyClosed(...args);
-        return { ok: true, value: list.filter((e) => !isPrivate(e)) };
+        return { ok: true, value: list.filter((e) => !isPrivateSession(e)) };
       }
       case 'sessions.restore': {
         // Refuse before restoring: only sessions the popup could have seen, never private ones.
         const list: SessionEntry[] = await b.sessions.getRecentlyClosed();
         const entry = list.find((e) => (e.tab ?? e.window)?.sessionId === args[0]);
-        if (!entry || isPrivate(entry))
+        if (!entry || isPrivateSession(entry))
           return { ok: false, error: 'Relay refused: unknown or private session' };
-        // Backstop for a list that changed between the check and the restore.
         const restored: SessionEntry = await b.sessions.restore(...args);
-        if (isPrivate(restored)) {
-          if (restored.window) await b.windows.remove((restored.window as { id: number }).id);
-          else if (restored.tab) await b.tabs.remove((restored.tab as { id: number }).id);
-          return { ok: false, error: 'Relay refused: private session' };
-        }
+        await rejectPrivateSessionRestore(restored);
         return { ok: true, value: restored };
       }
     }

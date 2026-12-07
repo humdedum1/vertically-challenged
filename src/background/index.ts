@@ -41,7 +41,7 @@ import { createMruCycle } from './mru';
 import { runPinCommand } from './pins/commands';
 import { PinManager } from './pins/pin-manager';
 import { fallbackRepairs, REPAIR_ALARM, ReadRepair, windowGone } from './read-repair';
-import { planRelay, runRelay } from './relay';
+import { planRelay, rejectPrivateSessionRestore, runRelay } from './relay';
 import { addSession, addSessions, listSessions, restoreSessionValue } from './sessions';
 import { SNOOZE_ALARM, scheduleSnoozeAlarm, wakeDue } from './snooze';
 import { createSuspender } from './suspend/suspender';
@@ -199,6 +199,11 @@ export function startBackground(): void {
     resync: (w) => markResync(w),
     snapshot: (w) => store.snapshot(w).tabs,
   });
+  // A held or partial read cannot prove what a closing window contained.
+  const closeSnapshot = (id: number) =>
+    incompleteReads.has(id) || repair.isHeld(id)
+      ? null
+      : store.closeSnapshot(id, applying ?? null, pending);
   /**
    * Open panels: the window each one lives in, and whether that window is incognito. A
    * panel sees every window of its own kind; a panel whose kind isn't
@@ -425,10 +430,14 @@ export function startBackground(): void {
       }
       resynced.set(w, accepted);
     }
+    for (const id of resynced.keys()) {
+      if (pins.isWindowClosing(id)) resynced.set(id, []);
+    }
     const patches = store.apply(changes, resynced, groups);
     applying = undefined;
     for (const patch of patches) {
-      broadcast(patch.windowId, { type: 'patch', patch });
+      if (!pins.isWindowClosing(patch.windowId))
+        broadcast(patch.windowId, { type: 'patch', patch });
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
     await pins.afterFlush(
@@ -569,6 +578,9 @@ export function startBackground(): void {
   // Tab rules (Settings): kept in memory, refreshed from the settings below.
   let tabRules: TabRule[] = [];
   browser.tabs.onUpdated.addListener((_id, changeInfo, tab) => {
+    const unlinked = !import.meta.env.FIREFOX && changeInfo.groupId === -1;
+    // Chromium can unlink pins and groups from already detached tabs during removal.
+    if (tab.index < 0 && (changeInfo.pinned === false || unlinked)) return;
     if (changeInfo.url && tabRules.length)
       void applyTabRule(tab, tabRules).catch((err: unknown) =>
         console.debug('[vc] tab rule failed', err),
@@ -580,13 +592,24 @@ export function startBackground(): void {
       noteNativeArrival(info.id);
     }
     if (changeInfo.favIconUrl) noteIcons([info]);
+    // A group unlink can wake the worker before the closing window's tabs are read.
+    if (unlinked && changeInfo.pinned === undefined && !changeInfo.url && querying === 'all') {
+      void ready.then(() => {
+        if (store.get(info.id)?.windowId === info.windowId && !pins.isWindowClosing(info.windowId))
+          markResync(info.windowId);
+      });
+      return;
+    }
     pending.upserts.set(info.id, info);
-    // Pinning reorders the tab strip; group changes may too.
-    if (changeInfo.pinned !== undefined || changeInfo.groupId !== undefined)
-      pending.resync.add(info.windowId);
+    // Older Chromium also reports teardown unlinks at the tab's original index.
+    const groupMayMove =
+      changeInfo.groupId !== undefined &&
+      (!unlinked || store.order(info.windowId)[tab.index] !== info.id);
+    if (changeInfo.pinned !== undefined || groupMayMove) pending.resync.add(info.windowId);
     batcher.schedule();
   });
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
+    if (isWindowClosing) pins.onWindowClosing(windowId, closeSnapshot);
     pins.onTabRemoved(tabId, windowId, isWindowClosing);
     pins.keepAdoptedPin(tabId, null);
     suspender.onRemoved(tabId);
@@ -719,6 +742,12 @@ export function startBackground(): void {
     }
   };
 
+  // WXT's Chromium-based types omit Firefox's sessions window values.
+  const firefoxSessions = browser.sessions as typeof browser.sessions & {
+    getWindowValue(id: number, key: string): Promise<unknown>;
+    setWindowValue(id: number, key: string, value: string): Promise<void>;
+  };
+  const windowIdentityKey = 'vc:layout-window';
   const pins = new PinManager({
     store,
     ready: Promise.all([ready, windowsReady]).then(() => {}),
@@ -731,6 +760,20 @@ export function startBackground(): void {
         .map(([id, incognito]) => ({ id, incognito, focused: false }));
       return unlisted.length ? [...windowList, ...unlisted] : windowList;
     },
+    ...(import.meta.env.FIREFOX
+      ? {
+          windowIdentity: {
+            get: (id: number) => firefoxSessions.getWindowValue(id, windowIdentityKey),
+            set: (id: number, value: string) =>
+              firefoxSessions.setWindowValue(id, windowIdentityKey, value),
+          },
+        }
+      : {
+          // Async, so a missing API rejects into the callers' catch instead of throwing.
+          recentlyClosed: async () => browser.sessions.getRecentlyClosed(),
+          liveWindows: async () =>
+            browser.windows.getAll({ populate: true, windowTypes: ['normal'] }),
+        }),
     broadcast,
     notice: noticeTo,
     closingWindow: async (tabId, windowId) => {
@@ -763,11 +806,12 @@ export function startBackground(): void {
     onChange: () => publisher.schedule(),
   });
   browser.windows.onRemoved.addListener((id) => {
+    // Reads the close evidence before the window's read state is forgotten.
+    pins.onWindowRemoved(id, closeSnapshot);
     uncertainOrder.delete(id);
     incompleteReads.delete(id);
     startupWindows.delete(id);
     repair.settle(id);
-    pins.onWindowRemoved(id);
     display.windowRemoved(id);
   });
   browser.windows.onFocusChanged.addListener((id) => pins.onWindowFocused(id));
@@ -967,6 +1011,25 @@ export function startBackground(): void {
             : await runRelay(plan, sender.tab?.windowId ?? -1),
         );
       })();
+      return true;
+    }
+    if (!import.meta.env.FIREFOX && raw?.type === 'reopenClosedWindow') {
+      const { sessionId } = raw;
+      if (sender.tab?.incognito || typeof sessionId !== 'string' || !sessionId) {
+        respond({ ok: false, error: 'Could not restore that window.' });
+        return;
+      }
+      void pins
+        .restoreRecentlyClosed(sessionId, () => browser.sessions.restore(sessionId))
+        .then(rejectPrivateSessionRestore)
+        .then(
+          () => respond({ ok: true }),
+          (err: unknown) =>
+            respond({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Could not restore that window.',
+            }),
+        );
       return true;
     }
     if (raw?.type === 'importTabs') {

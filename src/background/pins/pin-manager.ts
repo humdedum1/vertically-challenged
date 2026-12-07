@@ -195,9 +195,24 @@ function readCloseEvidence(raw: unknown): CloseEvidence | undefined {
     contents.length <= 32_768 &&
     Array.isArray(owners) &&
     owners.length <= MAX_ITEMS &&
-    owners.every((id) => id === null || typeof id === 'string')
+    owners.every((id) => id === null || typeof id === 'string') &&
+    closeRows(contents)?.length === owners.length
   )
     return { contents, owners };
+}
+
+/** Stored contents must be the [url, pinned] rows windowContents writes. */
+function closeRows(contents: string): [string, boolean][] | null {
+  let rows: unknown;
+  try {
+    rows = JSON.parse(contents);
+  } catch {
+    return null;
+  }
+  return Array.isArray(rows) &&
+    rows.every((r) => Array.isArray(r) && typeof r[0] === 'string' && typeof r[1] === 'boolean')
+    ? (rows as [string, boolean][])
+    : null;
 }
 
 function windowIdentity(windowId: number, layoutId: string): string {
@@ -251,12 +266,8 @@ function ownerBind(
   items: readonly PinItem[],
   tabs: readonly { id?: number; url?: string; pinned: boolean }[],
 ): Map<string, number> {
-  let rows: [string, boolean][];
-  try {
-    rows = JSON.parse(evidence.contents);
-  } catch {
-    return new Map();
-  }
+  const rows = closeRows(evidence.contents);
+  if (!rows) return new Map();
   const live = new Set(items.map((i) => i.id));
   const aligned = tabs.length === rows.length && tabs.every((t, i) => t.pinned === rows[i]?.[1]);
   const bind = new Map<string, number>();
@@ -2078,11 +2089,13 @@ export class PinManager {
     const api = this.deps.windowIdentity;
     if (api) {
       const tag = windowIdentity(windowId, l.id);
-      if (this.stamped.get(windowId) === tag) return;
-      this.stamped.set(windowId, tag);
-      void api.set(windowId, tag).catch(() => {
-        if (this.stamped.get(windowId) === tag) this.stamped.delete(windowId);
-      });
+      // Only the stamp is written once; close evidence below follows every change.
+      if (this.stamped.get(windowId) !== tag) {
+        this.stamped.set(windowId, tag);
+        void api.set(windowId, tag).catch(() => {
+          if (this.stamped.get(windowId) === tag) this.stamped.delete(windowId);
+        });
+      }
     }
     if (!this.closeEvidence) return;
     const evidence = captureClose(l, this.deps.store.snapshot(windowId).tabs);

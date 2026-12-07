@@ -90,6 +90,40 @@ try {
   await waitUntil(page, () => document.querySelector('[role=tree]').scrollTop > 0);
   check((await scrollTop()) > 0, 'tabbing into the panel reveals the focused row on entry');
 
+  // --- 1c. A press held past the reveal delay cancels the reveal. While the button is down the
+  // virtual list holds back any scroll by itself, so a reveal that wasn't cancelled would show
+  // as a jump on release.
+  const held = await scrollUpTo(5);
+  await page.evaluate(() => {
+    window.dispatchEvent(new FocusEvent('focus'));
+    document.querySelector('[role=tree]').dispatchEvent(new FocusEvent('focus'));
+  });
+  await page.mouse.move(held.x, held.y);
+  await page.mouse.down();
+  await sleep(250);
+  check((await scrollTop()) === 0, 'a held press keeps the list where it was');
+  await page.mouse.up();
+  await sleep(300);
+  check((await scrollTop()) === 0, 'releasing a held press does not jump to the old row');
+  const pressed = (await tabs()).find((t) => t.active);
+  check(pressed.id === held.id, 'a held press activates its row', `got tab #${pressed.index}`);
+  await page.evaluate(async (w) => {
+    const all = await chrome.tabs.query({ windowId: w });
+    await chrome.tabs.update(all[all.length - 2].id, { active: true });
+  }, win);
+  await waitUntil(page, () => document.querySelector('[role=tree]').scrollTop > 0);
+
+  // --- 1d. Focus leaves the tree before the reveal delay is up: nothing scrolls afterwards.
+  await scrollUpTo(0);
+  await page.evaluate(() => {
+    const tree = document.querySelector('[role=tree]');
+    window.dispatchEvent(new FocusEvent('focus'));
+    tree.dispatchEvent(new FocusEvent('focus'));
+    tree.blur();
+  });
+  await sleep(250);
+  check((await scrollTop()) === 0, 'leaving the tree cancels the pending reveal');
+
   // --- 2. Focus moving to the tree inside the panel (keyboard) still reveals the focused row.
   await scrollUpTo(0);
   await page.evaluate(() => {

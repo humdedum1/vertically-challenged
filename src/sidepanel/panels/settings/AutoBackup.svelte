@@ -7,7 +7,8 @@ import {
   DEFAULT_CONFIG,
   type Interval,
   parseConfig,
-  requiredAccess,
+  parseStatus,
+  prepareSave,
   STATUS_KEY,
   type TargetKind,
 } from '../../../background/backup/scheduler';
@@ -40,7 +41,7 @@ $effect(() => {
     const s = await browser.storage.local.get([CONFIG_KEY, STATUS_KEY]);
     // Status changes while a run is going must not wipe fields the user is typing.
     if (config) cfg = parseConfig(s[CONFIG_KEY]);
-    status = (s[STATUS_KEY] ?? {}) as BackupStatus;
+    status = parseStatus(s[STATUS_KEY]);
   };
   void read(true);
   const on = (c: Record<string, unknown>, area: string) =>
@@ -50,16 +51,17 @@ $effect(() => {
 });
 
 /** Runs on a click, because permission requests need a user gesture. */
-async function save(next: BackupConfig): Promise<void> {
+async function save(next: BackupConfig, manual = false): Promise<BackupConfig | undefined> {
   error = '';
   saved = false;
   try {
-    if (next.interval !== 'off' || next.target !== 'downloads') {
-      if (!(await browser.permissions.request(requiredAccess(next) as never)))
-        throw new Error('Permission was not granted, so nothing was saved');
-    }
-    await browser.storage.local.set({ [CONFIG_KEY]: parseConfig({ ...next, passphrase }) });
+    // Synchronous up to the request, so the click still authorizes the prompt.
+    const { config, access } = prepareSave(next, passphrase, manual);
+    if (access && !(await browser.permissions.request(access as never)))
+      throw new Error('Permission was not granted, so nothing was saved');
+    await browser.storage.local.set({ [CONFIG_KEY]: config });
     saved = true;
+    return config;
   } catch (err) {
     error = err instanceof Error ? err.message : 'Couldn’t save the backup settings';
   }
@@ -101,13 +103,10 @@ async function runNow(): Promise<void> {
   running = true;
   error = '';
   try {
-    // Ask first, whatever the schedule: this click is the user gesture the prompt needs.
-    if (!(await browser.permissions.request(requiredAccess(cfg) as never)))
-      throw new Error('Permission was not granted');
-    // Back up with what is on screen, not an older saved version.
-    await save(cfg);
-    if (error) return;
-    const r: BackupStatus = await browser.runtime.sendMessage({ type: 'runBackup' });
+    // Ask from this click even when scheduling is off, then run with the saved form.
+    const config = await save(cfg, true);
+    if (!config) return;
+    const r: BackupStatus = await browser.runtime.sendMessage({ type: 'runBackup', config });
     if (r?.error) error = r.error;
   } catch (err) {
     error = err instanceof Error ? err.message : 'Backup failed';
@@ -117,9 +116,11 @@ async function runNow(): Promise<void> {
 }
 
 const last = $derived(status.at ? new Date(status.at).toLocaleString() : 'never');
+const problem = $derived(error || (status.error ? `Last run failed: ${status.error}` : ''));
 const redirectUri = browser.identity?.getRedirectURL?.() ?? '';
 const insecure = $derived(
   (cfg.target === 'webdav' && isPlainHttp(cfg.webdav.url)) ||
+    (cfg.target === 'oxicloud' && isPlainHttp(cfg.oxicloud.server)) ||
     (cfg.target === 's3' && isPlainHttp(cfg.s3.endpoint)),
 );
 const remote = $derived(cfg.target !== 'downloads');
@@ -133,6 +134,7 @@ const remote = $derived(cfg.target !== 'downloads');
       <Select id="vc-backup-target" value={cfg.target} onchange={(v) => (cfg.target = v as TargetKind)}>
         <option value="downloads">Downloads folder</option>
         <option value="webdav">WebDAV (Nextcloud, ownCloud…)</option>
+        <option value="oxicloud">OxiCloud</option>
         <option value="s3">S3-compatible (AWS, R2, B2, MinIO…)</option>
         <option value="dropbox">Dropbox</option>
       </Select>
@@ -148,6 +150,19 @@ const remote = $derived(cfg.target !== 'downloads');
     </Field>
     <Field label="Password (use an app password)" for="vc-wd-pass">
       <TextInput id="vc-wd-pass" secret label="WebDAV password" value={cfg.webdav.password} oninput={(v) => (cfg.webdav.password = v)} />
+    </Field>
+  {:else if cfg.target === 'oxicloud'}
+    <Field label="Server" for="vc-oxi-server">
+      <TextInput id="vc-oxi-server" label="OxiCloud server" placeholder="https://cloud.example.com" mono value={cfg.oxicloud.server} oninput={(v) => (cfg.oxicloud.server = v)} />
+    </Field>
+    <Field label="Username" for="vc-oxi-user">
+      <TextInput id="vc-oxi-user" label="OxiCloud username" value={cfg.oxicloud.user} oninput={(v) => (cfg.oxicloud.user = v)} />
+    </Field>
+    <Field label="App password (Profile → App Passwords)" for="vc-oxi-pass">
+      <TextInput id="vc-oxi-pass" secret label="OxiCloud app password" value={cfg.oxicloud.password} oninput={(v) => (cfg.oxicloud.password = v)} />
+    </Field>
+    <Field label="Folder in your drive" for="vc-oxi-folder">
+      <TextInput id="vc-oxi-folder" label="OxiCloud folder" value={cfg.oxicloud.folder} oninput={(v) => (cfg.oxicloud.folder = v)} />
     </Field>
   {:else if cfg.target === 'dropbox'}
     <p class="hint">
@@ -193,11 +208,10 @@ const remote = $derived(cfg.target !== 'downloads');
     </Select>
   </Field>
   {#if remote}
-    <Field label="Copies to keep" for="vc-backup-keep">
-      <Select id="vc-backup-keep" value={String(cfg.keep)} onchange={(v) => (cfg.keep = Number(v))}>
-        {#each [3, 7, 14, 30] as n}<option value={String(n)}>{n}</option>{/each}
-      </Select>
-    </Field>
+    <p class="hint">
+      Every copy stays on the server until you remove it by hand, so copies pile up. Delete old
+      ones there when you no longer need them.
+    </p>
   {/if}
 
   {#if insecure}
@@ -211,8 +225,8 @@ const remote = $derived(cfg.target !== 'downloads');
     <p class="hint">
       {#if remote}
         Only the server you choose is contacted; the browser asks permission for that address
-        alone. Copies beyond the number to keep are deleted from that folder (only files named
-        vc-backup-….vcb). Without a passphrase the server can read every saved URL.
+        alone.
+        Without a passphrase the server can read every saved URL.
       {:else}
         Saved to Downloads/Vertically Challenged Backups. Browsers can’t delete old files for you.
       {/if}
@@ -228,7 +242,7 @@ const remote = $derived(cfg.target !== 'downloads');
     </div>
   {/if}
   <p class="hint" role="status">{saved ? 'Saved. ' : ''}Last backup: {last}{status.name ? ` (${status.name})` : ''}</p>
-  <p class="error" role="alert">{status.error && !error ? `Last run failed: ${status.error}` : error}</p>
+  <p class="error" role="alert">{problem}</p>
 </div>
 
 <style>

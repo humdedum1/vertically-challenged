@@ -114,16 +114,13 @@ describe('parseLayoutStore', () => {
     expect(flat[MAX_ITEMS - 1]?.id).toBe(`i${MAX_ITEMS - 1}`);
   });
 
-  it('keeps every bound layout but at most MAX_SETUPS unbound ones (highest lastUsed)', () => {
+  it('keeps every layout past the setup cap; the pin manager moves the excess to Recovery', () => {
     const total = MAX_SETUPS + 10;
     const layouts = Array.from({ length: total }, (_, i) => layout(i + 1));
     const raw = store(layouts, [{ windowId: 7, layoutId: lid(1) }]);
-    const out = parseLayoutStore(raw).layouts.map((l) => l.id);
-    expect(out).toHaveLength(MAX_SETUPS + 1);
-    expect(out).toContain(lid(1));
-    expect(out).toContain(lid(total));
-    expect(out).not.toContain(lid(2));
-    expect(out).toContain(lid(11));
+    const out = parseLayoutStore(raw);
+    expect(out.layouts.map((l) => l.id)).toEqual(layouts.map((l) => l.id));
+    expect(out.bindings).toEqual(raw.bindings);
   });
 
   it('drops bindings that reference unknown layouts', () => {

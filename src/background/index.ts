@@ -25,10 +25,10 @@ import {
   CONFIG_KEY as BACKUP_CONFIG_KEY,
   STATUS_KEY as BACKUP_STATUS_KEY,
   type BackupConfig,
-  type BackupStatus,
   backupHealth,
   intervalMinutes,
   parseConfig,
+  parseStatus,
   runBackup,
 } from './backup/scheduler';
 import { createBatcher } from './batcher';
@@ -263,6 +263,11 @@ export function startBackground(): void {
    * suspension in session storage. Waking up re-reads every window. Events that arrive before
    * this finishes accumulate in `pending` and are applied by the first flush.
    */
+  /**
+   * Windows the startup read found or held, with whether each is incognito. The window
+   * list is queried separately and can miss one, but restart matching must still see it.
+   */
+  const startupWindows = new Map<number, boolean>();
   const ready: Promise<void> = (async () => {
     await detachedReady;
     const [all, listed, prior] = await Promise.all([
@@ -306,6 +311,8 @@ export function startBackground(): void {
       byWindow.set(w, [...(byWindow.get(w) ?? []), ...tabs.filter((t) => !seen.has(t.id))]);
     }
     store.apply(new ChangeSet(), byWindow, groupsByWindow);
+    for (const [w, tabs] of byWindow) startupWindows.set(w, tabs[0]?.incognito ?? true);
+    for (const [w, incognito] of held) startupWindows.set(w, incognito);
     for (const [w, incognito] of held) {
       repair.hold(w, incognito);
       markResync(w);
@@ -546,8 +553,9 @@ export function startBackground(): void {
       console.debug('[vc] child tab placement failed', err),
     );
     // Browser-opened blank tabs (Ctrl+T, + button) are swapped for the configured new-tab URL.
+    // Not pinned ones: those are a pin reopening on its own new-tab home, and a swap unpins it.
     const id = tab.id;
-    if (id !== undefined && isNewTabUrl(tab.pendingUrl ?? tab.url))
+    if (id !== undefined && !tab.pinned && isNewTabUrl(tab.pendingUrl ?? tab.url))
       void settingsNow()
         .then(async ({ tabs }) => {
           if (!tabs.newTabUrl) return;
@@ -745,7 +753,13 @@ export function startBackground(): void {
     ready: Promise.all([ready, windowsReady]).then(() => {}),
     tabsApi: browser.tabs,
     storage: { local: browser.storage.local, session: browser.storage.session },
-    windows: () => windowList,
+    windows: () => {
+      const listed = new Set(windowList.map((w) => w.id));
+      const unlisted = [...startupWindows]
+        .filter(([id]) => !listed.has(id))
+        .map(([id, incognito]) => ({ id, incognito, focused: false }));
+      return unlisted.length ? [...windowList, ...unlisted] : windowList;
+    },
     ...(import.meta.env.FIREFOX
       ? {
           windowIdentity: {
@@ -781,7 +795,11 @@ export function startBackground(): void {
           err instanceof Error &&
           new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
       ),
-    storeComplete: (windowId) => !incompleteReads.has(windowId) && !repair.isHeld(windowId),
+    // A listed window whose tabs have not reached the store yet is unread, not empty.
+    storeComplete: (windowId) =>
+      store.order(windowId).length > 0 &&
+      !incompleteReads.has(windowId) &&
+      !repair.isHeld(windowId),
     requestResync: markResync,
     orderBeforeEvent,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
@@ -792,6 +810,7 @@ export function startBackground(): void {
     pins.onWindowRemoved(id, closeSnapshot);
     uncertainOrder.delete(id);
     incompleteReads.delete(id);
+    startupWindows.delete(id);
     repair.settle(id);
     display.windowRemoved(id);
   });
@@ -828,7 +847,6 @@ export function startBackground(): void {
       const d = (await browser.storage.local.get(DEVICE_KEY))[DEVICE_KEY] as
         | { id?: string; name?: string }
         | undefined;
-      // Readable name first, then the stable id that retention groups by.
       return [d?.name, d?.id].filter(Boolean).join('-');
     },
     collect: async () => {
@@ -852,7 +870,7 @@ export function startBackground(): void {
     const s = await browser.storage.local.get([BACKUP_CONFIG_KEY, BACKUP_STATUS_KEY]);
     const health = backupHealth(
       parseConfig(s[BACKUP_CONFIG_KEY]),
-      (s[BACKUP_STATUS_KEY] ?? {}) as BackupStatus,
+      parseStatus(s[BACKUP_STATUS_KEY]),
       Date.now(),
     );
     const warn = health === 'failed' || health === 'stale';
@@ -1020,7 +1038,8 @@ export function startBackground(): void {
       return true;
     }
     if (raw?.type === 'runBackup') {
-      void runBackup(backupDeps, true).then((s) => {
+      const clicked = raw.config === undefined ? undefined : parseConfig(raw.config);
+      void runBackup(backupDeps, true, clicked).then((s) => {
         respond(s);
         void refreshBackupBadge();
       });
@@ -1181,6 +1200,7 @@ export function startBackground(): void {
           msg.type === 'moveToNewWindow' ||
           msg.type === 'autoGroup' ||
           msg.type === 'setupOpen' ||
+          msg.type === 'folderNewTab' ||
           isSyncMessage(msg)
         ) {
           const text = `Couldn't complete that: ${err instanceof Error ? err.message : 'unknown error'}`;

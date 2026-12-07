@@ -21,6 +21,8 @@ it('validates new-tab URLs from synced settings and backups', () => {
     'not a url',
     'javascript:alert(1)',
     'data:text/html,hi',
+    // A pinned layout can't store ftp:, so a folder item opened there would be dropped on load.
+    'ftp://example.com/',
     'chrome://quit/',
     'chrome://crash/',
     // A new-tab page would re-trigger the new-tab redirect forever.

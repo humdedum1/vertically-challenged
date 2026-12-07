@@ -1,5 +1,5 @@
 import type { SortKey } from '../../background/tab-tools';
-import { FIREFOX } from '../../shared/browser-urls';
+import { FIREFOX, isNewTabUrl } from '../../shared/browser-urls';
 import { hostOf, matchesHostPattern } from '../../shared/host-pattern';
 import {
   FOLDER_ICONS,
@@ -455,10 +455,11 @@ export function windowMenu(c: WindowMenuContext): MenuItem[] {
 /**
  * Whether a pinned tab has left its home page. The hash is ignored: single-page apps
  * (mail, chat) rewrite it constantly without the user going anywhere. An empty URL is a
- * tab that hasn't committed yet, not one that navigated away.
+ * tab that hasn't committed yet, not one that navigated away. A new-tab home is not a
+ * page to return to (reconcile replaces it, and Firefox refuses to navigate there).
  */
 export function awayFromHome(url: string, homeUrl: string): boolean {
-  if (!url) return false;
+  if (!url || isNewTabUrl(homeUrl)) return false;
   const strip = (u: string): string => u.split('#', 1)[0] ?? u;
   return strip(url) !== strip(homeUrl);
 }
@@ -487,6 +488,10 @@ function launcherItems(c: {
   const itemId = item.id;
   // Mirrors pinSetHome in the worker: the live URL, else where the item was last.
   const current = tab?.url ?? item.lastUrl;
+  // A new-tab home can't be returned to, but any real page can still replace it.
+  const canSetHome = isNewTabUrl(item.homeUrl)
+    ? !!current && !isNewTabUrl(current) && current !== 'about:blank'
+    : awayFromHome(current, item.homeUrl);
   return [
     { type: 'item', label: 'Open', onselect: () => c.send({ type: 'pinOpen', windowId, itemId }) },
     {
@@ -507,7 +512,7 @@ function launcherItems(c: {
     {
       type: 'item',
       label: 'Set this page as home',
-      disabled: !awayFromHome(current, item.homeUrl),
+      disabled: !canSetHome,
       onselect: () => c.send({ type: 'pinSetHome', windowId, itemId }),
     },
     SEP,
@@ -670,6 +675,17 @@ export function folderMenu(c: FolderMenuContext): MenuItem[] {
   const { folder, windowId } = c;
   const folderId = folder.id;
   return [
+    {
+      type: 'item',
+      label: 'New tab in folder',
+      onselect: () => {
+        // The new tile would be hidden in a collapsed folder.
+        if (folder.collapsed)
+          c.send({ type: 'folderUpdate', windowId, folderId, collapsed: false });
+        c.send({ type: 'folderNewTab', windowId, folderId });
+      },
+    },
+    SEP,
     { type: 'item', label: 'Rename', onselect: c.onRename },
     {
       type: 'submenu',

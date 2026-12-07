@@ -1,7 +1,8 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
 import { ALIVE_KEY } from '../src/background/pins/pin-manager';
 import { fallbackRepairs, HELD_KEY, REPAIR_ALARM, windowGone } from '../src/background/read-repair';
+import { LAYOUTS_KEY, type LayoutStore } from '../src/shared/layout';
 import type { TabInfo } from '../src/shared/types';
 
 // Issue #61, case 2: a failed or partial read is not evidence that tabs or a window are gone.
@@ -303,4 +304,81 @@ it('counts only a missing-window error as confirmed absence', () => {
   expect(windowGone(new Error('No window with id: 3.'), 3)).toBe(true);
   expect(windowGone(new Error('Invalid window ID: 31'), 3)).toBe(false);
   expect(windowGone(new Error('Tabs cannot be edited right now'), 3)).toBe(false);
+});
+
+describe('restart matching sees every window the startup read found (#110)', () => {
+  const pin = (id: number, windowId: number, index: number, url: string): Raw => ({
+    ...tab(id, windowId, index),
+    url,
+    pinned: true,
+  });
+  const work: LayoutStore = {
+    v: 1,
+    layouts: [
+      {
+        id: 'l0000000001',
+        name: 'Work',
+        essentials: [],
+        pinned: ['a', 'b'].map((k) => ({
+          kind: 'item' as const,
+          id: `i${k}`,
+          homeUrl: `https://${k}.test/`,
+          lastUrl: `https://${k}.test/`,
+          title: k,
+          tabId: null,
+        })),
+        collapsed: [],
+        incognito: false,
+        lastUsed: 1,
+      },
+    ],
+    bindings: [],
+  };
+  /** Cold start with Work saved; returns the bindings stored after matching. */
+  async function coldStart() {
+    session = {};
+    api.storage.local.get.mockImplementation(async (key) =>
+      key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: structuredClone(work) } : {},
+    );
+    await boot();
+    await advance(2000);
+    const writes = api.storage.local.set.mock.calls
+      .map(([v]) => v[LAYOUTS_KEY] as LayoutStore | undefined)
+      .filter((v) => v !== undefined);
+    return writes.at(-1)?.bindings ?? [];
+  }
+
+  it('counts a window the read found but the window list missed', async () => {
+    const w1 = [pin(101, 1, 0, 'https://a.test/'), pin(102, 1, 1, 'https://b.test/')];
+    const w2 = [pin(201, 2, 0, 'https://a.test/'), pin(202, 2, 1, 'https://b.test/')];
+    all = [...w1, ...w2];
+    reads = { 1: w1, 2: w2 };
+    api.windows.getAll.mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
+    const bindings = await coldStart();
+    expect(bindings.some((b) => b.layoutId === 'l0000000001')).toBe(false);
+  });
+
+  it('counts a listed window whose tabs have not reached the store as unread', async () => {
+    const w1 = [pin(101, 1, 0, 'https://a.test/'), pin(102, 1, 1, 'https://b.test/')];
+    all = w1;
+    reads = { 1: w1, 2: [] };
+    // The window list sees window 2 first; the startup read is taken before it has tabs.
+    api.windows.getAll
+      .mockResolvedValueOnce([
+        { id: 1, incognito: false, focused: true },
+        { id: 2, incognito: false, focused: false },
+      ])
+      .mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
+    const bindings = await coldStart();
+    expect(bindings.some((b) => b.layoutId === 'l0000000001')).toBe(false);
+  });
+
+  it('still binds the unique match when every window is known', async () => {
+    const w1 = [pin(101, 1, 0, 'https://a.test/'), pin(102, 1, 1, 'https://b.test/')];
+    all = w1;
+    reads = { 1: w1 };
+    api.windows.getAll.mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
+    const bindings = await coldStart();
+    expect(bindings).toContainEqual({ windowId: 1, layoutId: 'l0000000001' });
+  });
 });

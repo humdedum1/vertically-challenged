@@ -124,9 +124,13 @@ export async function runPinCommand(
       return null;
     }
     case 'folderDelete': {
-      const tabIds = msg.keepTabs ? [] : folderTabs(pins.layoutOf(msg.windowId), msg.folderId);
-      pins.expectGone(tabIds);
-      await pins.mutate(msg.windowId, (l) => deleteFolder(l, msg.folderId, msg.keepTabs).layout);
+      // Read and marked inside the queued edit, so a folder tab queued before this delete is closed too.
+      let tabIds: number[] = [];
+      await pins.mutate(msg.windowId, (l) => {
+        tabIds = msg.keepTabs ? [] : folderTabs(l, msg.folderId);
+        pins.expectGone(tabIds);
+        return deleteFolder(l, msg.folderId, msg.keepTabs).layout;
+      });
       if (tabIds.length) {
         try {
           await deps.chrome.tabs.remove(tabIds);
@@ -143,6 +147,11 @@ export async function runPinCommand(
         .filter((t): t is TabInfo => t !== undefined && canDiscardManually(t));
       await Promise.all(tabs.map((t) => deps.chrome.tabs.discard(t.id).catch(() => {})));
       return null;
+    }
+    case 'folderNewTab': {
+      const opened = await pins.openInFolder(msg.windowId, msg.folderId, await deps.newTabUrl());
+      if (opened) await focusWindow(msg.windowId, deps);
+      return opened || !isFull(pins, msg.windowId, 1) ? null : FULL;
     }
     case 'clearTabs':
       return clearTabs(msg.windowId, deps);

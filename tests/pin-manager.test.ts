@@ -6,6 +6,7 @@ import { runPinCommand } from '../src/background/pins/commands';
 import {
   ALIVE_KEY,
   LATE_KEY,
+  LATE_RESTORE_MS,
   MOVING_KEY,
   PinManager,
   type PinManagerDeps,
@@ -4185,7 +4186,7 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
   const changed = 'The window or setup changed. Choose a setup again in Window setups.';
 
   /** Windows 7 and 8 both show Work's pins, so restart matching leaves Work tied with both. */
-  async function tied(o: { incognito?: number[]; session?: Record<string, unknown> } = {}) {
+  async function tied(o: { session?: Record<string, unknown>; others?: WindowLayout[] } = {}) {
     const saved = work();
     const t = setup({
       windows: {
@@ -4194,7 +4195,7 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
         9: [pinned(30, 9, 'https://a.com/', { incognito: true })],
       },
       incognito: [9],
-      local: { [LAYOUTS_KEY]: stored([saved]) },
+      local: { [LAYOUTS_KEY]: stored([saved, ...(o.others ?? [])]) },
       session: o.session,
     });
     const pins = new PinManager(t.deps);
@@ -4333,6 +4334,55 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     ).toMatch(/Match this window/);
     expect(flattenItems(pins.layoutOf(7)).map((i) => i.id)).not.toContain('ia');
     await expectKept(t, pins, saved);
+  });
+
+  it('keeps a tied setup from Apply while its window cannot be read or shows no URL yet', async () => {
+    const { t, pins, saved, token } = await tied();
+    const old = token(7) as string;
+    t.deps.storeComplete = (w) => w !== 7;
+    expect(await pins.applySetup(saved.id, 7)).toBe('restore');
+    expect(await pins.associateSetup(saved.id, 7, old)).toBe(false);
+    t.deps.storeComplete = () => true;
+    t.resync(7, [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'about:blank', { loading: true })]);
+    await pins.afterFlush([7]);
+    expect(token(7)).toBeUndefined();
+    expect(await pins.applySetup(saved.id, 7)).toBe('restore');
+    t.resync(7, [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')]);
+    await pins.afterFlush([7]);
+    expect(token(7)).toBeDefined();
+  });
+
+  it('keeps a pin the window holds dormant when it is matched', async () => {
+    const { t, pins, saved, token } = await tied();
+    // A tied window's pins are only adopted once the late-restore grace period ends.
+    await vi.advanceTimersByTimeAsync(LATE_RESTORE_MS);
+    const ab = [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')];
+    t.resync(7, [...ab, pinned(12, 7, 'https://new.test/')]);
+    await pins.afterFlush([7]);
+    await settle();
+    expect(flattenItems(pins.layoutOf(7)).map((i) => i.tabId)).toEqual([10, 11, 12]);
+    pins.onTabRemoved(12, 7);
+    t.resync(7, ab);
+    await pins.afterFlush([7]);
+    await settle();
+    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(true);
+    await settle();
+    expect(flattenItems(pins.layoutOf(7)).map((i) => [i.homeUrl, i.tabId])).toEqual([
+      ['https://staple.test/', null],
+      ['https://a.com/', 10],
+      ['https://b.com/', 11],
+      ['https://new.test/', null],
+    ]);
+  });
+
+  it('saves the removal of one of several ties', async () => {
+    const { t, pins, saved } = await tied({ others: [{ ...work(), id: ID(2) }] });
+    await pins.deleteSetup(ID(2));
+    await settle();
+    expect((t.session.data.get(LATE_KEY) as { ties?: unknown }).ties).toEqual([
+      [7, saved.id],
+      [8, saved.id],
+    ]);
   });
 
   it('keeps the choice across a worker wake', async () => {

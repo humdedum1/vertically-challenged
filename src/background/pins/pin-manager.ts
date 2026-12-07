@@ -1068,17 +1068,26 @@ export class PinManager {
   }
 
   /**
-   * The token for a tie the panel may offer, or null when it is not on offer: the window
-   * must be open, normal, fully read and without a setup of its own (only plain pins), and
-   * the setup still saved. It hashes both sides, so any change to either makes it stale.
+   * The setup, while its tie with the window stands: the window is open, normal and without
+   * a setup of its own (only plain pins), and the setup is still saved.
+   */
+  private tiedSetup(setupId: string, windowId: number): WindowLayout | undefined {
+    if (!this.ties.get(windowId)?.has(setupId)) return undefined;
+    if (this.closed.has(windowId) || this.incognitoOf(windowId) !== false) return undefined;
+    const own = this.boundLayout(windowId);
+    return own && !plainLayout(own) ? undefined : this.setupLayout(setupId);
+  }
+
+  /**
+   * The token for a tie the panel may offer, or null while it can't be: the tie must stand
+   * and the window be fully read with every pinned URL known. It hashes both sides, so any
+   * change to either makes it stale.
    */
   private tieToken(setupId: string, windowId: number): string | null {
-    const s = this.ties.get(windowId)?.has(setupId) ? this.setupLayout(setupId) : undefined;
-    if (!s || this.closed.has(windowId) || this.incognitoOf(windowId) !== false) return null;
-    const own = this.boundLayout(windowId);
-    if (own && !plainLayout(own)) return null;
+    const s = this.tiedSetup(setupId, windowId);
+    if (!s) return null;
     const w = this.restoreWindow(windowId, false);
-    if (w.missing) return null;
+    if (w.missing || w.pinned.some((t) => !t.url)) return null;
     return hash16(JSON.stringify([windowId, s, w.pinned.map((t) => [t.id, t.url])]));
   }
 
@@ -1087,9 +1096,10 @@ export class PinManager {
     for (const [windowId, set] of this.ties) {
       const own = this.boundLayout(windowId);
       const gone = this.closed.has(windowId) || (own !== undefined && !plainLayout(own));
+      const before = set.size;
       for (const id of set) if (gone || !this.setupLayout(id)) set.delete(id);
-      if (set.size) continue;
-      this.ties.delete(windowId);
+      if (set.size === before) continue;
+      if (!set.size) this.ties.delete(windowId);
       this.lateDirty = true;
       this.markDirty(true);
     }
@@ -1195,7 +1205,8 @@ export class PinManager {
       // an unmatched window is tried again when its tabs change, until the grace period ends.
       for (const windowId of matches.keys()) this.lateDone.add(windowId);
       for (const [windowId, m] of matches) this.bindMatch(windowId, m);
-      if (matches.size > 0) this.publishSetups();
+      // Also without a match: new ties change what an open panel offers.
+      this.publishSetups();
     }
     this.publish(this.pass(ids, 0, null));
   }
@@ -1206,10 +1217,9 @@ export class PinManager {
     const m = this.matchLate([this.restoreWindow(windowId, undefined, tabs)], [windowId]).get(
       windowId,
     );
-    if (!m) return false;
-    this.bindMatch(windowId, m);
+    if (m) this.bindMatch(windowId, m);
     this.publishSetups();
-    return true;
+    return m !== undefined;
   }
 
   /**
@@ -1500,7 +1510,9 @@ export class PinManager {
       );
       for (const w of [...verified, ...rebound, ...confirmed.windows, ...matched]) changed.add(w);
       this.publish(changed);
-      if (rebound.length || matched.length || confirmed.setups) this.publishSetups();
+      // A tied window's tabs decide its choice, even when its layout stays the same.
+      const tied = ids.some((w) => this.ties.has(w));
+      if (tied || rebound.length || matched.length || confirmed.setups) this.publishSetups();
       for (const id of ids) if (!changed.has(id)) this.trackReopenWindow(id);
     });
   }
@@ -2755,7 +2767,7 @@ export class PinManager {
     return this.exclusive(() => {
       const s = this.setupLayout(setupId);
       if (!s || this.closed.has(windowId)) return null;
-      if (this.tieToken(s.id, windowId) !== null) return 'restore';
+      if (this.tiedSetup(s.id, windowId)) return 'restore';
       const refused = this.appendInto(s, windowId);
       if (refused) return refused;
       // Also while its first session write is still in flight: that write stores it.
@@ -2769,8 +2781,8 @@ export class PinManager {
 
   /**
    * "Match this window": binds a setup automatic matching left tied with the window, as a
-   * restart match would, keeping its name, folders, Staples and item ids. False, binding
-   * nothing, when the token is not the tie's current one (either side changed since the
+   * restart match would, keeping its name, folders, Staples and item ids, plus any closed
+   * (dormant) pins only the window had. False, binding nothing, when the token is not the tie's current one (either side changed since the
    * panel showed it, or the tie is no longer on offer; see tieToken).
    */
   associateSetup(setupId: string, windowId: number, token: string): Promise<boolean> {
@@ -2782,10 +2794,18 @@ export class PinManager {
         this.publishSetups();
         return false;
       }
-      const pins = this.restoreWindow(windowId, false).pinned.filter((t) => t.url);
+      // Open pins are paired or adopted below; closed ones exist only in the replaced layout.
+      const saved = new Set(flattenItems(s).map((i) => i.homeUrl));
+      const own = this.boundLayout(windowId);
+      const dormant = (own ? flattenItems(own) : []).filter(
+        (i) => i.tabId === null && !saved.has(i.homeUrl),
+      );
+      if (flattenItems(s).length + dormant.length > MAX_ITEMS) return false;
+      const pins = this.restoreWindow(windowId, false).pinned;
       this.bindMatch(windowId, { layoutId: s.id, bind: pair(flattenItems(s), pins) });
       // After the grace period no late tab is paired with its dormant items any more.
       if (!this.inLateRestore()) this.restartMatched.delete(windowId);
+      for (const item of dormant) this.appendPinned(windowId, item);
       const changed = this.pass([windowId], 0, windowId);
       changed.add(windowId);
       this.publish(changed);

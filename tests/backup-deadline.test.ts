@@ -212,6 +212,40 @@ describe('targets send nothing after the deadline aborts them', () => {
     expect(f).not.toHaveBeenCalled();
   });
 
+  const s3 = {
+    endpoint: 'https://s3.us-east-1.amazonaws.com',
+    region: 'x',
+    bucket: 'backups',
+    prefix: '',
+    accessKey: 'a',
+    secretKey: 's',
+  };
+  it.each([
+    ['WebDAV', (f: typeof fetch) => webdavTarget(dav, f)],
+    ['S3', (f: typeof fetch) => s3Target(s3, f)],
+  ])('%s: a listing whose redirect probe stalls', async (_, target) => {
+    const stop = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(stop.signal);
+    const seen: (string | undefined)[] = [];
+    const probing = Promise.withResolvers<void>();
+    const f = async (_url: string | URL | Request, init: RequestInit = {}) => {
+      seen.push(init.method);
+      if (init.method !== 'HEAD')
+        return Object.defineProperty(new Response(null), 'type', { value: 'opaqueredirect' });
+      probing.resolve();
+      // Like fetch, this settles only when the request's own signal aborts.
+      return new Promise<Response>((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+      });
+    };
+    const rejected = expect(target(f).list?.()).rejects.toThrow('late');
+    await probing.promise;
+    stop.abort(abort);
+    await rejected;
+    expect(seen).toHaveLength(2);
+    timeout.mockRestore();
+  });
+
   it('Downloads: the download after its permission check', async () => {
     const stop = new AbortController();
     const put = downloadsTarget().put(name, bytes, stop.signal);

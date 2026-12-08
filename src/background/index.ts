@@ -330,7 +330,7 @@ export function startBackground(): void {
     if (querying === 'all') querying = new Set();
   });
 
-  const batcher = createBatcher(async () => {
+  const flushTabs = async () => {
     await ready;
     const changes = pending;
     const coherent = coherentReads;
@@ -450,11 +450,17 @@ export function startBackground(): void {
       (w) => !uncertainOrder.has(w),
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
-  });
+  };
+  // A flush that throws must not leave its changes counted as pending for good (#145).
+  const batcher = createBatcher(() =>
+    flushTabs().finally(() => {
+      applying = undefined;
+    }),
+  );
 
   /** Whether tab events for the window wait for a flush, queued or being applied. */
   const tabsPending = (windowId: number): boolean =>
-    [pending, applying].some((c) => c?.touches(windowId, (id) => store.get(id)?.windowId));
+    [pending, applying].some((c) => c?.touches(windowId, (id) => store.get(id)));
 
   /** Whether a window is incognito: the window list first, then its tabs; unknown = yes. */
   function windowIncognito(windowId: number): boolean {

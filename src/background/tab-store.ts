@@ -33,15 +33,22 @@ export class ChangeSet {
   readonly unlogged = new Set<number>();
 
   /**
-   * Whether a change here can alter the window's tabs, pins or order. `windowOf` gives a
-   * tab's window in the store, for a tab that left it or was removed.
+   * Whether a change here can alter the window's tabs, pins or order. `stored` gives a
+   * tab as the store has it, for a tab that left the window or was removed. An update
+   * to a tab the store has in the same window counts only when it changes the tab's pin
+   * state, or the URL of a pinned tab (which pairs a saved item); title, favicon and
+   * loading updates don't, so a busy window isn't held up by them (#145).
    */
-  touches(windowId: number, windowOf: (tabId: number) => number | undefined): boolean {
+  touches(windowId: number, stored: (tabId: number) => TabInfo | undefined): boolean {
     if (this.resync.has(windowId) || this.unlogged.has(windowId)) return true;
     if (this.ops.some((op) => op.windowId === windowId)) return true;
-    for (const t of this.upserts.values())
-      if (t.windowId === windowId || windowOf(t.id) === windowId) return true;
-    for (const id of this.removed) if (windowOf(id) === windowId) return true;
+    for (const t of this.upserts.values()) {
+      const prev = stored(t.id);
+      if (t.windowId !== windowId && prev?.windowId !== windowId) continue;
+      if (!prev || prev.windowId !== t.windowId || prev.pinned !== t.pinned) return true;
+      if (t.pinned && prev.url !== t.url) return true;
+    }
+    for (const id of this.removed) if (stored(id)?.windowId === windowId) return true;
     return false;
   }
 

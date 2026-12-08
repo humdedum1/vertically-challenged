@@ -63,7 +63,7 @@ Report exactly which checks you ran and their results. If a check could not run,
 
 ## Pull requests and review
 
-- Open pull requests against `dev` from your feature branch. Maintainers merge `dev` into `main`, which cuts the release.
+- Open pull requests against `dev` from your feature branch. Maintainers merge `dev` into `main`, which cuts the release (see [Releases](#releases)).
 - Explain the concrete problem and final behavior, link relevant issues, and include screenshots for visible UI changes.
 - Include verification results and any known limits. Mention AI assistance when it materially affected the implementation or review.
 - Use Conventional Commits, such as `fix(sync): include ordinary tabs in workspace snapshots` or `feat(panel): add a reload control`.
@@ -74,7 +74,11 @@ Maintainers may ask for smaller changes or additional evidence. Dependency updat
 
 ## Releases
 
-The release workflow runs on `main` and creates Semantic Versioning releases from Conventional Commits. Each release gets:
+The release workflow runs on `main` and creates Semantic Versioning releases from Conventional Commits.
+
+Merge a release PR (`dev` into `main`) with **Create a merge commit**, never **Squash and merge** or **Rebase and merge**. The merge commit makes each commit from `dev` reachable from `main`, and the version is computed from those commits. A squash leaves only the PR title in place of those commits. The release workflow fails when the commit pushed to `main` is not a merge commit. Do not get past that failure by running the workflow manually, which skips the check. If a release was nevertheless published after the squash or rebase, ask a maintainer: a later merge commit would count the same changes again. Otherwise, to recover, open a new `dev` into `main` PR and merge it with a merge commit. If GitHub reports no commits to compare after a rebase merge, ask a maintainer.
+
+Each release gets:
 
 - `vertically-challenged-<version>-crx.zip`: the signed Chrome CRX. It needs the `CRX_PRIVATE_KEY` Actions secret (the PEM signing key; never generate a replacement for an update).
 - `vertically-challenged-<version>-firefox.zip` and `-sources.zip`: the Firefox build and the source archive Mozilla asks for. When the `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` secrets exist, the release is also signed on addons.mozilla.org (unlisted) and the signed `.xpi` is attached. Set the repository variable `AMO_CHANNEL` to `listed` to submit releases for the public AMO listing instead; see [docs/store/AMO.md](docs/store/AMO.md).
@@ -84,7 +88,7 @@ Dry runs do not sign or upload anything. For local packaging, run `npm run pack:
 
 ## Branch protection
 
-`main` disallows force pushes and deletion. Changes reach it through a pull request from `dev`, and the `check` job must pass first. Branch rules can't require a PR for everyone, because the release workflow pushes the version commit to `main` itself.
+`main` disallows force pushes and deletion. Changes reach it through a pull request from `dev`, merged with a merge commit. `main` must not require linear history. Branch rules can't require a PR for everyone, because the release workflow pushes the version commit to `main` itself.
 
 When you merge a PR on GitHub, use a commit email you're happy to publish. GitHub otherwise uses your account's primary email for the merge commit.
 

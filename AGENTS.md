@@ -27,4 +27,5 @@ Single source of truth for Claude Code, Codex, and Antigravity (`CLAUDE.md` and 
 ## Orca, Review & Merging
 - **Orca owns worktrees and branches.** Remove worktrees via `orca worktree rm --run-hooks`.
 - **Releases are CI-only (`semantic-release` on `main`):** Never tag, hand-bump versions, edit changelogs, or run release/store workflows. Never delete `dev` or push to `main`.
+- **Release PRs (`dev` → `main`) are merged by the owner with "Create a merge commit"**, never squash or rebase: both drop the merge of `dev`, so the release run fails and nothing is released. Squash applies only to feature PRs into `dev`.
 - **Branches, review & landing:** Branch from `origin/dev`; Conventional Commits with scopes (`fix(sidepanel): ...`); target `dev`. Fresh cross-model review (`orca-quota-pick --role review --author <agent>`) + CodeRabbit (`docs/agents/gates.env`); `REVIEW_STRICT_PATHS` (`wxt.config.ts`, `src/settings/{schema,migrate}.ts`, `src/shared/sync.ts`, `src/backup/snapshot.ts`) require owner approval or a second review. Land via `~/.local/bin/land <N>` (never raw `gh pr merge`).

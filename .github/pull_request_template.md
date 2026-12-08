@@ -1,3 +1,5 @@
+<!-- Release PR (dev into main)? Merge it with "Create a merge commit", never squash or rebase: otherwise the release run fails. -->
+
 ## Change
 
 Describe the problem and resulting behavior. Link the related issue if applicable.

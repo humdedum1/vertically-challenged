@@ -35,7 +35,7 @@ import { isPrivateSession } from '../../shared/relay';
 import { isPortableWindow, type SyncWorkspace, savedFromLayout } from '../../shared/sync';
 import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
-import type { TabStore } from '../tab-store';
+import { type TabStore, unresolved } from '../tab-store';
 import { isMissingTabError } from '../tab-tools';
 import { type Match, type MatchWindow, type PinnedTabLite, pair, resolveLayouts } from './match';
 import { appendLayout, insertItems, removeItem } from './ops';
@@ -3669,9 +3669,4 @@ function countFolders(nodes: readonly PinNode[]): number {
 
 function setupName(l: WindowLayout): string {
   return l.name ?? (flattenItems(l)[0]?.title || 'Untitled setup');
-}
-
-/** A restored tab can show about:blank, or no URL, until its real URL arrives. */
-function unresolved(tab: TabInfo): boolean {
-  return !tab.url || (tab.url === 'about:blank' && (tab.loading || tab.discarded));
 }

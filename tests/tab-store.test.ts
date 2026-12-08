@@ -78,6 +78,12 @@ describe('ChangeSet', () => {
     expect(touches({ ...pinnedTab, url: 'https://a.test/next' })).toBe(true);
     expect(touches(tab(3, { windowId: 1 }))).toBe(true);
     expect(touches({ ...plainTab, windowId: 2 })).toBe(true);
+    // A pinned about:blank tab that starts or stops loading changes whether its URL is known.
+    const blank = tab(4, { windowId: 1, pinned: true, url: 'about:blank' });
+    stored.set(4, blank);
+    expect(touches({ ...blank, loading: true })).toBe(true);
+    expect(touches({ ...blank, discarded: true })).toBe(true);
+    expect(touches({ ...blank, title: 'New Tab' })).toBe(false);
   });
 });
 

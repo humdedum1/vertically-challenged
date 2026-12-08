@@ -4464,7 +4464,7 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     queued.upserts.set(11, tab(11, { windowId: 7, url: 'https://b.com/', title: 'T11' }));
     queued.resync.add(7);
     const flushes: number[] = [];
-    t.deps.tabsPending = (w) => queued.touches(w, (id) => t.store.get(id)?.windowId);
+    t.deps.tabsPending = (w) => queued.touches(w, (id) => t.store.get(id));
     t.deps.drainTabs = async (w) => {
       flushes.push(w);
       t.resync(7, [
@@ -4496,6 +4496,22 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     await expectKept(t, pins, saved);
     // Other windows' queued changes don't hold this one up.
     expect(await pins.associateSetup(saved.id, 8, token(8) as string)).toBe(true);
+  });
+
+  it('binds a busy window whose queued updates leave its pins alone (#145)', async () => {
+    const { t, pins, saved, token } = await tied();
+    // Title, favicon and loading updates keep arriving faster than the flushes clear them.
+    const busy = new ChangeSet();
+    busy.upserts.set(
+      10,
+      pinned(10, 7, 'https://a.com/', { title: 'Loading…', loading: true, favIconUrl: 'x' }),
+    );
+    busy.upserts.set(11, pinned(11, 7, 'https://b.com/', { title: 'Inbox (3)' }));
+    t.deps.tabsPending = (w) => busy.touches(w, (id) => t.store.get(id));
+    t.deps.drainTabs = async () => {};
+    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(true);
+    await settle();
+    expect(pins.layoutOf(7).id).toBe(saved.id);
   });
 
   it('refuses an incognito window', async () => {

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
 import { ALIVE_KEY } from '../src/background/pins/pin-manager';
 import { fallbackRepairs, HELD_KEY, REPAIR_ALARM, windowGone } from '../src/background/read-repair';
+import { TabStore } from '../src/background/tab-store';
 import { LAYOUTS_KEY, type LayoutStore } from '../src/shared/layout';
 import type { TabInfo } from '../src/shared/types';
 
@@ -151,7 +152,7 @@ async function boot() {
   };
   /** Makes the worker re-read W3, as a tab arriving there does. */
   const touchW3 = () => emit(api.tabs.onAttached, 301, { newWindowId: 3, newPosition: 0 });
-  return { ids, messages, touchW3 };
+  return { ids, messages, touchW3, panel };
 }
 
 it('keeps a window whose targeted read fails, and repairs only that window from a fallback', async () => {
@@ -380,5 +381,153 @@ describe('restart matching sees every window the startup read found (#110)', () 
     api.windows.getAll.mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
     const bindings = await coldStart();
     expect(bindings).toContainEqual({ windowId: 1, layoutId: 'l0000000001' });
+  });
+});
+
+describe('Match this window flushes queued tab events in the real wiring (#132, #145)', () => {
+  const pin = (id: number, windowId: number, index: number, url: string): Raw => ({
+    ...tab(id, windowId, index),
+    url,
+    pinned: true,
+  });
+  const SETUP = 'l0000000001';
+  const work: LayoutStore = {
+    v: 1,
+    layouts: [
+      {
+        id: SETUP,
+        name: 'Work',
+        essentials: [],
+        pinned: ['a', 'b'].map((k) => ({
+          kind: 'item' as const,
+          id: `i${k}`,
+          homeUrl: `https://${k}.test/`,
+          lastUrl: `https://${k}.test/`,
+          title: k,
+          tabId: null,
+        })),
+        collapsed: [],
+        incognito: false,
+        lastUsed: 1,
+      },
+    ],
+    bindings: [],
+  };
+  const changed = 'The window or setup changed. Choose a setup again in Window setups.';
+
+  /** Cold start with Work saved and windows 1 and 2 both showing its pins, so it stays tied. */
+  async function tiedStart() {
+    session = {};
+    const w1 = [
+      pin(101, 1, 0, 'https://a.test/'),
+      pin(102, 1, 1, 'https://b.test/'),
+      tab(103, 1, 2),
+      tab(104, 1, 3),
+    ];
+    const w2 = [pin(201, 2, 0, 'https://a.test/'), pin(202, 2, 1, 'https://b.test/')];
+    all = [...w1, ...w2];
+    reads = { 1: w1, 2: w2 };
+    api.windows.getAll.mockResolvedValue([
+      { id: 1, incognito: false, focused: true },
+      { id: 2, incognito: false, focused: false },
+    ]);
+    api.storage.local.get.mockImplementation(async (key) =>
+      key === LAYOUTS_KEY ? { [LAYOUTS_KEY]: structuredClone(work) } : {},
+    );
+    const w = await boot();
+    await advance(2000);
+    await w.ids(1);
+    const token = (windowId: number) => {
+      const setups = w
+        .messages()
+        .filter((m) => m.type === 'setups')
+        .at(-1)?.setups as
+        | { id: string; restore?: { windowId: number; token: string }[] }[]
+        | undefined;
+      return setups?.find((s) => s.id === SETUP)?.restore?.find((r) => r.windowId === windowId)
+        ?.token;
+    };
+    const notices = () =>
+      w
+        .messages()
+        .filter((m) => m.type === 'notice')
+        .map((m) => m.text);
+    /** The last layouts stored. */
+    const saved = () =>
+      api.storage.local.set.mock.calls
+        .map(([v]) => v[LAYOUTS_KEY] as LayoutStore | undefined)
+        .filter((v) => v !== undefined)
+        .at(-1);
+    return { ...w, w1, token, notices, saved };
+  }
+
+  /** Sends Match this window for window 1 with `token`, before the 16 ms flush runs. */
+  async function associate(w: Awaited<ReturnType<typeof tiedStart>>, token: string | undefined) {
+    const done = emit(w.panel.onMessage, {
+      type: 'setupAssociate',
+      setupId: SETUP,
+      windowId: 1,
+      token,
+    });
+    await advance(2000);
+    await done;
+  }
+
+  it('flushes a native unpin still queued before it binds the setup', async () => {
+    const w = await tiedStart();
+    const shown = w.token(1);
+    expect(shown).toBeDefined();
+    // Tab 102 is unpinned natively; Match this window arrives before the 16 ms flush.
+    const [a, b, c, d] = w.w1 as [Raw, Raw, Raw, Raw];
+    const unpinned = { ...b, pinned: false };
+    reads[1] = [a, unpinned, c, d];
+    all = [...reads[1], ...(reads[2] as Raw[])];
+    emit(api.tabs.onUpdated, 102, { pinned: false }, unpinned);
+    await associate(w, shown);
+
+    expect(w.notices()).toContain(changed);
+    // Work keeps both items and binds no window yet: window 1 no longer matches it.
+    const store = w.saved() ?? work;
+    const kept = store?.layouts.find((l) => l.id === SETUP);
+    expect(kept?.pinned.map((i) => i.id)).toEqual(['ia', 'ib']);
+    expect(store?.bindings.some((b) => b.layoutId === SETUP && b.windowId === 1)).toBe(false);
+  });
+
+  it('binds once the queued events for the window are flushed and the tie still stands', async () => {
+    const w = await tiedStart();
+    const shown = w.token(1);
+    expect(shown).toBeDefined();
+    // An unpinned tab moves: queued for window 1, yet the pins and the token stay the same.
+    const [a, b, c, d] = w.w1 as [Raw, Raw, Raw, Raw];
+    reads[1] = [a, b, { ...d, index: 2 }, { ...c, index: 3 }];
+    all = [...reads[1], ...(reads[2] as Raw[])];
+    emit(api.tabs.onMoved, 104, { windowId: 1, fromIndex: 3, toIndex: 2 });
+    await associate(w, shown);
+
+    expect(w.notices()).not.toContain(changed);
+    expect(w.saved()?.bindings).toContainEqual({ layoutId: SETUP, windowId: 1 });
+  });
+
+  it('does not keep refusing the window after a flush throws', async () => {
+    const w = await tiedStart();
+    const shown = w.token(1);
+    expect(shown).toBeDefined();
+    const [a, b, c, d] = w.w1 as [Raw, Raw, Raw, Raw];
+    reads[1] = [a, b, { ...d, index: 2 }, { ...c, index: 3 }];
+    all = [...reads[1], ...(reads[2] as Raw[])];
+    // The flush that applies this move throws part-way.
+    const failure = vi.spyOn(TabStore.prototype, 'apply').mockImplementationOnce(() => {
+      throw new Error('apply failed');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    emit(api.tabs.onMoved, 104, { windowId: 1, fromIndex: 3, toIndex: 2 });
+    await advance(100);
+    expect(failure).toHaveBeenCalled();
+    failure.mockRestore();
+    logged.mockRestore();
+
+    await associate(w, shown);
+    expect(w.notices()).not.toContain(changed);
+    expect(w.saved()?.bindings).toContainEqual({ layoutId: SETUP, windowId: 1 });
   });
 });

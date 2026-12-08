@@ -88,6 +88,19 @@ function randomId(): string {
   return [...buf].map((b) => chars.charAt(b % 36)).join('');
 }
 
+/** The name the pin manager gives a layout that has no name and no pinned item to borrow one from. */
+const DEFAULT_EMPTY_NAME = 'Untitled setup';
+
+/**
+ * An open window with nothing pinned and no name of its own (for example, only a new tab)
+ * is noise on other devices. Anything with a pin or a chosen name is kept.
+ */
+function isWorthListing(w: SyncWorkspace): boolean {
+  const l = w.window.layout;
+  const hasPins = !!l && (l.essentials.length > 0 || l.pinned.length > 0);
+  return hasPins || w.name !== DEFAULT_EMPTY_NAME;
+}
+
 export function createSyncPublisher(deps: PublisherDeps) {
   const now = () => deps.now?.() ?? Date.now();
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -152,7 +165,9 @@ export function createSyncPublisher(deps: PublisherDeps) {
 
     const held = prefs.workspaces ? await (deps.held?.() ?? new Set<string>()) : new Set<string>();
     const prior = snap.docs.find((d) => d.device.id === me.id)?.workspaces ?? [];
-    const workspaces = prefs.workspaces ? holdPrior(await deps.workspaces(), held, prior) : [];
+    const workspaces = prefs.workspaces
+      ? holdPrior((await deps.workspaces()).filter(isWorthListing), held, prior)
+      : [];
     // A held entry is fitted before the rest, so the budget drops others first (#71).
     const kept = new Set(prior.filter((w) => held.has(w.id)).map((w) => w.id));
     const sessions = prefs.sessions ? await deps.sessions() : [];

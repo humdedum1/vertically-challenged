@@ -26,6 +26,9 @@ import type { PinManager } from './pin-manager';
 const INCOGNITO_REFUSED = "Can't move tabs between incognito and normal windows";
 const FULL = `A window holds at most ${MAX_ITEMS} pinned tabs`;
 const SETUP_INCOGNITO = "Saved setups can't be applied to incognito windows";
+const SETUP_CHANGED = 'The window or setup changed. Choose a setup again in Window setups.';
+const SETUP_MATCH =
+  'This setup belongs to this window. Choose “Match this window” in Window setups.';
 
 /** Returns the toast text, or null when there is nothing to tell the user. */
 export async function runPinCommand(
@@ -124,9 +127,13 @@ export async function runPinCommand(
       return null;
     }
     case 'folderDelete': {
-      const tabIds = msg.keepTabs ? [] : folderTabs(pins.layoutOf(msg.windowId), msg.folderId);
-      pins.expectGone(tabIds);
-      await pins.mutate(msg.windowId, (l) => deleteFolder(l, msg.folderId, msg.keepTabs).layout);
+      // Read and marked inside the queued edit, so a folder tab queued before this delete is closed too.
+      let tabIds: number[] = [];
+      await pins.mutate(msg.windowId, (l) => {
+        tabIds = msg.keepTabs ? [] : folderTabs(l, msg.folderId);
+        pins.expectGone(tabIds);
+        return deleteFolder(l, msg.folderId, msg.keepTabs).layout;
+      });
       if (tabIds.length) {
         try {
           await deps.chrome.tabs.remove(tabIds);
@@ -143,6 +150,11 @@ export async function runPinCommand(
         .filter((t): t is TabInfo => t !== undefined && canDiscardManually(t));
       await Promise.all(tabs.map((t) => deps.chrome.tabs.discard(t.id).catch(() => {})));
       return null;
+    }
+    case 'folderNewTab': {
+      const opened = await pins.openInFolder(msg.windowId, msg.folderId, await deps.newTabUrl());
+      if (opened) await focusWindow(msg.windowId, deps);
+      return opened || !isFull(pins, msg.windowId, 1) ? null : FULL;
     }
     case 'clearTabs':
       return clearTabs(msg.windowId, deps);
@@ -185,8 +197,15 @@ export async function runPinCommand(
     }
     case 'setupApply': {
       const refused = await pins.applySetup(msg.setupId, msg.windowId);
+      if (refused === 'restore') return SETUP_MATCH;
       return refused === 'full' ? FULL : refused === 'incognito' ? SETUP_INCOGNITO : null;
     }
+    case 'setupAssociate':
+      // The manager refuses an incognito window too; this names why.
+      if (incognito !== false) return SETUP_INCOGNITO;
+      return (await pins.associateSetup(msg.setupId, msg.windowId, msg.token))
+        ? null
+        : SETUP_CHANGED;
     case 'setupRename':
       await pins.renameSetup(msg.setupId, msg.name);
       return null;

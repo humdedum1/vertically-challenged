@@ -48,6 +48,7 @@ import {
   planDropMulti,
   planPinDrop,
 } from '../model/drop-plan';
+import { createFocusReveal } from '../model/focus-reveal';
 import { nodeName, planKeyMove } from '../model/key-move';
 import {
   dividerMenu,
@@ -1057,6 +1058,13 @@ function onMouseDown(e: MouseEvent): void {
 }
 let mouseFocus = false;
 
+// Reveals the focused row when the tree gets focus, but not during a press (see focus-reveal).
+const focusReveal = createFocusReveal(() => list?.reveal(focusedIndex));
+function onTreeFocus(): void {
+  if (!mouseFocus) focusReveal.treeFocus();
+}
+$effect(() => focusReveal.dispose);
+
 // --- Keyboard --------------------------------------------------------------------------
 
 /** Runs a configurable shortcut; false means it doesn't apply to the focused row. */
@@ -1456,6 +1464,13 @@ $effect(() => {
 });
 </script>
 
+<svelte:window
+  onfocus={focusReveal.windowFocus}
+  onpointerdowncapture={focusReveal.pointerDown}
+  onpointerupcapture={focusReveal.pointerUp}
+  onpointercancelcapture={focusReveal.pointerCancel}
+/>
+
 {#if tidyOpen}
   <TidyUp tabs={tidyTabs} {send} onclose={() => (tidyOpen = false)} />
 {/if}
@@ -1544,7 +1559,8 @@ $effect(() => {
           tabindex={0}
           aria-activedescendant={focusedRow ? `vc-row-${focusedRow.key}` : undefined}
           {onkeydown}
-          onfocus={() => { if (!mouseFocus) list?.reveal(focusedIndex); }}
+          onfocus={onTreeFocus}
+          onblur={focusReveal.treeBlur}
           onpointerdown={onPointerDown}
           onmousedown={onMouseDown}
         >

@@ -101,6 +101,7 @@ describe('runRelay', () => {
     api.sessions.getRecentlyClosed.mockResolvedValue([
       { tab: { incognito: true } },
       { window: { incognito: true } },
+      { window: { incognito: false, tabs: [{ incognito: true }] } },
       { tab: { incognito: false } },
     ]);
     const r = await runRelay({ method: 'sessions.getRecentlyClosed', args: [] }, 7);
@@ -132,6 +133,17 @@ describe('runRelay', () => {
     const r = await runRelay({ method: 'sessions.restore', args: ['1'] }, 7);
     expect(r.ok).toBe(false);
     expect(api.tabs.remove).toHaveBeenCalledWith(4);
+  });
+  it('closes a restored window that includes a private tab and refuses', async () => {
+    api.sessions.getRecentlyClosed.mockResolvedValue([{ window: { sessionId: '1' } }]);
+    api.sessions.restore.mockResolvedValue({
+      window: { id: 8, incognito: false, tabs: [{ incognito: true }] },
+    });
+    expect(await runRelay({ method: 'sessions.restore', args: ['1'] }, 7)).toEqual({
+      ok: false,
+      error: 'Relay refused: private session',
+    });
+    expect(api.windows.remove).toHaveBeenCalledWith(8);
   });
   it('turns a thrown error into { ok: false, error }', async () => {
     api.tabs.query.mockRejectedValue(new Error('boom'));

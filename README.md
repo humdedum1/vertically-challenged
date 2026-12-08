@@ -36,7 +36,7 @@ Open the panel with the toolbar icon or <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</
 - **Organize.** Tabs from all windows in one list. Child tabs nest under the tab that opened them. Pin daily sites to a grid of Staples, sort pins into nested folders, and use native tab groups.
 - **Find.** Fuzzy search across tabs, bookmarks, history, saved sessions and snoozed tabs. Type `>` for the command palette. Select a range of tabs to act on them all at once.
 - **Declutter.** Suspend idle tabs, snooze tabs until later (they come back even after a restart), and close tabs you haven't touched in 7, 30 or 90 days.
-- **Save and restore.** Save window layouts and sessions, pick up workspaces from your other computers, and schedule full backups (optionally encrypted) to Downloads, WebDAV, S3-compatible storage or Dropbox.
+- **Save and restore.** Save window layouts and sessions, pick up workspaces from your other computers, and schedule full backups (optionally encrypted) to Downloads, WebDAV, OxiCloud, S3-compatible storage or Dropbox.
 - **Customize.** Three styles (Classic, Dense, Glass), themes, accent colors, custom CSS, density, fonts and rebindable shortcuts.
 
 ## Chrome and Firefox differences
@@ -67,7 +67,7 @@ Updated builds restore v1 and v2 full backups. Older builds refuse v2 full backu
 ### Known limits
 
 - When a window can't be read for a moment, sync keeps that window's last known workspace. If the workspaces kept this way alone are bigger than the sync size limit, one of them is still left out of the synced copy.
-- You can keep up to 50 Window setups. With 50 already saved, **Keep here** in **Other devices** removes your least recently used setup to make room, without asking first.
+- Window setups holds up to 50 setups. Past that, the least recently used move to a **Recovery** list under it, kept on this device only (not synced or backed up), and move back when a slot frees up. With 50 already saved, **Keep here** in **Other devices** asks you to delete a setup first.
 
 ## Privacy
 

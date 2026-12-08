@@ -79,6 +79,12 @@ export type PinDest =
 export const LAYOUTS_KEY = 'layouts';
 /** Incognito layouts live only in storage.session so they never reach the disk. */
 export const INCOGNITO_LAYOUTS_KEY = 'layouts:incognito';
+/**
+ * Saved setups past MAX_SETUPS, in the same v1 shape as LAYOUTS_KEY but without bindings.
+ * Kept apart so LAYOUTS_KEY never holds more setups than a released build keeps: an old
+ * build that reads it loses nothing, and never touches this key.
+ */
+export const RECOVERY_KEY = 'layouts:recovery';
 
 export const MAX_ITEMS = 500;
 export const MAX_SETUPS = 50;
@@ -405,9 +411,8 @@ function parseLayout(raw: Record<string, unknown>): WindowLayout | null {
 }
 
 /**
- * Validates the stored layout store. Invalid parts are dropped, not repaired. The
- * layout cap keeps every layout a window is bound to, so a binding never points at a
- * layout that was silently evicted; the remaining slots go to the most recently used.
+ * Validates the stored layout store. Invalid parts are dropped, not repaired. Nothing is
+ * dropped for the setup cap: the pin manager moves setups past it to the Recovery list.
  */
 export function parseLayoutStore(raw: unknown): LayoutStore {
   if (!isObj(raw) || raw.v !== 1 || !Array.isArray(raw.layouts)) {
@@ -438,19 +443,11 @@ export function parseLayoutStore(raw: unknown): LayoutStore {
     bound.add(layoutId);
   }
 
-  const unbound = parsed
-    .filter((l) => !bound.has(l.id))
-    .sort((a, b) => b.lastUsed - a.lastUsed)
-    .slice(0, MAX_SETUPS);
-  const keep = new Set([...bound, ...unbound.map((l) => l.id)]);
-
-  const layouts = parsed
-    .filter((l) => keep.has(l.id))
-    .map((l) => ({
-      ...l,
-      // Collapsed markers for layouts that were dropped would never match anything.
-      collapsed: [...new Set(l.collapsed)].filter((id) => id !== l.id && keep.has(id)),
-    }));
+  const layouts = parsed.map((l) => ({
+    ...l,
+    // Collapsed markers for unknown layouts would never match anything.
+    collapsed: [...new Set(l.collapsed)].filter((id) => id !== l.id && known.has(id)),
+  }));
   return { v: 1, layouts, bindings };
 }
 

@@ -12,6 +12,7 @@ import { gzipSync } from 'node:zlib';
 import { Browser, Builder, By, Key } from 'selenium-webdriver';
 import firefox from 'selenium-webdriver/firefox.js';
 import { Command, Name } from 'selenium-webdriver/lib/command.js';
+import { s3PickerCases } from '../e2e/s3-picker-fixtures.mjs';
 
 // Without this Firefox refuses WebDriver navigation to moz-extension:// pages.
 process.env.MOZ_REMOTE_ALLOW_SYSTEM_ACCESS = '1';
@@ -22,6 +23,32 @@ assert(BIN, 'Set FIREFOX_BIN to a Firefox >= 140 binary');
 const ID = 'vertically-challenged@humdedum1.github.io';
 const UUID = '11111111-2222-4333-8444-555555555555';
 const PANEL = `moz-extension://${UUID}/sidepanel.html`;
+const OXI_HOST = 'vc-fixture';
+const OXI_FILE = 'vc-backup-20260101-000000-smoke.vcb';
+const OXI_CSS = '.firefox-restore {}';
+let changedDrive = false;
+const oxiRequests = [];
+const s3Tokens = [];
+let s3Fixture;
+const oxiPayload = gzipSync(
+  JSON.stringify({
+    format: 'vc-full-backup',
+    version: 1,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    appVersion: '1.3.0',
+    sessions: [],
+    customCss: OXI_CSS,
+    backup: {
+      format: 'vertically-challenged',
+      kind: 'backup',
+      version: 1,
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      settings: { version: 1 },
+      themes: [],
+      layouts: [],
+    },
+  }),
+);
 
 // A 1x1 PNG: Firefox reports data: icons as the tab's favIconUrl.
 const ICON =
@@ -29,6 +56,38 @@ const ICON =
 
 const site = http
   .createServer((q, r) => {
+    const url = new URL(q.url, `http://${q.headers.host}`);
+    if (url.hostname === OXI_HOST) {
+      const at = url.pathname;
+      if (s3Fixture && at === '/s3/bucket/' && q.method === 'GET') {
+        s3Tokens.push(url.searchParams.get('continuation-token'));
+        const body = s3Fixture.pages[s3Tokens.length - 1];
+        return body
+          ? r.writeHead(200, { 'Content-Type': 'application/xml' }).end(body)
+          : r.writeHead(503).end();
+      }
+      oxiRequests.push(`${q.method} ${at}`);
+      const collection = '<resourcetype><collection/></resourcetype>';
+      const row = (href, props) =>
+        `<response><href>${href}</href><propstat><prop>${props}</prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
+      if (q.method === 'PROPFIND') {
+        const rows = {
+          '/webdav/@drive/': row(
+            at,
+            `${collection}<getetag>${changedDrive ? '"changed"' : '"root"'}</getetag>`,
+          ),
+          '/webdav/': row(at, `${collection}<displayname>Personal</displayname>`),
+          '/webdav/Backups': row(at, collection) + row(`${at}/${OXI_FILE}`, '<resourcetype/>'),
+        }[at];
+        if (rows)
+          return r
+            .writeHead(207, { 'Content-Type': 'application/xml' })
+            .end(`<multistatus xmlns="DAV:">${rows}</multistatus>`);
+      }
+      if (q.method === 'GET' && at === `/webdav/Backups/${OXI_FILE}`)
+        return r.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(oxiPayload);
+      return r.writeHead(404).end();
+    }
     r.setHeader('content-type', 'text/html');
     const prompt =
       q.url === '/pin-close-prompt'
@@ -48,6 +107,14 @@ opts.setAlertBehavior('ignore');
 // Let the event page go idle after 3 s instead of 30 s.
 opts.setPreference('extensions.background.idle.timeout', 3000);
 opts.setPreference('extensions.webextensions.uuids', JSON.stringify({ [ID]: UUID }));
+// Use a loopback proxy for the standard-port OxiCloud origin required by Firefox.
+opts.setPreference('network.proxy.type', 2);
+opts.setPreference(
+  'network.proxy.autoconfig_url',
+  `data:application/x-ns-proxy-autoconfig,${encodeURIComponent(
+    `function FindProxyForURL(url, host) { return host === '${OXI_HOST}' ? 'PROXY 127.0.0.1:${port}' : 'DIRECT'; }`,
+  )}`,
+);
 const driver = await new Builder().forBrowser(Browser.FIREFOX).setFirefoxOptions(opts).build();
 const results = [];
 async function check(name, fn) {
@@ -80,6 +147,27 @@ const inPanel = (fn, ...args) =>
    Promise.resolve((${fn.toString()})(...Array.prototype.slice.call(arguments, 0, -1))).then(done, (e) => done({ error: String(e) }));`,
     ...args,
   );
+/**
+ * Clicks a button inside a Settings section. The panel tab is never visible in this harness, so
+ * CSS transitions never advance. On Firefox 143+ a section's `::details-content` transition
+ * (block-size 0 -> auto) then stays at its start: the opened section is as high as its summary
+ * and its buttons lie outside the scroll area, which WebDriver reports as "could not be
+ * scrolled into view". The panel's reduced-motion rule does not cover that pseudo-element, so
+ * switch the transition off here. Firefox 140 has no `::details-content` and is unaffected.
+ */
+async function clickCentered(el) {
+  await driver.executeScript(
+    `if (!document.getElementById('smoke-no-details-motion')) {
+       const style = document.createElement('style');
+       style.id = 'smoke-no-details-motion';
+       style.textContent = 'details::details-content { transition: none !important; }';
+       document.head.append(style);
+     }
+     arguments[0].scrollIntoView({ block: 'center' });`,
+    el,
+  );
+  await el.click();
+}
 async function waitFor(fn, ms = 8000) {
   const end = Date.now() + ms;
   for (;;) {
@@ -604,6 +692,60 @@ try {
       }
     },
   );
+  await check(
+    'popup mode: OxiCloud restore from server shows the framed guidance, not a missing grant',
+    async () => {
+      await driver.get(PANEL);
+      await setDisplayMode('popup');
+      // No server is contacted: the framed popup can't check the OxiCloud origin grant.
+      await inPanel(() =>
+        browser.storage.local.set({
+          'vc:backup:config': {
+            target: 'oxicloud',
+            interval: 'off',
+            oxicloud: {
+              server: 'http://vc-fixture.invalid',
+              user: 'u',
+              password: 'p',
+              folder: 'B',
+            },
+          },
+        }),
+      );
+      await driver.sleep(1500);
+      await driver.get(`http://127.0.0.1:${port}/`);
+      await grantAllUrls(true);
+      try {
+        await clickToolbar();
+        await framedRows();
+        await driver.findElement(By.css('#vc-tab-settings')).click();
+        await driver
+          .findElement(By.xpath('//summary[contains(normalize-space(.), "Data")]'))
+          .click();
+        const restore = await driver.findElement(
+          By.xpath('//button[normalize-space(.)="Restore from server…"]'),
+        );
+        const note = await waitFor(() =>
+          driver.executeScript(
+            `const b = [...document.querySelectorAll('button')].find((e) => e.textContent.trim() === arguments[0]);
+             const t = b?.closest('.row')?.nextElementSibling?.textContent ?? '';
+             return t.includes('Change this from the sidebar or the panel window') ? t : null;`,
+            'Restore from server…',
+          ),
+        );
+        assert.ok(note);
+        assert.equal(await restore.isEnabled(), false);
+      } finally {
+        await driver.switchTo().defaultContent();
+        await clickToolbar().catch(() => {});
+        await grantAllUrls(false);
+        await driver.get(PANEL);
+        await inPanel(() => browser.storage.local.remove('vc:backup:config'));
+        await setDisplayMode('sidebar');
+      }
+    },
+  );
+
   await check('popup mode: the keyboard shortcut opens the in-page popup', async () => {
     await driver.get(PANEL);
     await setDisplayMode('popup');
@@ -1095,7 +1237,7 @@ try {
       ).click();
       await (await driver.findElement(By.css('[aria-label="Backup file"]'))).sendKeys(file);
       // The confirm step only renders once the file has been read.
-      await (
+      await clickCentered(
         await waitFor(() =>
           driver
             .findElements(
@@ -1104,8 +1246,8 @@ try {
               ),
             )
             .then((t) => t[0]),
-        )
-      ).click();
+        ),
+      );
       await waitFor(async () =>
         (await driver.findElement(By.css('body')).getText()).includes(
           'Restored settings, 0 themes and 1 pinned layout in Window setups.',
@@ -1313,6 +1455,163 @@ try {
       }, original);
     }
   });
+  // Use the existing loopback proxy and a throwaway extension profile for the synthetic origin.
+  const setFixtureGrant = async (method) => {
+    const result =
+      await inChrome(`const { ExtensionPermissions } = ChromeUtils.importESModule('resource://gre/modules/ExtensionPermissions.sys.mjs');
+    await ExtensionPermissions.${method}(ext.id, { permissions: [], origins: ['http://${OXI_HOST}/*'] }, ext);
+    return true;`);
+    assert.equal(result, true, JSON.stringify(result));
+  };
+  await setFixtureGrant('add');
+  try {
+    for (const fixture of s3PickerCases) {
+      await check(`S3 picker: ${fixture.name}`, async () => {
+        s3Fixture = fixture;
+        s3Tokens.length = 0;
+        await driver.get(PANEL);
+        await inPanel(async (host) => {
+          await browser.storage.local.set({
+            'vc:backup:config': {
+              target: 's3',
+              s3: {
+                endpoint: `http://${host}/s3`,
+                region: 'us-east-1',
+                bucket: 'bucket',
+                prefix: 'files',
+                accessKey: 'fixture',
+                secretKey: 'fixture',
+              },
+            },
+          });
+        }, OXI_HOST);
+        await driver.findElement(By.css('#vc-tab-settings')).click();
+        await driver
+          .findElement(By.xpath('//summary[contains(normalize-space(.), "Data")]'))
+          .click();
+        const button = await driver.findElement(
+          By.xpath('//button[normalize-space(.)="Restore from server…"]'),
+        );
+        await waitFor(() => button.isEnabled());
+        await clickCentered(button);
+        const result = await waitFor(() =>
+          inPanel(() => {
+            const rows = Array.from(
+              document.querySelectorAll('ul.remote li span'),
+              (node) => node.textContent,
+            );
+            const notes = document.querySelector(
+              '[aria-label="Server listing notes"]',
+            )?.textContent;
+            const alert =
+              document
+                .querySelector('[aria-labelledby="vc-bk-now"] > p.error[role="alert"]')
+                ?.textContent.trim() ?? '';
+            const empty = Array.from(
+              document.querySelectorAll('p.hint[role="status"]'),
+              (node) => node.textContent,
+            ).find((text) => text.startsWith('No backups found'));
+            return rows.length || empty || alert ? { rows, notes, alert, empty } : null;
+          }),
+        );
+        assert.deepEqual(result.rows, fixture.rows);
+        assert.deepEqual(s3Tokens, fixture.tokens);
+        if (fixture.state === 'partial') {
+          assert.match(result.notes ?? '', /incomplete/);
+          assert.equal(result.alert, '');
+          if (!result.rows.length) assert.match(result.empty ?? '', /part of the list/);
+        } else {
+          assert.ok(!result.notes && !result.empty);
+          assert.match(
+            result.alert,
+            /listing.*could not be read.*file browser.*Restore full backup/,
+          );
+        }
+      });
+    }
+  } finally {
+    s3Fixture = undefined;
+    await setFixtureGrant('remove');
+    await inPanel(() => browser.storage.local.remove('vc:backup:config'));
+  }
+
+  await check(
+    'sidebar mode: OxiCloud checks the personal drive again and restores only after it is verified',
+    async () => {
+      await driver.get(PANEL);
+      const css = await inPanel(
+        async () => (await browser.storage.local.get('customCss')).customCss ?? null,
+      );
+      const clickText = (tag, label) =>
+        driver.findElement(By.xpath(`//${tag}[normalize-space(.)="${label}"]`)).then(clickCentered);
+      await setFixtureGrant('add');
+      try {
+        assert.equal(
+          await inPanel(async (host) => {
+            await browser.storage.local.set({
+              'vc:backup:config': {
+                target: 'oxicloud',
+                oxicloud: {
+                  server: `http://${host}`,
+                  user: 'fixture',
+                  password: 'fixture',
+                  folder: 'Backups',
+                },
+              },
+            });
+            return browser.permissions.contains({ origins: [`http://${host}/*`] });
+          }, OXI_HOST),
+          true,
+        );
+        await driver.findElement(By.css('#vc-tab-settings')).click();
+        await driver
+          .findElement(By.xpath('//summary[contains(normalize-space(.), "Data")]'))
+          .click();
+        await clickText('button', 'Restore from server…');
+        const listed = await waitFor(() =>
+          driver.findElements(By.css('ul.remote button')).then((results) => results[0]),
+        );
+        changedDrive = true;
+        await listed.click();
+        await waitFor(() =>
+          driver.executeScript(
+            'return [...document.querySelectorAll(\'[role="alert"]\')].some((node) => node.textContent.includes("drive layout"));',
+          ),
+        );
+        assert.deepEqual(oxiRequests, [
+          'PROPFIND /webdav/@drive/',
+          'PROPFIND /webdav/',
+          'PROPFIND /webdav/Backups',
+          'PROPFIND /webdav/@drive/',
+        ]);
+        changedDrive = false;
+        await listed.click();
+        await waitFor(() =>
+          driver.findElements(By.css('.confirm button')).then((results) => results[0]),
+        ).then(clickCentered);
+        await waitFor(() =>
+          inPanel(
+            async (expected) =>
+              (await browser.storage.local.get('customCss')).customCss === expected,
+            OXI_CSS,
+          ),
+        );
+        assert.deepEqual(oxiRequests.slice(4), [
+          'PROPFIND /webdav/@drive/',
+          'PROPFIND /webdav/',
+          `GET /webdav/Backups/${OXI_FILE}`,
+        ]);
+      } finally {
+        changedDrive = false;
+        await setFixtureGrant('remove');
+        await inPanel(async (previous) => {
+          await browser.storage.local.remove('vc:backup:config');
+          if (previous === null) await browser.storage.local.remove('customCss');
+          else await browser.storage.local.set({ customCss: previous });
+        }, css);
+      }
+    },
+  );
 
   await check('a full backup restores a styled session through Settings', async () => {
     await driver.get(PANEL);
@@ -1360,9 +1659,7 @@ try {
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }, bytes);
     const confirm = By.css('[aria-label="Restore full backup"] button');
-    await waitFor(async () => (await driver.findElements(confirm))[0]).then((button) =>
-      button.click(),
-    );
+    await waitFor(async () => (await driver.findElements(confirm))[0]).then(clickCentered);
     const result = await waitFor(() =>
       inPanel(() =>
         [...document.querySelectorAll('[role="status"], [role="alert"]')]
@@ -1451,9 +1748,7 @@ try {
       const applyLegacy = By.xpath(
         "//*[@role='group'][@aria-label='Restore backup']//button[normalize-space()='Apply']",
       );
-      await waitFor(async () => (await driver.findElements(applyLegacy))[0]).then((button) =>
-        button.click(),
-      );
+      await waitFor(async () => (await driver.findElements(applyLegacy))[0]).then(clickCentered);
       assert.match(await message('Restored settings|cloned|Couldn'), /Restored settings, 1 theme/);
       assert.equal((await stored())?.name, 'Smoke theme');
 
@@ -1468,15 +1763,11 @@ try {
       ).toString('base64');
       await choose('Full backup file', 'fixture.vcb', full);
       const confirm = By.css('[aria-label="Restore full backup"] button');
-      await waitFor(async () => (await driver.findElements(confirm))[0]).then((button) =>
-        button.click(),
-      );
+      await waitFor(async () => (await driver.findElements(confirm))[0]).then(clickCentered);
       assert.match(await message('Restored settings|cloned|Couldn'), /Restored settings/);
       assert.equal((await stored())?.name, 'Smoke theme v2');
       const undo = By.xpath("//button[normalize-space()='Undo last restore']");
-      await waitFor(async () => (await driver.findElements(undo))[0]).then((button) =>
-        button.click(),
-      );
+      await waitFor(async () => (await driver.findElements(undo))[0]).then(clickCentered);
       assert.match(await message('Restore undone|cloned|Couldn'), /Restore undone/);
       const back = await stored();
       assert.equal(back?.name, 'Smoke theme');

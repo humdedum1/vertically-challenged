@@ -46,12 +46,14 @@ const valid = [
   { type: 'folderUpdate', windowId: 1, folderId: F, name: 'X', icon: 'star', collapsed: true },
   { type: 'folderDelete', windowId: 1, folderId: F, keepTabs: false },
   { type: 'folderSuspend', windowId: 1, folderId: F },
+  { type: 'folderNewTab', windowId: 1, folderId: F },
   { type: 'clearTabs', windowId: 1 },
   { type: 'renameWindow', windowId: 1, name: 'Research' },
   { type: 'renameWindow', windowId: 1, name: null },
   { type: 'setWindowCollapsed', windowId: 1, otherWindowId: 2, collapsed: true },
   { type: 'setupOpen', setupId: L },
   { type: 'setupApply', setupId: L, windowId: 3 },
+  { type: 'setupAssociate', setupId: L, windowId: 3, token: '0123456789abcdef' },
   { type: 'setupRename', setupId: L, name: 'Morning' },
   { type: 'setupDelete', setupId: L },
 ] as const;
@@ -91,6 +93,21 @@ describe('pin messages: valid', () => {
 });
 
 describe('pin messages: invalid', () => {
+  it('rejects a setupAssociate without a well-formed token', () => {
+    for (const token of [
+      undefined,
+      1,
+      '',
+      'ABCDEF0123456789',
+      '0123456789abcde',
+      `${'a'.repeat(17)}`,
+    ]) {
+      expect(
+        parsePanelMessage({ type: 'setupAssociate', setupId: L, windowId: 3, token }),
+      ).toBeNull();
+    }
+  });
+
   it('rejects every message with a field removed', () => {
     for (const m of valid) {
       for (const key of Object.keys(m)) {
@@ -107,6 +124,7 @@ describe('pin messages: invalid', () => {
     for (const bad of badNodeIds) {
       expect(parsePanelMessage({ type: 'pinOpen', windowId: 1, itemId: bad })).toBeNull();
       expect(parsePanelMessage({ type: 'folderSuspend', windowId: 1, folderId: bad })).toBeNull();
+      expect(parsePanelMessage({ type: 'folderNewTab', windowId: 1, folderId: bad })).toBeNull();
       expect(parsePanelMessage({ type: 'setupDelete', setupId: bad })).toBeNull();
       expect(parsePanelMessage({ type: 'pinClose', windowId: 1, itemIds: [I, bad] })).toBeNull();
       expect(

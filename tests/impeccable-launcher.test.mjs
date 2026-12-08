@@ -20,9 +20,25 @@ const userinfo = `${secrets[0]}:${secrets[1]}`;
 // The launcher resets PATH, so wget is only reachable on a machine that has
 // curl by blanking the curl lookup in the temporary copy.
 const curlLookup = 'curl_bin=$(command -v curl) || curl_bin=""';
-const downloaders = ['curl'];
-if (!windows && ['/usr/bin/wget', '/bin/wget'].some((path) => existsSync(path))) {
-  downloaders.push('wget');
+// Look for a downloader where the temporary copy will look: the launcher resets
+// PATH to /usr/bin:/bin. On Windows the tests call cmd.exe, which keeps PATH.
+const onPath = (name) => {
+  if (windows) {
+    try {
+      execFileSync(name, ['--version'], { stdio: 'ignore' });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return ['/usr/bin', '/bin'].some((dir) => existsSync(join(dir, name)));
+};
+// impeccable.cmd downloads with curl.exe only, whatever else Windows has on PATH.
+const tools = windows ? ['curl'] : ['curl', 'wget'];
+const toolChecks = Object.fromEntries(tools.map((name) => [name, onPath(name)]));
+const downloaders = Object.keys(toolChecks).filter((name) => toolChecks[name]);
+for (const missing of Object.keys(toolChecks).filter((name) => !toolChecks[name])) {
+  describe.skip(`${launcher} download diagnostics with ${missing} (skipped: ${missing} is not on PATH)`, () => {});
 }
 let openssl = false;
 try {

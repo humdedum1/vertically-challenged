@@ -70,14 +70,17 @@ export async function runSyncCommand(
       };
       const layout = layoutFromSaved(ws.window, ws.name);
       // Open and Apply hand the layout straight to the window: going through the saved
-      // setups would evict the oldest one at the setup limit.
+      // setups would push the oldest one into Recovery at the setup limit.
       const pinned = !isEmptyLayout(layout);
       const nothing = `“${ws.name}” has nothing that can be opened here`;
       if (!pinned && !ordinary.length) return nothing;
       if (msg.action === 'keep') {
-        const setupId = pinned ? await deps.pins.importSetup(layout) : null;
-        if (!setupId && !ordinary.length) return nothing;
-        const savedIn = setupId ? ['Window setups'] : [];
+        const kept = pinned ? await deps.pins.importSetup(layout) : null;
+        // Refused before anything is kept, so the workspace is never half kept.
+        if (kept === 'full')
+          return `Window setups is full. Delete a saved setup before keeping “${ws.name}”.`;
+        if (!kept && !ordinary.length) return nothing;
+        const savedIn = kept ? ['Window setups'] : [];
         if (ordinary.length) {
           await deps.keepSession(snapshot);
           savedIn.push('Saved sessions');

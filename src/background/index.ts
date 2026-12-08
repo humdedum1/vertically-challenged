@@ -25,10 +25,10 @@ import {
   CONFIG_KEY as BACKUP_CONFIG_KEY,
   STATUS_KEY as BACKUP_STATUS_KEY,
   type BackupConfig,
-  type BackupStatus,
   backupHealth,
   intervalMinutes,
   parseConfig,
+  parseStatus,
   runBackup,
 } from './backup/scheduler';
 import { createBatcher } from './batcher';
@@ -41,7 +41,7 @@ import { createMruCycle } from './mru';
 import { runPinCommand } from './pins/commands';
 import { PinManager } from './pins/pin-manager';
 import { fallbackRepairs, REPAIR_ALARM, ReadRepair, windowGone } from './read-repair';
-import { planRelay, runRelay } from './relay';
+import { planRelay, rejectPrivateSessionRestore, runRelay } from './relay';
 import { addSession, addSessions, listSessions, restoreSessionValue } from './sessions';
 import { SNOOZE_ALARM, scheduleSnoozeAlarm, wakeDue } from './snooze';
 import { createSuspender } from './suspend/suspender';
@@ -199,6 +199,11 @@ export function startBackground(): void {
     resync: (w) => markResync(w),
     snapshot: (w) => store.snapshot(w).tabs,
   });
+  // A held or partial read cannot prove what a closing window contained.
+  const closeSnapshot = (id: number) =>
+    incompleteReads.has(id) || repair.isHeld(id)
+      ? null
+      : store.closeSnapshot(id, applying ?? null, pending);
   /**
    * Open panels: the window each one lives in, and whether that window is incognito. A
    * panel sees every window of its own kind; a panel whose kind isn't
@@ -258,6 +263,11 @@ export function startBackground(): void {
    * suspension in session storage. Waking up re-reads every window. Events that arrive before
    * this finishes accumulate in `pending` and are applied by the first flush.
    */
+  /**
+   * Windows the startup read found or held, with whether each is incognito. The window
+   * list is queried separately and can miss one, but restart matching must still see it.
+   */
+  const startupWindows = new Map<number, boolean>();
   const ready: Promise<void> = (async () => {
     await detachedReady;
     const [all, listed, prior] = await Promise.all([
@@ -301,6 +311,8 @@ export function startBackground(): void {
       byWindow.set(w, [...(byWindow.get(w) ?? []), ...tabs.filter((t) => !seen.has(t.id))]);
     }
     store.apply(new ChangeSet(), byWindow, groupsByWindow);
+    for (const [w, tabs] of byWindow) startupWindows.set(w, tabs[0]?.incognito ?? true);
+    for (const [w, incognito] of held) startupWindows.set(w, incognito);
     for (const [w, incognito] of held) {
       repair.hold(w, incognito);
       markResync(w);
@@ -418,10 +430,14 @@ export function startBackground(): void {
       }
       resynced.set(w, accepted);
     }
+    for (const id of resynced.keys()) {
+      if (pins.isWindowClosing(id)) resynced.set(id, []);
+    }
     const patches = store.apply(changes, resynced, groups);
     applying = undefined;
     for (const patch of patches) {
-      broadcast(patch.windowId, { type: 'patch', patch });
+      if (!pins.isWindowClosing(patch.windowId))
+        broadcast(patch.windowId, { type: 'patch', patch });
     }
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
     await pins.afterFlush(
@@ -537,8 +553,9 @@ export function startBackground(): void {
       console.debug('[vc] child tab placement failed', err),
     );
     // Browser-opened blank tabs (Ctrl+T, + button) are swapped for the configured new-tab URL.
+    // Not pinned ones: those are a pin reopening on its own new-tab home, and a swap unpins it.
     const id = tab.id;
-    if (id !== undefined && isNewTabUrl(tab.pendingUrl ?? tab.url))
+    if (id !== undefined && !tab.pinned && isNewTabUrl(tab.pendingUrl ?? tab.url))
       void settingsNow()
         .then(async ({ tabs }) => {
           if (!tabs.newTabUrl) return;
@@ -561,6 +578,9 @@ export function startBackground(): void {
   // Tab rules (Settings): kept in memory, refreshed from the settings below.
   let tabRules: TabRule[] = [];
   browser.tabs.onUpdated.addListener((_id, changeInfo, tab) => {
+    const unlinked = !import.meta.env.FIREFOX && changeInfo.groupId === -1;
+    // Chromium can unlink pins and groups from already detached tabs during removal.
+    if (tab.index < 0 && (changeInfo.pinned === false || unlinked)) return;
     if (changeInfo.url && tabRules.length)
       void applyTabRule(tab, tabRules).catch((err: unknown) =>
         console.debug('[vc] tab rule failed', err),
@@ -572,13 +592,24 @@ export function startBackground(): void {
       noteNativeArrival(info.id);
     }
     if (changeInfo.favIconUrl) noteIcons([info]);
+    // A group unlink can wake the worker before the closing window's tabs are read.
+    if (unlinked && changeInfo.pinned === undefined && !changeInfo.url && querying === 'all') {
+      void ready.then(() => {
+        if (store.get(info.id)?.windowId === info.windowId && !pins.isWindowClosing(info.windowId))
+          markResync(info.windowId);
+      });
+      return;
+    }
     pending.upserts.set(info.id, info);
-    // Pinning reorders the tab strip; group changes may too.
-    if (changeInfo.pinned !== undefined || changeInfo.groupId !== undefined)
-      pending.resync.add(info.windowId);
+    // Older Chromium also reports teardown unlinks at the tab's original index.
+    const groupMayMove =
+      changeInfo.groupId !== undefined &&
+      (!unlinked || store.order(info.windowId)[tab.index] !== info.id);
+    if (changeInfo.pinned !== undefined || groupMayMove) pending.resync.add(info.windowId);
     batcher.schedule();
   });
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
+    if (isWindowClosing) pins.onWindowClosing(windowId, closeSnapshot);
     pins.onTabRemoved(tabId, windowId, isWindowClosing);
     pins.keepAdoptedPin(tabId, null);
     suspender.onRemoved(tabId);
@@ -711,12 +742,38 @@ export function startBackground(): void {
     }
   };
 
+  // WXT's Chromium-based types omit Firefox's sessions window values.
+  const firefoxSessions = browser.sessions as typeof browser.sessions & {
+    getWindowValue(id: number, key: string): Promise<unknown>;
+    setWindowValue(id: number, key: string, value: string): Promise<void>;
+  };
+  const windowIdentityKey = 'vc:layout-window';
   const pins = new PinManager({
     store,
     ready: Promise.all([ready, windowsReady]).then(() => {}),
     tabsApi: browser.tabs,
     storage: { local: browser.storage.local, session: browser.storage.session },
-    windows: () => windowList,
+    windows: () => {
+      const listed = new Set(windowList.map((w) => w.id));
+      const unlisted = [...startupWindows]
+        .filter(([id]) => !listed.has(id))
+        .map(([id, incognito]) => ({ id, incognito, focused: false }));
+      return unlisted.length ? [...windowList, ...unlisted] : windowList;
+    },
+    ...(import.meta.env.FIREFOX
+      ? {
+          windowIdentity: {
+            get: (id: number) => firefoxSessions.getWindowValue(id, windowIdentityKey),
+            set: (id: number, value: string) =>
+              firefoxSessions.setWindowValue(id, windowIdentityKey, value),
+          },
+        }
+      : {
+          // Async, so a missing API rejects into the callers' catch instead of throwing.
+          recentlyClosed: async () => browser.sessions.getRecentlyClosed(),
+          liveWindows: async () =>
+            browser.windows.getAll({ populate: true, windowTypes: ['normal'] }),
+        }),
     broadcast,
     notice: noticeTo,
     closingWindow: async (tabId, windowId) => {
@@ -738,17 +795,23 @@ export function startBackground(): void {
           err instanceof Error &&
           new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
       ),
-    storeComplete: (windowId) => !incompleteReads.has(windowId) && !repair.isHeld(windowId),
+    // A listed window whose tabs have not reached the store yet is unread, not empty.
+    storeComplete: (windowId) =>
+      store.order(windowId).length > 0 &&
+      !incompleteReads.has(windowId) &&
+      !repair.isHeld(windowId),
     requestResync: markResync,
     orderBeforeEvent,
     // Called asynchronously (layouts load after `ready`), once `publisher` exists.
     onChange: () => publisher.schedule(),
   });
   browser.windows.onRemoved.addListener((id) => {
+    // Reads the close evidence before the window's read state is forgotten.
+    pins.onWindowRemoved(id, closeSnapshot);
     uncertainOrder.delete(id);
     incompleteReads.delete(id);
+    startupWindows.delete(id);
     repair.settle(id);
-    pins.onWindowRemoved(id);
     display.windowRemoved(id);
   });
   browser.windows.onFocusChanged.addListener((id) => pins.onWindowFocused(id));
@@ -784,7 +847,6 @@ export function startBackground(): void {
       const d = (await browser.storage.local.get(DEVICE_KEY))[DEVICE_KEY] as
         | { id?: string; name?: string }
         | undefined;
-      // Readable name first, then the stable id that retention groups by.
       return [d?.name, d?.id].filter(Boolean).join('-');
     },
     collect: async () => {
@@ -808,7 +870,7 @@ export function startBackground(): void {
     const s = await browser.storage.local.get([BACKUP_CONFIG_KEY, BACKUP_STATUS_KEY]);
     const health = backupHealth(
       parseConfig(s[BACKUP_CONFIG_KEY]),
-      (s[BACKUP_STATUS_KEY] ?? {}) as BackupStatus,
+      parseStatus(s[BACKUP_STATUS_KEY]),
       Date.now(),
     );
     const warn = health === 'failed' || health === 'stale';
@@ -951,13 +1013,33 @@ export function startBackground(): void {
       })();
       return true;
     }
+    if (!import.meta.env.FIREFOX && raw?.type === 'reopenClosedWindow') {
+      const { sessionId } = raw;
+      if (sender.tab?.incognito || typeof sessionId !== 'string' || !sessionId) {
+        respond({ ok: false, error: 'Could not restore that window.' });
+        return;
+      }
+      void pins
+        .restoreRecentlyClosed(sessionId, () => browser.sessions.restore(sessionId))
+        .then(rejectPrivateSessionRestore)
+        .then(
+          () => respond({ ok: true }),
+          (err: unknown) =>
+            respond({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Could not restore that window.',
+            }),
+        );
+      return true;
+    }
     if (raw?.type === 'importTabs') {
       const result = importTabs(raw);
       void result.then(respond);
       return true;
     }
     if (raw?.type === 'runBackup') {
-      void runBackup(backupDeps, true).then((s) => {
+      const clicked = raw.config === undefined ? undefined : parseConfig(raw.config);
+      void runBackup(backupDeps, true, clicked).then((s) => {
         respond(s);
         void refreshBackupBadge();
       });
@@ -1118,6 +1200,7 @@ export function startBackground(): void {
           msg.type === 'moveToNewWindow' ||
           msg.type === 'autoGroup' ||
           msg.type === 'setupOpen' ||
+          msg.type === 'folderNewTab' ||
           isSyncMessage(msg)
         ) {
           const text = `Couldn't complete that: ${err instanceof Error ? err.message : 'unknown error'}`;

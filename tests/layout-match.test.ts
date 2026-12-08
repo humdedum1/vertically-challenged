@@ -31,7 +31,7 @@ const win = (windowId: number, pinned: ReturnType<typeof tabs>, incognito = fals
   pinned,
 });
 
-describe('matchLayouts', () => {
+describe('matching competing import candidates', () => {
   it('does not fall back to a weaker layout when the best layouts tie in an import', () => {
     const a = 'https://a.test/';
     const b = 'https://b.test/';
@@ -41,11 +41,10 @@ describe('matchLayouts', () => {
     const unique = layout('unique', [item('https://unique.test/')]);
     const windows = [win(1, tabs(a, b)), win(2, tabs('https://unique.test/'))];
 
-    const matches = matchLayouts([best, tied, weaker, unique], windows, true);
+    const matches = matchLayouts([best, tied, weaker, unique], windows);
     expect([...matches.keys()]).toEqual([2]);
     expect(matches.get(2)?.layoutId).toBe(unique.id);
-    expect(matchLayouts([best, weaker], windows, true).get(1)?.layoutId).toBe(best.id);
-    expect(matchLayouts([best, tied, weaker], windows).get(1)?.layoutId).toBe(best.id);
+    expect(matchLayouts([best, weaker], windows).get(1)?.layoutId).toBe(best.id);
   });
 
   it('does not fall back to a weaker window when the best windows tie in an import', () => {
@@ -56,9 +55,8 @@ describe('matchLayouts', () => {
     const tied = win(2, tabs(a, b));
     const weaker = win(3, tabs(a, 'https://other.test/'));
 
-    expect(matchLayouts([imported], [best, tied, weaker], true).size).toBe(0);
-    expect([...matchLayouts([imported], [best, weaker], true).keys()]).toEqual([1]);
-    expect([...matchLayouts([imported], [best, tied, weaker]).keys()]).toEqual([1]);
+    expect(matchLayouts([imported], [best, tied, weaker]).size).toBe(0);
+    expect([...matchLayouts([imported], [best, weaker]).keys()]).toEqual([1]);
   });
 
   it('leaves equally strong import candidates unmatched on either side of the assignment', () => {
@@ -70,12 +68,13 @@ describe('matchLayouts', () => {
     const matches = matchLayouts(
       [one, two, three],
       [win(1, tabs(common)), win(2, tabs(common)), win(3, tabs(unique))],
-      true,
     );
     expect([...matches.keys()]).toEqual([3]);
     expect(matches.get(3)?.layoutId).toBe(three.id);
   });
+});
 
+describe('matchLayouts', () => {
   it('binds exact URL matches in order', () => {
     const a = item('https://a.com/');
     const b = item('https://b.com/');
@@ -152,11 +151,11 @@ describe('matchLayouts', () => {
     expect(m.has(1)).toBe(false);
   });
 
-  it('breaks score ties by most recent lastUsed', () => {
+  it('leaves equally supported unnamed layouts unassigned', () => {
     const l1 = layout('l1', [item('https://a.com/')], { lastUsed: 1 });
     const l2 = layout('l2', [item('https://a.com/')], { lastUsed: 2 });
     const m = matchLayouts([l1, l2], [win(1, tabs('https://a.com/'))]);
-    expect(m.get(1)?.layoutId).toBe('l2');
+    expect(m.size).toBe(0);
   });
 
   it('leaves an empty pinned list unmatched', () => {
@@ -285,4 +284,161 @@ it('recovers overlapping named windows once the stronger match is assigned', () 
   );
   expect(matches.get(7)?.layoutId).toBe('Work');
   expect(matches.get(8)?.layoutId).toBe('Home');
+});
+
+describe('pinned tabs copied into every window', () => {
+  const own = (name: string, count: number) =>
+    Array.from({ length: count }, (_, i) => `https://${name}.example.test/${i}`);
+  // 17 pins now shown by every window; before the copying each window had its own part.
+  const workPins = own('work-pin', 11);
+  const homePins = own('home-pin', 6);
+  const all = [...workPins, ...homePins];
+  const saved = (id: string, pins: string[], urls: string[], over: Partial<WindowLayout> = {}) =>
+    layout(
+      id,
+      pins.map((url) => item(url)),
+      { name: id, tabUrls: [...pins, ...urls], ...over },
+    );
+  const open = (windowId: number, urls: string[], incognito = false) => ({
+    ...win(windowId, tabs(...all), incognito),
+    urls: [...all, ...urls],
+  });
+  const work = own('work', 5);
+  const home = own('home', 4);
+  const play = own('play', 5);
+  const ids = (m: ReturnType<typeof matchLayouts>) =>
+    Object.fromEntries([...m].map(([w, x]) => [w, x.layoutId]));
+
+  it('returns every name by the tabs that only one window has', () => {
+    const m = matchLayouts(
+      [
+        saved('Work', workPins, work),
+        saved('Home', homePins, home),
+        saved('Play', [], play),
+        // Old duplicate binding at least half of the pins of any window.
+        saved('Stale', all.slice(0, 9), own('stale', 5), { lastUsed: 99 }),
+      ],
+      [open(1, home), open(2, play), open(3, work)],
+    );
+    expect(ids(m)).toEqual({ 1: 'Home', 2: 'Play', 3: 'Work' });
+    expect(m.get(3)?.bind.size).toBe(11);
+    expect(m.get(1)?.bind.size).toBe(6);
+    expect(m.get(2)?.bind.size).toBe(0);
+  });
+
+  it('compares with open windows that are not being matched', () => {
+    const late = open(1, home);
+    const m = matchLayouts(
+      [saved('Home', homePins, home), saved('Stale', all, own('stale', 5), { lastUsed: 99 })],
+      [late],
+      [late, open(2, work)],
+    );
+    expect(ids(m)).toEqual({ 1: 'Home' });
+  });
+
+  it('does not guess a name when the own tabs fit two windows', () => {
+    const m = matchLayouts(
+      [saved('Home', homePins, home)],
+      [open(1, home), open(2, home), open(3, work)],
+    );
+    expect(m.size).toBe(0);
+  });
+
+  it('needs more than one own tab to overrule the pinned tabs', () => {
+    const m = matchLayouts(
+      [saved('Pins', all, own('pins', 3)), saved('One', [], own('one', 1))],
+      [open(1, own('one', 1))],
+      [open(1, own('one', 1)), open(2, work)],
+    );
+    expect(ids(m)).toEqual({ 1: 'Pins' });
+  });
+
+  it('never treats a pin as copied across the incognito boundary', () => {
+    const layouts = [saved('Pins', all, []), saved('Home', [], home)];
+    const m = matchLayouts(layouts, [open(1, home)], [open(1, home), open(2, work, true)]);
+    expect(ids(m)).toEqual({ 1: 'Pins' });
+    expect(
+      ids(matchLayouts(layouts, [open(1, home, true)], [open(1, home, true), open(2, work)])),
+    ).toEqual({});
+  });
+});
+
+it('holds only the pair that an unresolved peer can still tie', () => {
+  const work = ['https://work.test/a', 'https://work.test/b', 'https://work.test/c'];
+  const home = [
+    'https://home.test/a',
+    'https://home.test/b',
+    'https://home.test/c',
+    'https://home.test/d',
+  ];
+  const layouts = [
+    layout('Work', [], { name: 'Work', tabUrls: work }),
+    layout('Home', [], { name: 'Home', tabUrls: home }),
+  ];
+  const first = { ...win(1, []), urls: work };
+  const rival = { ...win(2, []), urls: [work[0] as string, '', ''], ready: false };
+  const third = { ...win(3, []), urls: home };
+  const held = matchLayouts(layouts, [first, rival, third]);
+  expect([...held.keys()]).toEqual([3]);
+  const resolved = matchLayouts(layouts, [
+    first,
+    { ...rival, urls: [work[0] as string, 'https://other.test/', ''] },
+    third,
+  ]);
+  expect([...resolved.keys()]).toEqual([1, 3]);
+});
+
+it('holds conflicting evidence while an already bound copy witness is unread', () => {
+  const url = 'https://work.test/staple';
+  const layouts = [
+    layout('Exact', [item(url)]),
+    layout('Origin', [item('https://work.test/other')]),
+  ];
+  const first = win(1, tabs(url));
+  const unread = { ...win(2, []), missing: true };
+  expect(matchLayouts(layouts, [first], [first, unread]).size).toBe(0);
+  expect(matchLayouts(layouts, [first], [first, win(2, [])]).get(1)?.layoutId).toBe('Exact');
+  expect(
+    matchLayouts(layouts, [first], [first, { ...unread, incognito: true }]).get(1)?.layoutId,
+  ).toBe('Exact');
+});
+
+describe('CodeRabbit #134 matcher findings', () => {
+  it('does not count pins cached from an unread window as a confirmed copy', () => {
+    const b = 'https://b.test/pin';
+    const own = ['https://own.test/1', 'https://own.test/2'];
+    const layouts = [
+      layout('Exact', [item(b)]),
+      layout('Named', [], { name: 'Named', tabUrls: own }),
+    ];
+    const first = { ...win(1, tabs(b)), urls: [b, ...own] };
+    const unread = { ...win(2, tabs(b)), missing: true };
+    // The unread cache may be stale, so the exact layout can still be right: hold.
+    expect(matchLayouts(layouts, [first], [first, unread]).size).toBe(0);
+    // Two readable windows confirm the copy, so the fingerprint wins.
+    const copy = win(2, tabs(b));
+    expect(matchLayouts(layouts, [first], [first, copy]).get(1)?.layoutId).toBe('Named');
+    // A readable peer without the pin leaves the exact layout distinctive.
+    expect(matchLayouts(layouts, [first], [first, win(2, [])]).get(1)?.layoutId).toBe('Exact');
+  });
+
+  it('does not count an exact pin as confirmed when an earlier unresolved pin can displace it', () => {
+    const a = 'https://a.test/home';
+    const b = 'https://b.test/last';
+    const layouts = [layout('L', [item(a, { lastUrl: b })])];
+    const first = win(1, [
+      { id: 10, url: '', title: '' },
+      { id: 11, url: a, title: '' },
+    ]);
+    const second = win(2, tabs('https://a.test/other'));
+    const copies = [win(3, tabs(b)), win(4, tabs(b))];
+    const all = [first, second, ...copies];
+    // If the unresolved pin turns out to be B, window 1 only ties window 2: hold.
+    expect(matchLayouts(layouts, [first, second], all).size).toBe(0);
+    // Resolved, window 1 still wins on its exact pin as before.
+    const readable = win(1, tabs('https://c.test/', a));
+    expect(
+      matchLayouts(layouts, [readable, second], [readable, second, ...copies]).get(1)?.layoutId,
+    ).toBe('L');
+  });
 });

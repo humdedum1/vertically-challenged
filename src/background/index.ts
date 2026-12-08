@@ -804,7 +804,7 @@ export function startBackground(): void {
     drainTabs: async (windowId) => {
       for (let i = 0; i < 3 && tabsPending(windowId); i++) {
         batcher.schedule();
-        await batcher.idle();
+        await batcher.flushed();
       }
     },
     // A listed window whose tabs have not reached the store yet is unread, not empty.

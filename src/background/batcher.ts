@@ -9,13 +9,6 @@ export function createBatcher(flush: () => Promise<void>, delayMs = 16) {
   let again = false;
   let waiters: (() => void)[] = [];
 
-  const wake = () => {
-    if (timer !== null || running) return;
-    const done = waiters;
-    waiters = [];
-    for (const resolve of done) resolve();
-  };
-
   const run = async () => {
     timer = null;
     if (running) {
@@ -23,6 +16,8 @@ export function createBatcher(flush: () => Promise<void>, delayMs = 16) {
       return;
     }
     running = true;
+    const done = waiters;
+    waiters = [];
     try {
       await flush();
     } catch (err) {
@@ -33,7 +28,7 @@ export function createBatcher(flush: () => Promise<void>, delayMs = 16) {
         again = false;
         schedule();
       }
-      wake();
+      for (const resolve of done) resolve();
     }
   };
 
@@ -41,11 +36,14 @@ export function createBatcher(flush: () => Promise<void>, delayMs = 16) {
     if (timer === null) timer = setTimeout(run, delayMs);
   }
 
-  /** Resolves once no flush is scheduled or running. */
-  function idle(): Promise<void> {
-    if (timer === null && !running) return Promise.resolve();
+  /**
+   * Resolves when the next flush to start has finished, or at once when none is scheduled.
+   * One flush at most, so steady event traffic can't hold a caller indefinitely.
+   */
+  function flushed(): Promise<void> {
+    if (timer === null) return Promise.resolve();
     return new Promise((resolve) => waiters.push(resolve));
   }
 
-  return { schedule, idle };
+  return { schedule, flushed };
 }

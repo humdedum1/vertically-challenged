@@ -452,6 +452,10 @@ export function startBackground(): void {
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   });
 
+  /** Whether tab events for the window wait for a flush, queued or being applied. */
+  const tabsPending = (windowId: number): boolean =>
+    [pending, applying].some((c) => c?.touches(windowId, (id) => store.get(id)?.windowId));
+
   /** Whether a window is incognito: the window list first, then its tabs; unknown = yes. */
   function windowIncognito(windowId: number): boolean {
     const w = windowList.find((x) => x.id === windowId);
@@ -795,6 +799,14 @@ export function startBackground(): void {
           err instanceof Error &&
           new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
       ),
+    tabsPending,
+    // A flush can queue a re-read of its own; after a few rounds the caller refuses instead.
+    drainTabs: async (windowId) => {
+      for (let i = 0; i < 3 && tabsPending(windowId); i++) {
+        batcher.schedule();
+        await batcher.flushed();
+      }
+    },
     // A listed window whose tabs have not reached the store yet is unread, not empty.
     storeComplete: (windowId) =>
       store.order(windowId).length > 0 &&

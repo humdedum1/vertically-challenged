@@ -30,6 +30,28 @@ describe('ChangeSet', () => {
     d.upserts.set(1, tab(1));
     expect(d.isEmpty).toBe(false);
   });
+
+  it('touches only the windows its tab changes reach (#132)', () => {
+    const windowOf = (id: number) => (id < 10 ? 1 : 2);
+    const cs = new ChangeSet();
+    cs.activations.set(1, 3);
+    cs.groupWindows.add(1);
+    expect(cs.touches(1, windowOf)).toBe(false);
+    for (const add of [
+      (c: ChangeSet) => c.resync.add(1),
+      (c: ChangeSet) => c.unlogged.add(1),
+      (c: ChangeSet) => c.ops.push({ kind: 'remove', windowId: 1, tabId: 3 }),
+      (c: ChangeSet) => c.upserts.set(3, tab(3, { windowId: 1 })),
+      // A tab that left window 1 for window 2 still changes window 1.
+      (c: ChangeSet) => c.upserts.set(4, tab(4, { windowId: 2 })),
+      (c: ChangeSet) => c.removed.add(5),
+    ]) {
+      const c = new ChangeSet();
+      add(c);
+      expect(c.touches(1, windowOf)).toBe(true);
+      expect(c.touches(3, windowOf)).toBe(false);
+    }
+  });
 });
 
 describe('tabsEqual', () => {

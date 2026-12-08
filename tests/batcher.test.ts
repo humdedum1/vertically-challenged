@@ -125,6 +125,34 @@ describe('createBatcher', () => {
     expect(flush).toHaveBeenCalledTimes(2);
   });
 
+  it('flushed() waits for one flush, even while events keep arriving (#132)', async () => {
+    let release!: () => void;
+    let calls = 0;
+    const flush = vi.fn(() => {
+      calls++;
+      return calls === 1
+        ? new Promise<void>((res) => {
+            release = res;
+          })
+        : Promise.resolve();
+    });
+    const b = createBatcher(flush, 16);
+    await b.flushed();
+    b.schedule();
+    let done = false;
+    void b.flushed().then(() => {
+      done = true;
+    });
+    await vi.advanceTimersByTimeAsync(16);
+    expect(done).toBe(false);
+    // An event during the flush schedules a follow-up; the waiter does not wait for it.
+    b.schedule();
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(true);
+    expect(flush).toHaveBeenCalledTimes(1);
+  });
+
   it('respects a custom delay', async () => {
     const flush = vi.fn(async () => {});
     const b = createBatcher(flush, 100);

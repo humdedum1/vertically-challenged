@@ -91,6 +91,14 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: node .github/release/semver-analyze.mjs --lint-range "${BASE_SHA}..${HEAD_SHA}"
 
+      # A squashed or rebased release PR drops the merge of dev; fail loudly instead of skipping the release.
+      - name: Require a merge commit on the release branch
+        if: github.event_name == 'push'
+        run: |
+          git rev-parse -q --verify 'HEAD^2' >/dev/null && exit 0
+          echo '::error::The pushed commit is not a merge commit. Merge dev into main with "Create a merge commit" (see CONTRIBUTING.md, Releases).'
+          exit 1
+
       - name: Compute release impact
         id: analyze
         env:

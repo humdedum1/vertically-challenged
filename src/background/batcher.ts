@@ -7,6 +7,14 @@ export function createBatcher(flush: () => Promise<void>, delayMs = 16) {
   let timer: ReturnType<typeof setTimeout> | null = null;
   let running = false;
   let again = false;
+  let waiters: (() => void)[] = [];
+
+  const wake = () => {
+    if (timer !== null || running) return;
+    const done = waiters;
+    waiters = [];
+    for (const resolve of done) resolve();
+  };
 
   const run = async () => {
     timer = null;
@@ -25,6 +33,7 @@ export function createBatcher(flush: () => Promise<void>, delayMs = 16) {
         again = false;
         schedule();
       }
+      wake();
     }
   };
 
@@ -32,5 +41,11 @@ export function createBatcher(flush: () => Promise<void>, delayMs = 16) {
     if (timer === null) timer = setTimeout(run, delayMs);
   }
 
-  return { schedule };
+  /** Resolves once no flush is scheduled or running. */
+  function idle(): Promise<void> {
+    if (timer === null && !running) return Promise.resolve();
+    return new Promise((resolve) => waiters.push(resolve));
+  }
+
+  return { schedule, idle };
 }

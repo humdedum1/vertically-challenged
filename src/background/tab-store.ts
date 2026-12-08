@@ -32,6 +32,19 @@ export class ChangeSet {
    */
   readonly unlogged = new Set<number>();
 
+  /**
+   * Whether a change here can alter the window's tabs, pins or order. `windowOf` gives a
+   * tab's window in the store, for a tab that left it or was removed.
+   */
+  touches(windowId: number, windowOf: (tabId: number) => number | undefined): boolean {
+    if (this.resync.has(windowId) || this.unlogged.has(windowId)) return true;
+    if (this.ops.some((op) => op.windowId === windowId)) return true;
+    for (const t of this.upserts.values())
+      if (t.windowId === windowId || windowOf(t.id) === windowId) return true;
+    for (const id of this.removed) if (windowOf(id) === windowId) return true;
+    return false;
+  }
+
   get isEmpty(): boolean {
     return (
       this.upserts.size === 0 &&

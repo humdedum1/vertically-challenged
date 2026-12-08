@@ -125,6 +125,34 @@ describe('createBatcher', () => {
     expect(flush).toHaveBeenCalledTimes(2);
   });
 
+  it('idle() resolves once the scheduled flush and its follow-up have run', async () => {
+    let release!: () => void;
+    let calls = 0;
+    const flush = vi.fn(() => {
+      calls++;
+      return calls === 1
+        ? new Promise<void>((res) => {
+            release = res;
+          })
+        : Promise.resolve();
+    });
+    const b = createBatcher(flush, 16);
+    let idle = false;
+    await b.idle();
+    b.schedule();
+    void b.idle().then(() => {
+      idle = true;
+    });
+    await vi.advanceTimersByTimeAsync(16);
+    b.schedule();
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(idle).toBe(false);
+    await vi.advanceTimersByTimeAsync(16);
+    expect(flush).toHaveBeenCalledTimes(2);
+    expect(idle).toBe(true);
+  });
+
   it('respects a custom delay', async () => {
     const flush = vi.fn(async () => {});
     const b = createBatcher(flush, 100);

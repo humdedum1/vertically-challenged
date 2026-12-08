@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
@@ -45,7 +45,7 @@ function releasedRepo() {
   commit('feat: two', 'two');
   git('switch', 'main');
   const impact = () => analyze({ repo, paths: [] }).commitImpact;
-  return { git, impact };
+  return { repo, git, impact };
 }
 
 it('releases nothing when the release PR is squashed', () => {
@@ -61,4 +61,21 @@ it('reads the dev commits behind a merge commit, also after an earlier squash', 
   git('commit', '-m', 'chore(release): merge dev into main');
   git('merge', '--no-ff', '-m', 'Merge pull request #1 from owner/dev', 'dev');
   expect(impact()).toBe('minor');
+});
+
+// Runs the shell script of the workflow step itself, so a weakened or removed guard fails here.
+it('lets only a merge commit pass the push guard of the release workflow', () => {
+  const workflow = readFileSync(
+    new URL('../.github/workflows/semantic-release.yml', import.meta.url),
+    'utf8',
+  ).replaceAll('\r\n', '\n');
+  const guard = workflow.match(
+    /- name: Require a merge commit on the release branch\n.*\n +run: \|\n((?: {10}.*\n)+)/,
+  )?.[1];
+  expect(guard).toBeDefined();
+  const { repo, git } = releasedRepo();
+  const run = () => execFileSync('bash', ['-e', '-c', guard], { cwd: repo, stdio: 'pipe' });
+  expect(run).toThrow();
+  git('merge', '--no-ff', '-m', 'Merge pull request #1 from owner/dev', 'dev');
+  expect(run).not.toThrow();
 });

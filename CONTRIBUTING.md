@@ -76,7 +76,7 @@ Maintainers may ask for smaller changes or additional evidence. Dependency updat
 
 The release workflow runs on `main` and creates Semantic Versioning releases from Conventional Commits.
 
-Merge a release PR (`dev` into `main`) with **Create a merge commit**, never **Squash and merge** or **Rebase and merge**. The merge commit makes each commit from `dev` reachable from `main`, and the version is computed from those commits. A squash leaves only the PR title, so a `chore(release):` title releases nothing. The release workflow fails when the commit pushed to `main` is not a merge commit. To recover, open a new `dev` into `main` PR and merge it with a merge commit. If GitHub reports no commits to compare after a rebase merge, ask a maintainer.
+Merge a release PR (`dev` into `main`) with **Create a merge commit**, never **Squash and merge** or **Rebase and merge**. The merge commit makes each commit from `dev` reachable from `main`, and the version is computed from those commits. A squash leaves only the PR title in place of those commits. The release workflow fails when the commit pushed to `main` is not a merge commit. Do not get past that failure by running the workflow manually, which skips the check. If a release was nevertheless published after the squash or rebase, ask a maintainer: a later merge commit would count the same changes again. Otherwise, to recover, open a new `dev` into `main` PR and merge it with a merge commit. If GitHub reports no commits to compare after a rebase merge, ask a maintainer.
 
 Each release gets:
 

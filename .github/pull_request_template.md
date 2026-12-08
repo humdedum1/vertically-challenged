@@ -1,4 +1,4 @@
-<!-- Release PR (dev into main)? Merge it with "Create a merge commit", never squash or rebase: otherwise nothing is released. -->
+<!-- Release PR (dev into main)? Merge it with "Create a merge commit", never squash or rebase: otherwise the release run fails. -->
 
 ## Change
 

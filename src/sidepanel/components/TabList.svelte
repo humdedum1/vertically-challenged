@@ -1070,7 +1070,17 @@ const focusReveal = createFocusReveal(
 );
 function onTreeFocus(e: FocusEvent): void {
   const from = e.relatedTarget;
-  if (!mouseFocus) focusReveal.treeFocus(!(from instanceof Node) || !document.contains(from));
+  // Outside the document, or back from the footer button (Shift+Tab): both are an entry.
+  const entry =
+    !(from instanceof Node) || !document.contains(from) || (from as Element).closest?.('.new-page');
+  if (!mouseFocus) focusReveal.treeFocus(!!entry);
+}
+// Shift+Tab from the browser chrome reaches the footer button first, as the last stop in the
+// panel; hand that entry to the tree so it lands on the active tab (Firefox only, #162).
+function onNewPageFocus(e: FocusEvent): void {
+  if (!import.meta.env.FIREFOX) return;
+  const from = e.relatedTarget;
+  if (!(from instanceof Node) || !document.contains(from)) tree()?.focus();
 }
 $effect(() => focusReveal.dispose);
 
@@ -1726,7 +1736,7 @@ $effect(() => {
               <SearchMore text={parsed.text} windowId={tabState.windowId} {openUrls} onwake={(id) => send({ type: 'wakeSnoozed', id })} />
             {/if}
             {#if !searching && tabState.windowId !== null}
-              <button type="button" class="new-page" onclick={() => {
+              <button type="button" class="new-page" onfocus={onNewPageFocus} onclick={() => {
                 if (tabState.windowId !== null) send({ type: 'newTab', windowId: tabState.windowId, afterTabId: null });
               }}>
                 <Icon name="plus" size={14} />

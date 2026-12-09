@@ -63,6 +63,9 @@ interface SidebarAction {
   toggle(): Promise<void>;
 }
 
+/** Re-reads a failed flush's windows this many times in a row before giving up. */
+const MAX_FLUSH_RETRIES = 3;
+
 export function startBackground(): void {
   // Side panel or in-page popup (Display setting). In side-panel mode Chrome opens the panel
   // from the toolbar button itself; the behaviour persists, and is set again on every wake.
@@ -452,11 +455,24 @@ export function startBackground(): void {
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
   };
   // A flush that throws must not leave its changes counted as pending for good (#145).
-  const batcher = createBatcher(() =>
-    flushTabs().finally(() => {
+  // A flush that throws drops its change set, so its windows are read again; the limit
+  // keeps an exception that repeats from looping (#147).
+  let flushFailures = 0;
+  const batcher = createBatcher(async () => {
+    try {
+      await flushTabs();
+      flushFailures = 0;
+    } catch (err) {
+      const dropped = applying;
+      if (dropped && ++flushFailures <= MAX_FLUSH_RETRIES) {
+        for (const w of dropped.windows((id) => store.get(id))) pending.resync.add(w);
+        batcher.schedule();
+      }
+      throw err;
+    } finally {
       applying = undefined;
-    }),
-  );
+    }
+  });
 
   /** Whether tab events for the window wait for a flush, queued or being applied. */
   const tabsPending = (windowId: number): boolean =>

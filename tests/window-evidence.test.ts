@@ -530,4 +530,46 @@ describe('Match this window flushes queued tab events in the real wiring (#132, 
     expect(w.notices()).not.toContain(changed);
     expect(w.saved()?.bindings).toContainEqual({ layoutId: SETUP, windowId: 1 });
   });
+  it('re-reads the windows of a dropped flush, so a native unpin is not missed (#147)', async () => {
+    const w = await tiedStart();
+    const shown = w.token(1);
+    expect(shown).toBeDefined();
+    const [a, b, c, d] = w.w1 as [Raw, Raw, Raw, Raw];
+    const unpinned = { ...b, pinned: false };
+    reads[1] = [a, unpinned, c, d];
+    all = [...reads[1], ...(reads[2] as Raw[])];
+    // The flush holding the unpin throws in unreplayable, so its change set is dropped.
+    const failure = vi.spyOn(TabStore.prototype, 'unreplayable').mockImplementationOnce(() => {
+      throw new Error('unreplayable failed');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    emit(api.tabs.onUpdated, 102, { pinned: false }, unpinned);
+    await advance(100);
+    expect(failure).toHaveBeenCalled();
+    failure.mockRestore();
+    logged.mockRestore();
+
+    await associate(w, shown);
+    expect(w.notices()).toContain(changed);
+    expect(w.saved()?.bindings.some((x) => x.layoutId === SETUP && x.windowId === 1)).not.toBe(
+      true,
+    );
+  });
+
+  it('stops re-reading after repeated flush failures', async () => {
+    const w = await tiedStart();
+    const [a, b, c, d] = w.w1 as [Raw, Raw, Raw, Raw];
+    reads[1] = [a, b, { ...d, index: 2 }, { ...c, index: 3 }];
+    all = [...reads[1], ...(reads[2] as Raw[])];
+    const failure = vi.spyOn(TabStore.prototype, 'unreplayable').mockImplementation(() => {
+      throw new Error('always');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    emit(api.tabs.onMoved, 104, { windowId: 1, fromIndex: 3, toIndex: 2 });
+    await advance(2000);
+    // The first flush plus three retries, then it gives up.
+    expect(failure).toHaveBeenCalledTimes(4);
+    failure.mockRestore();
+    logged.mockRestore();
+  });
 });

@@ -35,7 +35,7 @@ import { isPrivateSession } from '../../shared/relay';
 import { isPortableWindow, type SyncWorkspace, savedFromLayout } from '../../shared/sync';
 import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
-import { type TabStore, unresolved } from '../tab-store';
+import { matchUrl, type TabStore } from '../tab-store';
 import { isMissingTabError } from '../tab-tools';
 import { type Match, type MatchWindow, type PinnedTabLite, pair, resolveLayouts } from './match';
 import { appendLayout, insertItems, removeItem } from './ops';
@@ -1081,13 +1081,14 @@ export class PinManager {
     incognito = this.incognitoOf(windowId) ?? true,
     tabs: readonly TabInfo[] = this.deps.store.snapshot(windowId).tabs,
   ): MatchWindow {
-    const url = (t: TabInfo) => (unresolved(t) ? '' : t.url);
     return {
       windowId,
       incognito,
       missing: this.deps.storeComplete?.(windowId) === false || this.windowHasReplacement(windowId),
-      urls: tabs.map(url),
-      pinned: tabs.filter((t) => t.pinned).map((t) => ({ id: t.id, url: url(t), title: t.title })),
+      urls: tabs.map(matchUrl),
+      pinned: tabs
+        .filter((t) => t.pinned)
+        .map((t) => ({ id: t.id, url: matchUrl(t), title: t.title })),
     };
   }
 

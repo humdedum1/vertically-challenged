@@ -52,6 +52,26 @@ export class ChangeSet {
     return false;
   }
 
+  /**
+   * Every window these changes reach, including the window a moved or removed tab left
+   * (`stored` gives a tab as the store has it). Used to re-read them if the flush fails.
+   */
+  windows(stored: (tabId: number) => TabInfo | undefined): Set<number> {
+    const out = new Set<number>([...this.resync, ...this.unlogged, ...this.groupWindows]);
+    for (const w of this.activations.keys()) out.add(w);
+    for (const op of this.ops) out.add(op.windowId);
+    for (const t of this.upserts.values()) {
+      out.add(t.windowId);
+      const prev = stored(t.id);
+      if (prev) out.add(prev.windowId);
+    }
+    for (const id of this.removed) {
+      const prev = stored(id);
+      if (prev) out.add(prev.windowId);
+    }
+    return out;
+  }
+
   get isEmpty(): boolean {
     return (
       this.upserts.size === 0 &&
@@ -70,7 +90,7 @@ export function unresolved(tab: TabInfo): boolean {
 }
 
 /** The URL a pinned tab is matched by: empty while it is unresolved. */
-const matchUrl = (tab: TabInfo): string => (unresolved(tab) ? '' : tab.url);
+export const matchUrl = (tab: TabInfo): string => (unresolved(tab) ? '' : tab.url);
 
 const FIELDS: readonly (keyof TabInfo)[] = [
   'windowId',

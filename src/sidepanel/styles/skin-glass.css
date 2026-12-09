@@ -191,24 +191,6 @@ html[data-skin="glass"] .settings input[type="range"]::-webkit-slider-thumb {
   height: 12px;
 }
 
-/* Rows: soft fill and primary glow on hover, a 16% primary fill when selected. No blur filters. */
-html[data-skin="glass"] #app .row:hover {
-  background: color-mix(in srgb, var(--mOnSurface) 6%, transparent);
-  box-shadow: inset 0 0 10px color-mix(in srgb, var(--mPrimary) 14%, transparent);
-}
-
-html[data-skin="glass"] #app .row.selected {
-  background: color-mix(in srgb, var(--mPrimary) 16%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mPrimary) 45%, transparent);
-}
-
-/* Active row: a 2px rounded primary bar with a soft glow. */
-html[data-skin="glass"] #app .row.active::before {
-  width: 2px;
-  border-radius: 2px;
-  box-shadow: 0 0 8px color-mix(in srgb, var(--mPrimary) 45%, transparent);
-}
-
 /* Indent guides: 1px lines, inset 2px top and bottom so they read as rounded-ended.
    TabRow sets --ga<j> per level: 0 unused, 14 plain, 40 on the active ancestor path. */
 html[data-skin="glass"] #app .row {
@@ -256,6 +238,24 @@ html[data-skin="glass"] #app .row {
     calc(var(--tab-inset) + 5 * var(--child-step)) 2px,
     calc(var(--tab-inset) + 6 * var(--child-step)) 2px,
     calc(var(--tab-inset) + 7 * var(--child-step)) 2px;
+}
+
+/* Rows: soft fill and primary glow on hover, a 16% primary fill when selected. No blur filters. */
+html[data-skin="glass"] #app .row:hover {
+  background: color-mix(in srgb, var(--mOnSurface) 6%, transparent);
+  box-shadow: inset 0 0 10px color-mix(in srgb, var(--mPrimary) 14%, transparent);
+}
+
+html[data-skin="glass"] #app .row.selected {
+  background: color-mix(in srgb, var(--mPrimary) 16%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mPrimary) 45%, transparent);
+}
+
+/* Active row: a 2px rounded primary bar with a soft glow. */
+html[data-skin="glass"] #app .row.active::before {
+  width: 2px;
+  border-radius: 2px;
+  box-shadow: 0 0 8px color-mix(in srgb, var(--mPrimary) 45%, transparent);
 }
 
 /* Motion: cheap properties only (opacity, transform, colours, shadows on small elements). */

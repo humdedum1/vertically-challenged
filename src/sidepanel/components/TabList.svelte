@@ -1068,8 +1068,9 @@ const focusReveal = createFocusReveal(
       }
     : undefined,
 );
-function onTreeFocus(): void {
-  if (!mouseFocus) focusReveal.treeFocus();
+function onTreeFocus(e: FocusEvent): void {
+  const from = e.relatedTarget;
+  if (!mouseFocus) focusReveal.treeFocus(!(from instanceof Node) || !document.contains(from));
 }
 $effect(() => focusReveal.dispose);
 

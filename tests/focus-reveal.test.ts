@@ -98,6 +98,24 @@ describe('focus reveal', () => {
     f.dispose();
   });
 
+  it('calls enter and reveals at once for outside focus with no window focus first (#162)', () => {
+    const enter = vi.fn<() => void>();
+    const f = createFocusReveal(reveal, enter);
+    f.treeFocus(true);
+    expect(enter).toHaveBeenCalledTimes(1);
+    expect(reveal).toHaveBeenCalledTimes(1);
+    f.dispose();
+  });
+
+  it('outside focus during a press does not enter', () => {
+    const enter = vi.fn<() => void>();
+    const f = createFocusReveal(reveal, enter);
+    f.pointerDown();
+    f.treeFocus(true);
+    expect(enter).not.toHaveBeenCalled();
+    f.dispose();
+  });
+
   it('does not call enter for focus inside the panel or during a press', () => {
     const enter = vi.fn<() => void>();
     const f = createFocusReveal(reveal, enter);

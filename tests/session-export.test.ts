@@ -20,10 +20,32 @@ const session = {
 describe('session export', () => {
   it('writes Markdown with groups and safe link text and URLs', () => {
     const md = sessionToMarkdown(session);
-    expect(md).toContain('# Trip <plan>');
+    expect(md).toContain('# Trip \\<plan>');
     expect(md).toContain('### Hotels');
     expect(md).toContain('- [Hotel \\[A\\]](https://a.example/x?a=1&b=2)');
     expect(md).toContain('- [https://b.example/(menu)](https://b.example/%28menu%29)');
+  });
+
+  it('escapes < in titles, window and group names, and in the URL fallback', () => {
+    const s = {
+      id: 's2',
+      name: '<b>',
+      createdAt: 0,
+      windows: [
+        {
+          groups: [{ title: '<script>', color: 'blue', collapsed: false }],
+          tabs: [
+            { url: 'https://a.example/', title: '<script>', pinned: false, group: 0 },
+            { url: 'https://b.example/<x>[1]', title: '', pinned: false, group: null },
+          ],
+        },
+      ],
+    } as unknown as Session;
+    const md = sessionToMarkdown(s);
+    expect(md).toContain('# \\<b>');
+    expect(md).toContain('### \\<script>');
+    expect(md).toContain('- [\\<script>](https://a.example/)');
+    expect(md).toContain('- [https://b.example/\\<x>\\[1\\]](https://b.example/<x>[1])');
   });
 
   it('writes a bookmarks file with every field escaped', () => {

@@ -1059,7 +1059,15 @@ function onMouseDown(e: MouseEvent): void {
 let mouseFocus = false;
 
 // Reveals the focused row when the tree gets focus, but not during a press (see focus-reveal).
-const focusReveal = createFocusReveal(() => list?.reveal(focusedIndex));
+// On Firefox, keyboard focus entering from the browser chrome lands on the active tab (#162).
+const focusReveal = createFocusReveal(
+  () => list?.reveal(focusedIndex),
+  import.meta.env.FIREFOX
+    ? () => {
+        if (activeIndex >= 0) setFocus(activeIndex, false);
+      }
+    : undefined,
+);
 function onTreeFocus(): void {
   if (!mouseFocus) focusReveal.treeFocus();
 }

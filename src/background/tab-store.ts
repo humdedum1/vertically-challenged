@@ -32,6 +32,46 @@ export class ChangeSet {
    */
   readonly unlogged = new Set<number>();
 
+  /**
+   * Whether a change here can alter the window's tabs, pins or order. `stored` gives a
+   * tab as the store has it, for a tab that left the window or was removed. An update
+   * to a tab the store has in the same window counts only when it changes the tab's pin
+   * state, or the URL a pinned tab is matched by (which pairs a saved item); title, favicon
+   * and loading updates don't, so a busy window isn't held up by them (#145).
+   */
+  touches(windowId: number, stored: (tabId: number) => TabInfo | undefined): boolean {
+    if (this.resync.has(windowId) || this.unlogged.has(windowId)) return true;
+    if (this.ops.some((op) => op.windowId === windowId)) return true;
+    for (const t of this.upserts.values()) {
+      const prev = stored(t.id);
+      if (t.windowId !== windowId && prev?.windowId !== windowId) continue;
+      if (!prev || prev.windowId !== t.windowId || prev.pinned !== t.pinned) return true;
+      if (t.pinned && matchUrl(prev) !== matchUrl(t)) return true;
+    }
+    for (const id of this.removed) if (stored(id)?.windowId === windowId) return true;
+    return false;
+  }
+
+  /**
+   * Every window these changes reach, including the window a moved or removed tab left
+   * (`stored` gives a tab as the store has it). Used to re-read them if the flush fails.
+   */
+  windows(stored: (tabId: number) => TabInfo | undefined): Set<number> {
+    const out = new Set<number>([...this.resync, ...this.unlogged, ...this.groupWindows]);
+    for (const w of this.activations.keys()) out.add(w);
+    for (const op of this.ops) out.add(op.windowId);
+    for (const t of this.upserts.values()) {
+      out.add(t.windowId);
+      const prev = stored(t.id);
+      if (prev) out.add(prev.windowId);
+    }
+    for (const id of this.removed) {
+      const prev = stored(id);
+      if (prev) out.add(prev.windowId);
+    }
+    return out;
+  }
+
   get isEmpty(): boolean {
     return (
       this.upserts.size === 0 &&
@@ -43,6 +83,14 @@ export class ChangeSet {
     );
   }
 }
+
+/** A restored tab can show about:blank, or no URL, until its real URL arrives. */
+export function unresolved(tab: TabInfo): boolean {
+  return !tab.url || (tab.url === 'about:blank' && (tab.loading || tab.discarded));
+}
+
+/** The URL a pinned tab is matched by: empty while it is unresolved. */
+export const matchUrl = (tab: TabInfo): string => (unresolved(tab) ? '' : tab.url);
 
 const FIELDS: readonly (keyof TabInfo)[] = [
   'windowId',

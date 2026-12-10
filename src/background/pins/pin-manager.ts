@@ -35,7 +35,7 @@ import { isPrivateSession } from '../../shared/relay';
 import { isPortableWindow, type SyncWorkspace, savedFromLayout } from '../../shared/sync';
 import type { TabInfo, WindowInfo } from '../../shared/types';
 import type { SingleMove } from '../move-plan';
-import type { TabStore } from '../tab-store';
+import { matchUrl, type TabStore } from '../tab-store';
 import { isMissingTabError } from '../tab-tools';
 import { type Match, type MatchWindow, type PinnedTabLite, pair, resolveLayouts } from './match';
 import { appendLayout, insertItems, removeItem } from './ops';
@@ -111,6 +111,13 @@ export interface PinManagerDeps {
   /** Returns the pending batch that will perform this read, when supported. */
   requestResync?: (windowId: number, coherent?: true) => object;
   orderBeforeEvent?: (windowId: number) => readonly number[] | undefined;
+  /**
+   * Whether tab events for the window are still waiting for a flush, so the store may
+   * not show the browser's current tabs yet. Without this, none ever are.
+   */
+  tabsPending?: (windowId: number) => boolean;
+  /** Runs the flushes those events wait for (#132). Must not be awaited inside `exclusive`. */
+  drainTabs?: (windowId: number) => Promise<void>;
   /** Clock for the late-restore grace period; Date.now unless a test injects one. */
   now?: () => number;
   /** A normal (non-incognito) layout or setup changed; sync publishes from these. */
@@ -1074,13 +1081,14 @@ export class PinManager {
     incognito = this.incognitoOf(windowId) ?? true,
     tabs: readonly TabInfo[] = this.deps.store.snapshot(windowId).tabs,
   ): MatchWindow {
-    const url = (t: TabInfo) => (unresolved(t) ? '' : t.url);
     return {
       windowId,
       incognito,
       missing: this.deps.storeComplete?.(windowId) === false || this.windowHasReplacement(windowId),
-      urls: tabs.map(url),
-      pinned: tabs.filter((t) => t.pinned).map((t) => ({ id: t.id, url: url(t), title: t.title })),
+      urls: tabs.map(matchUrl),
+      pinned: tabs
+        .filter((t) => t.pinned)
+        .map((t) => ({ id: t.id, url: matchUrl(t), title: t.title })),
     };
   }
 
@@ -2861,11 +2869,15 @@ export class PinManager {
    * restart match would, keeping its name, folders, Staples and item ids, plus any closed
    * (dormant) pins only the window had. False, binding nothing, when the token is not the tie's current one (either side changed since the
    * panel showed it, or the tie is no longer on offer; see tieToken).
+   * The store can be a flush behind the browser: tab events still queued for the window
+   * are flushed first, and binding is refused while some remain, so a native unpin the
+   * store has not seen can't pair a saved item with a tab that is no longer pinned (#132).
    */
-  associateSetup(setupId: string, windowId: number, token: string): Promise<boolean> {
+  async associateSetup(setupId: string, windowId: number, token: string): Promise<boolean> {
+    if (this.deps.tabsPending?.(windowId)) await this.deps.drainTabs?.(windowId);
     return this.exclusive(() => {
       const s = this.setupLayout(setupId);
-      if (!s || this.tieToken(setupId, windowId) !== token) {
+      if (!s || this.deps.tabsPending?.(windowId) || this.tieToken(setupId, windowId) !== token) {
         // The panel's choice is stale: send it the current ones.
         this.lastSetups = '';
         this.publishSetups();
@@ -3658,9 +3670,4 @@ function countFolders(nodes: readonly PinNode[]): number {
 
 function setupName(l: WindowLayout): string {
   return l.name ?? (flattenItems(l)[0]?.title || 'Untitled setup');
-}
-
-/** A restored tab can show about:blank, or no URL, until its real URL arrives. */
-function unresolved(tab: TabInfo): boolean {
-  return !tab.url || (tab.url === 'about:blank' && (tab.loading || tab.discarded));
 }

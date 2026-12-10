@@ -223,7 +223,7 @@ it('shows Firefox native tab actions and routes single-tab and multi-select comm
     { type: 'bookmarkTabs', tabIds: [1, 2] },
     { type: 'moveToEdge', tabIds: [1, 2], edge: 'end' },
     { type: 'reopenClosedTab', windowId: 1 },
-    { type: 'closeDuplicates', windowId: 1 },
+    { type: 'closeTabDuplicates', tabIds: [1, 2] },
   ]);
 });
 
@@ -271,6 +271,11 @@ it('validates the new Firefox tab menu protocol messages', () => {
     windowId: 7,
   });
   expect(parsePanelMessage({ type: 'reopenClosedTab', windowId: -1 })).toBeNull();
+  expect(parsePanelMessage({ type: 'closeTabDuplicates', tabIds: [4, 5] })).toEqual({
+    type: 'closeTabDuplicates',
+    tabIds: [4, 5],
+  });
+  expect(parsePanelMessage({ type: 'closeTabDuplicates', tabIds: [] })).toBeNull();
 });
 
 it('runs bookmarkTabs, moveToEdge, and reopenClosedTab while blocking incognito leaks', async () => {
@@ -317,4 +322,19 @@ it('runs bookmarkTabs, moveToEdge, and reopenClosedTab while blocking incognito 
   api.sessions.restore.mockResolvedValueOnce({ tab: { id: 10, incognito: false } });
   await runCommand({ type: 'reopenClosedTab', windowId: 1 }, {} as CommandDeps);
   expect(api.sessions.restore).toHaveBeenCalledWith('norm');
+
+  const winTabs = [
+    { id: 10, windowId: 1, index: 0, pinned: true, active: false, url: 'https://a.test' },
+    { id: 11, windowId: 1, index: 1, pinned: false, active: false, url: 'https://a.test' },
+    { id: 12, windowId: 1, index: 2, pinned: false, active: false, url: 'https://b.test' },
+    { id: 13, windowId: 1, index: 3, pinned: false, active: false, url: 'https://b.test' },
+  ];
+  api.tabs.get.mockImplementation(async (id: number) => winTabs.find((t) => t.id === id));
+  api.tabs.query.mockResolvedValue(winTabs);
+  const dupNotice = await runCommand(
+    { type: 'closeTabDuplicates', tabIds: [11] },
+    {} as CommandDeps,
+  );
+  expect(dupNotice).toBe('Closed 1 duplicate tab');
+  expect(api.tabs.remove).toHaveBeenCalledWith([11]);
 });

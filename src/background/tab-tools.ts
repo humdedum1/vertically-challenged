@@ -23,12 +23,25 @@ const pageOf = (t: ToolTab): string => (t.pendingUrl || t.url || '').replace(/#.
 /**
  * Tabs to close so each page is open once. The kept copy is the active tab, else a pinned
  * one, else the leftmost; pinned tabs are never closed. Blank pages aren't duplicates.
+ * When `onlyForIds` is given, only pages matching those tabs are deduplicated.
  */
-export function duplicateTabIds(tabs: readonly ToolTab[]): number[] {
+export function duplicateTabIds(
+  tabs: readonly ToolTab[],
+  onlyForIds?: readonly number[],
+): number[] {
+  const allowedPages = onlyForIds
+    ? new Set(
+        tabs
+          .filter((t) => t.id !== undefined && onlyForIds.includes(t.id))
+          .map(pageOf)
+          .filter((page) => page && !isNewTabUrl(page) && page !== 'about:blank'),
+      )
+    : null;
   const keep = new Map<string, ToolTab>();
   const rank = (t: ToolTab) => (t.active ? 0 : t.pinned ? 1 : 2);
   for (const t of [...tabs].sort((a, b) => rank(a) - rank(b) || a.index - b.index)) {
     const page = pageOf(t);
+    if (allowedPages && !allowedPages.has(page)) continue;
     if (page && !isNewTabUrl(page) && page !== 'about:blank' && !keep.has(page)) keep.set(page, t);
   }
   const kept = new Set(keep.values());

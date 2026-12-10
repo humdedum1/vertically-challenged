@@ -51,6 +51,8 @@ export type PanelMessage =
   | { type: 'closeAbove'; tabId: number }
   /** Closes repeated pages in the window, keeping one copy of each. */
   | { type: 'closeDuplicates'; windowId: number }
+  /** Closes duplicates of the given tab(s) in their window(s), never closing pinned tabs. */
+  | { type: 'closeTabDuplicates'; tabIds: number[] }
   /** Sorts the window's tabs (or one group's) without moving tabs across group edges. */
   | { type: 'sortTabs'; windowId: number; groupId: number | null; by: SortKey }
   | { type: 'duplicate'; tabId: number }
@@ -502,6 +504,7 @@ export function parsePanelMessage(raw: unknown): PanelMessage | null {
     case 'close':
     case 'ungroup':
     case 'bookmarkTabs':
+    case 'closeTabDuplicates':
       return isIds(m.tabIds) ? { type: m.type, tabIds: m.tabIds } : null;
     case 'moveToEdge':
       return isIds(m.tabIds) && (m.edge === 'start' || m.edge === 'end')

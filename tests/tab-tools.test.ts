@@ -32,6 +32,10 @@ it('closes duplicates, keeping the active, then pinned, then leftmost copy', () 
     t(8, 'chrome://newtab/'),
   ];
   expect(duplicateTabIds(tabs)).toEqual([0, 1, 4, 6]);
+  // Tab-scoped deduplication touches only the targeted tab(s)' pages and never closes pinned tabs.
+  expect(duplicateTabIds(tabs, [4])).toEqual([4]);
+  expect(duplicateTabIds(tabs, [3])).toEqual([4]);
+  expect(duplicateTabIds(tabs, [0, 5])).toEqual([0, 1, 6]);
 });
 
 /** Applies the moves like Chrome does, returning the ids in strip order. */

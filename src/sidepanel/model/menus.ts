@@ -326,7 +326,7 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
             type: 'item' as const,
             label: 'Close duplicate tabs',
             disabled: c.allTabs.length < 2,
-            onselect: () => c.send({ type: 'closeDuplicates', windowId: c.target.windowId }),
+            onselect: () => c.send({ type: 'closeTabDuplicates', tabIds: ids }),
           },
         ]
       : []),

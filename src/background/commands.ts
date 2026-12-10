@@ -98,6 +98,33 @@ export async function runCommand(
         ? `Closed ${ids.length} duplicate ${ids.length === 1 ? 'tab' : 'tabs'}`
         : 'No duplicate tabs';
     }
+    case 'closeTabDuplicates': {
+      const resolved = (
+        await Promise.all(
+          msg.tabIds.map((id) =>
+            browser.tabs.get(id).catch((err: unknown) => {
+              if (isMissingTabError(err)) return null;
+              throw err;
+            }),
+          ),
+        )
+      ).filter((t): t is Browser.tabs.Tab => t !== null && t.id !== undefined);
+      const byWindow = new Map<number, number[]>();
+      for (const t of resolved) {
+        const list = byWindow.get(t.windowId) ?? [];
+        list.push(t.id as number);
+        byWindow.set(t.windowId, list);
+      }
+      const toClose: number[] = [];
+      for (const [windowId, selectedIds] of byWindow) {
+        const tabs = await browser.tabs.query({ windowId });
+        toClose.push(...duplicateTabIds(tabs, selectedIds));
+      }
+      if (toClose.length) await closeTabs(toClose);
+      return toClose.length
+        ? `Closed ${toClose.length} duplicate ${toClose.length === 1 ? 'tab' : 'tabs'}`
+        : 'No duplicate tabs';
+    }
     case 'sortTabs': {
       const tabs = await browser.tabs.query({ windowId: msg.windowId });
       const moves = sortMoves(tabs, msg.by, msg.groupId ?? undefined);

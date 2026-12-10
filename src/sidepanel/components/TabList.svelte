@@ -761,6 +761,7 @@ function tabMenuFor(tab: TabInfo): MenuItem[] {
     homeWindowId: tabState.windowId,
     whitelist,
     onWhitelist,
+    onSelectAll: () => select(tabsOfWindow(winId).map((t) => t.id)),
     onNewGroup: (tabIds) => {
       pendingGroup = {
         tabIds,

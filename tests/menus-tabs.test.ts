@@ -1,7 +1,29 @@
-import { expect, it } from 'vitest';
-import type { PanelMessage } from '../src/shared/protocol';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { type CommandDeps, runCommand } from '../src/background/commands';
+import { type PanelMessage, parsePanelMessage } from '../src/shared/protocol';
 import { groupMenu, tabMenu } from '../src/sidepanel/model/menus';
 import { group, tab } from './helpers';
+
+const api = vi.hoisted(() => ({
+  tabs: { get: vi.fn(), query: vi.fn(), move: vi.fn(), remove: vi.fn() },
+  windows: { get: vi.fn(), remove: vi.fn() },
+  bookmarks: { create: vi.fn() },
+  sessions: { getRecentlyClosed: vi.fn(), restore: vi.fn() },
+}));
+vi.mock('wxt/browser', () => ({ browser: api }));
+
+const platform = vi.hoisted(() => ({ firefox: false }));
+vi.mock('../src/shared/browser-urls', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/shared/browser-urls')>()),
+  get FIREFOX() {
+    return platform.firefox;
+  },
+}));
+
+beforeEach(() => {
+  platform.firefox = false;
+  vi.resetAllMocks();
+});
 
 it('offers grouping and adds the whole normal-tab selection to Staples', () => {
   const sent: PanelMessage[] = [];
@@ -110,4 +132,189 @@ it('pins the selected tabs directly into a nested folder', () => {
       dest: { zone: 'pinned', folderId: 'fbbbbbbbbbb', index: 0 },
     },
   ]);
+});
+
+const FIREFOX_LABELS = [
+  'Bookmark tab',
+  'Move tab',
+  'Select all tabs',
+  'Reopen closed tab',
+  'Close duplicate tabs',
+];
+
+it('hides Firefox-only tab menu entries on Chrome', () => {
+  platform.firefox = false;
+  const [t1, t2, t3] = [tab(1), tab(2), tab(3)] as const;
+  const items = tabMenu({
+    target: t2,
+    tabs: [t2],
+    allTabs: [t1, t2, t3],
+    essentialsCount: 0,
+    pinned: [],
+    groups: [],
+    windows: [],
+    homeWindowId: 1,
+    whitelist: [],
+    send: () => {},
+    onNewGroup: () => {},
+    onWhitelist: () => {},
+    onSelectAll: () => {},
+  });
+  const labels = items.flatMap((i) => (i.type === 'item' || i.type === 'submenu' ? [i.label] : []));
+  for (const label of FIREFOX_LABELS) {
+    expect(labels).not.toContain(label);
+  }
+});
+
+it('shows Firefox native tab actions and routes single-tab and multi-select commands', () => {
+  platform.firefox = true;
+  const sent: PanelMessage[] = [];
+  let selectedAll = 0;
+  const [t1, t2, t3] = [tab(1), tab(2), tab(3)] as const;
+  const items = tabMenu({
+    target: t2,
+    tabs: [t1, t2],
+    allTabs: [t1, t2, t3],
+    essentialsCount: 0,
+    pinned: [],
+    groups: [],
+    windows: [],
+    homeWindowId: 1,
+    whitelist: [],
+    send: (m) => sent.push(m),
+    onNewGroup: () => {},
+    onWhitelist: () => {},
+    onSelectAll: () => {
+      selectedAll++;
+    },
+  });
+
+  const bookmark = items.find((i) => i.type === 'item' && i.label === 'Bookmark tabs (2)');
+  expect(bookmark?.type).toBe('item');
+  if (bookmark?.type === 'item') {
+    expect(bookmark.disabled).toBe(false);
+    bookmark.onselect();
+  }
+
+  const moveMenu = items.find((i) => i.type === 'submenu' && i.label === 'Move tab');
+  expect(moveMenu?.type).toBe('submenu');
+  if (moveMenu?.type === 'submenu') {
+    const start = moveMenu.items.find((i) => i.type === 'item' && i.label === 'Move to start');
+    const end = moveMenu.items.find((i) => i.type === 'item' && i.label === 'Move to end');
+    expect(start).toMatchObject({ type: 'item', disabled: true });
+    expect(end).toMatchObject({ type: 'item', disabled: false });
+    if (end?.type === 'item') end.onselect();
+  }
+
+  const selectAll = items.find((i) => i.type === 'item' && i.label === 'Select all tabs');
+  expect(selectAll).toMatchObject({ type: 'item', disabled: false });
+  if (selectAll?.type === 'item') selectAll.onselect();
+
+  const reopen = items.find((i) => i.type === 'item' && i.label === 'Reopen closed tab');
+  expect(reopen).toMatchObject({ type: 'item', disabled: false });
+  if (reopen?.type === 'item') reopen.onselect();
+
+  const closeDups = items.find((i) => i.type === 'item' && i.label === 'Close duplicate tabs');
+  expect(closeDups).toMatchObject({ type: 'item', disabled: false });
+  if (closeDups?.type === 'item') closeDups.onselect();
+
+  expect(selectedAll).toBe(1);
+  expect(sent).toEqual([
+    { type: 'bookmarkTabs', tabIds: [1, 2] },
+    { type: 'moveToEdge', tabIds: [1, 2], edge: 'end' },
+    { type: 'reopenClosedTab', windowId: 1 },
+    { type: 'closeDuplicates', windowId: 1 },
+  ]);
+});
+
+it('disables bookmarking and reopening closed tabs in incognito on Firefox', () => {
+  platform.firefox = true;
+  const sent: PanelMessage[] = [];
+  const priv = tab(5, { incognito: true });
+  const items = tabMenu({
+    target: priv,
+    tabs: [priv],
+    allTabs: [priv],
+    essentialsCount: 0,
+    pinned: [],
+    groups: [],
+    windows: [],
+    homeWindowId: 1,
+    whitelist: [],
+    send: (m) => sent.push(m),
+    onNewGroup: () => {},
+    onWhitelist: () => {},
+    onSelectAll: () => {},
+  });
+  for (const label of ['Bookmark tab', 'Reopen closed tab', 'Select all tabs']) {
+    const entry = items.find((i) => i.type === 'item' && i.label === label);
+    expect(entry).toMatchObject({ type: 'item', disabled: true });
+    if (entry?.type === 'item') entry.onselect();
+  }
+  expect(sent).toEqual([]);
+});
+
+it('validates the new Firefox tab menu protocol messages', () => {
+  expect(parsePanelMessage({ type: 'bookmarkTabs', tabIds: [1, 2] })).toEqual({
+    type: 'bookmarkTabs',
+    tabIds: [1, 2],
+  });
+  expect(parsePanelMessage({ type: 'bookmarkTabs', tabIds: [] })).toBeNull();
+  expect(parsePanelMessage({ type: 'moveToEdge', tabIds: [3], edge: 'start' })).toEqual({
+    type: 'moveToEdge',
+    tabIds: [3],
+    edge: 'start',
+  });
+  expect(parsePanelMessage({ type: 'moveToEdge', tabIds: [3], edge: 'middle' })).toBeNull();
+  expect(parsePanelMessage({ type: 'reopenClosedTab', windowId: 7 })).toEqual({
+    type: 'reopenClosedTab',
+    windowId: 7,
+  });
+  expect(parsePanelMessage({ type: 'reopenClosedTab', windowId: -1 })).toBeNull();
+});
+
+it('runs bookmarkTabs, moveToEdge, and reopenClosedTab while blocking incognito leaks', async () => {
+  api.tabs.get.mockImplementation(async (id: number) => ({
+    id,
+    windowId: 1,
+    index: id,
+    pinned: false,
+    incognito: id === 99,
+    title: `Tab ${id}`,
+    url: `https://example.com/${id}`,
+  }));
+  const okNotice = await runCommand({ type: 'bookmarkTabs', tabIds: [1, 2] }, {} as CommandDeps);
+  expect(okNotice).toBe('Bookmarked 2 tabs');
+  expect(api.bookmarks.create.mock.calls).toEqual([
+    [{ title: 'Tab 1', url: 'https://example.com/1' }],
+    [{ title: 'Tab 2', url: 'https://example.com/2' }],
+  ]);
+
+  api.bookmarks.create.mockClear();
+  await runCommand({ type: 'bookmarkTabs', tabIds: [99] }, {} as CommandDeps);
+  expect(api.bookmarks.create).not.toHaveBeenCalled();
+
+  api.tabs.query.mockResolvedValue([
+    { id: 1, index: 0, pinned: false },
+    { id: 2, index: 1, pinned: false },
+    { id: 3, index: 2, pinned: false },
+  ]);
+  await runCommand({ type: 'moveToEdge', tabIds: [2, 3], edge: 'start' }, {} as CommandDeps);
+  expect(api.tabs.move.mock.calls).toEqual([
+    [3, { index: 0 }],
+    [2, { index: 0 }],
+  ]);
+
+  api.windows.get.mockResolvedValueOnce({ id: 1, incognito: true });
+  await runCommand({ type: 'reopenClosedTab', windowId: 1 }, {} as CommandDeps);
+  expect(api.sessions.getRecentlyClosed).not.toHaveBeenCalled();
+
+  api.windows.get.mockResolvedValueOnce({ id: 1, incognito: false });
+  api.sessions.getRecentlyClosed.mockResolvedValueOnce([
+    { tab: { sessionId: 'priv', incognito: true } },
+    { tab: { sessionId: 'norm', incognito: false } },
+  ]);
+  api.sessions.restore.mockResolvedValueOnce({ tab: { id: 10, incognito: false } });
+  await runCommand({ type: 'reopenClosedTab', windowId: 1 }, {} as CommandDeps);
+  expect(api.sessions.restore).toHaveBeenCalledWith('norm');
 });

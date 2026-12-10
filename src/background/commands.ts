@@ -4,10 +4,17 @@ import type { MoveTarget, PanelMessage, PinMessage } from '../shared/protocol';
 import { saveSummary } from '../shared/sessions';
 import type { GroupColor, GroupInfo, TabInfo } from '../shared/types';
 import { planGroupMove, planMoves } from './move-plan';
+import { rejectPrivateSessionRestore } from './relay';
 import type { SessionLayouts } from './sessions';
 import { deleteSession, renameSession, restoreSession, saveSession } from './sessions';
 import { deleteSnoozed, snoozeTabs, wakeNow } from './snooze';
-import { duplicateTabIds, isMissingTabError, sortMoves } from './tab-tools';
+import {
+  duplicateTabIds,
+  edgeMoveSteps,
+  isBookmarkableUrl,
+  isMissingTabError,
+  sortMoves,
+} from './tab-tools';
 
 export interface CommandDeps {
   /** Store contents for windows, in strip order. */
@@ -101,6 +108,61 @@ export async function runCommand(
     case 'duplicate':
       await browser.tabs.duplicate(msg.tabId);
       return;
+    case 'bookmarkTabs': {
+      const resolved = (
+        await Promise.all(
+          msg.tabIds.map((id) =>
+            browser.tabs.get(id).catch((err: unknown) => {
+              if (isMissingTabError(err)) return null;
+              throw err;
+            }),
+          ),
+        )
+      ).filter((t): t is Browser.tabs.Tab => t !== null);
+      if (resolved.some((t) => t.incognito)) return;
+      const targets = resolved.filter((t) => isBookmarkableUrl(t.pendingUrl || t.url));
+      if (targets.length === 0) return 'No bookmarkable tabs';
+      for (const t of targets) {
+        const url = (t.pendingUrl || t.url) as string;
+        await browser.bookmarks.create({ title: t.title || url, url });
+      }
+      return targets.length === 1 ? 'Bookmarked tab' : `Bookmarked ${targets.length} tabs`;
+    }
+    case 'moveToEdge': {
+      const resolved = (
+        await Promise.all(
+          msg.tabIds.map((id) =>
+            browser.tabs.get(id).catch((err: unknown) => {
+              if (isMissingTabError(err)) return null;
+              throw err;
+            }),
+          ),
+        )
+      ).filter((t): t is Browser.tabs.Tab => t !== null && t.id !== undefined);
+      const byWindow = new Map<number, number[]>();
+      for (const t of resolved) {
+        const list = byWindow.get(t.windowId) ?? [];
+        list.push(t.id as number);
+        byWindow.set(t.windowId, list);
+      }
+      for (const [windowId, selectedIds] of byWindow) {
+        const tabs = await browser.tabs.query({ windowId });
+        for (const m of edgeMoveSteps(tabs, selectedIds, msg.edge)) {
+          await browser.tabs.move(m.id, { index: m.index });
+        }
+      }
+      return;
+    }
+    case 'reopenClosedTab': {
+      const win = await browser.windows.get(msg.windowId);
+      if (win.incognito) return;
+      const recent = await browser.sessions.getRecentlyClosed();
+      const entry = recent.find((e) => e.tab?.sessionId && !e.tab.incognito);
+      if (!entry?.tab?.sessionId) return 'No recently closed tab';
+      const restored = await browser.sessions.restore(entry.tab.sessionId);
+      await rejectPrivateSessionRestore(restored);
+      return;
+    }
     case 'setPinned':
       await setPinned(msg.tabIds, msg.pinned);
       return;

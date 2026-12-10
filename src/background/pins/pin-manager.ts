@@ -2851,14 +2851,20 @@ export class PinManager {
    * "Apply to this window": the setup is appended (see appendLayout), then deleted.
    * Refused, keeping the setup, when the window can't take all of its items ('full'), or
    * when the window is incognito: its layout lives only in storage.session, so the
-   * setup would be gone with the incognito session. A setup tied with the window is not
-   * copied ('restore'): "Match this window" binds it instead.
+   * setup would be gone with the incognito session. A setup tied with the window is
+   * reserved for "Match this window" ('restore'), which needs a complete window read
+   * and known pinned URLs ('restore-pending' until then).
    */
-  applySetup(setupId: string, windowId: number): Promise<'full' | 'incognito' | 'restore' | null> {
+  applySetup(
+    setupId: string,
+    windowId: number,
+  ): Promise<'full' | 'incognito' | 'restore' | 'restore-pending' | null> {
     return this.exclusive(() => {
       const s = this.setupLayout(setupId);
       if (!s || this.closed.has(windowId)) return null;
-      if (this.tiedSetup(s.id, windowId)) return 'restore';
+      if (this.tiedSetup(s.id, windowId)) {
+        return this.tieToken(s.id, windowId) === null ? 'restore-pending' : 'restore';
+      }
       const refused = this.appendInto(s, windowId);
       if (refused) return refused;
       // Also while its first session write is still in flight: that write stores it.
@@ -2873,13 +2879,17 @@ export class PinManager {
   /**
    * "Match this window": binds a setup automatic matching left tied with the window, as a
    * restart match would, keeping its name, folders, Staples and item ids, plus any closed
-   * (dormant) pins only the window had. False, binding nothing, when the token is not the tie's current one (either side changed since the
-   * panel showed it, or the tie is no longer on offer; see tieToken).
+   * (dormant) pins only the window had. Refuses with 'full' if the result would exceed
+   * MAX_ITEMS, or false if the token is stale or the tie is no longer on offer (see tieToken).
    * The store can be a flush behind the browser: tab events still queued for the window
    * are flushed first, and binding is refused while some remain, so a native unpin the
    * store has not seen can't pair a saved item with a tab that is no longer pinned (#132).
    */
-  async associateSetup(setupId: string, windowId: number, token: string): Promise<boolean> {
+  async associateSetup(
+    setupId: string,
+    windowId: number,
+    token: string,
+  ): Promise<boolean | 'full'> {
     if (this.deps.tabsPending?.(windowId)) await this.deps.drainTabs?.(windowId);
     return this.exclusive(() => {
       const s = this.setupLayout(setupId);
@@ -2903,7 +2913,7 @@ export class PinManager {
         if (at >= 0) spare.splice(at, 1);
         return at < 0;
       });
-      if (flattenItems(s).length + dormant.length > MAX_ITEMS) return false;
+      if (flattenItems(s).length + dormant.length > MAX_ITEMS) return 'full';
       this.bindMatch(windowId, { layoutId: s.id, bind });
       // After the grace period no late tab is paired with its dormant items any more.
       if (!this.inLateRestore()) this.restartMatched.delete(windowId);

@@ -824,6 +824,106 @@ describe('PinManager window close', () => {
     expect(flattenItems(pins.layoutOf(2)).map((i) => [i.id, i.tabId])).toEqual([['only', 20]]);
   });
 
+  it.each([
+    ['empty rows', '[]'],
+    ['empty URL', JSON.stringify([['', true]])],
+    ['extra tuple element', JSON.stringify([['https://a.com/', true, 1]])],
+  ])('falls back to pairing when stored close evidence has %s', async (_name, contents) => {
+    const saved = layout(1, [item('only', 'https://a.com/')]);
+    const owners = contents === '[]' ? [] : ['only'];
+    const t = setup({
+      windows: {},
+      windowList: [],
+      local: { [LAYOUTS_KEY]: stored([saved], []) },
+      session: {
+        [ALIVE_KEY]: true,
+        [CLOSED_KEY]: {
+          v: 3,
+          candidates: [{ windowId: 1, layoutId: ID(1), evidence: { contents, owners } }],
+        },
+      },
+    });
+    const values = new Map<number, unknown>([[2, `1:${ID(1)}`]]);
+    t.deps.windowIdentity = {
+      get: async (id) => values.get(id),
+      set: async (id, value) => void values.set(id, value),
+    };
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    t.setWindows([{ id: 2, incognito: false, focused: true }]);
+    t.resync(2, [pinned(20, 2, 'https://a.com/')]);
+    await pins.afterFlush([2]);
+    await settle();
+    expect(pins.layoutOf(2).id).toBe(ID(1));
+    expect(flattenItems(pins.layoutOf(2)).map((i) => [i.id, i.tabId])).toEqual([['only', 20]]);
+  });
+
+  describe('after the identity stamp', () => {
+    const evidence = (t: ReturnType<typeof setup>) =>
+      (
+        t.session.data.get(CLOSED_KEY) as {
+          contents: { windowId: number; contents: string; owners: (string | null)[] }[];
+        }
+      ).contents.find((c) => c.windowId === 1);
+
+    async function stamped(pins: { id: string; url: string; tabId: number }[]) {
+      const saved = layout(
+        1,
+        pins.map((p) => item(p.id, p.url, p.tabId)),
+      );
+      const t = setup({
+        windows: { 1: pins.map((p) => pinned(p.tabId, 1, p.url)) },
+        local: { [LAYOUTS_KEY]: stored([saved], [{ windowId: 1, layoutId: ID(1) }]) },
+        session: { [ALIVE_KEY]: true },
+      });
+      const set = vi.fn(async () => {});
+      t.deps.windowIdentity = { get: async () => undefined, set };
+      const manager = new PinManager(t.deps);
+      await manager.loaded;
+      await settle();
+      return { t, manager, set };
+    }
+
+    it('writes the stamp once across later flushes', async () => {
+      const { t, manager, set } = await stamped([{ id: 'a', url: 'https://a.com/', tabId: 10 }]);
+      expect(set).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 3; i++) {
+        t.resync(1, [pinned(10, 1, 'https://a.com/'), tab(11 + i, { windowId: 1 })]);
+        await manager.afterFlush([1]);
+        await settle();
+      }
+      expect(set).toHaveBeenCalledTimes(1);
+    });
+
+    it('follows an owner swap between duplicate-URL pins', async () => {
+      const url = 'https://dup.test/';
+      const { t, manager, set } = await stamped([
+        { id: 'x', url, tabId: 10 },
+        { id: 'y', url, tabId: 11 },
+      ]);
+      expect(evidence(t)?.owners).toEqual(['x', 'y']);
+      t.resync(1, [pinned(11, 1, url), pinned(10, 1, url)]);
+      await manager.afterFlush([1]);
+      await settle();
+      expect(evidence(t)?.owners).toEqual(['y', 'x']);
+      expect(set).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops a removed pin from the close evidence', async () => {
+      const { t, manager, set } = await stamped([
+        { id: 'a', url: 'https://a.com/', tabId: 10 },
+        { id: 'b', url: 'https://b.com/', tabId: 11 },
+      ]);
+      expect(evidence(t)?.owners).toEqual(['a', 'b']);
+      t.resync(1, [pinned(11, 1, 'https://b.com/')]);
+      await manager.afterFlush([1]);
+      await settle();
+      expect(JSON.parse(evidence(t)?.contents ?? '[]')).toEqual([['https://b.com/', true]]);
+      expect(evidence(t)?.owners).toEqual(['b']);
+      expect(set).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('deletes an empty layout', async () => {
     const t = setup({ windows: { 1: [tab(1)] }, session: { [ALIVE_KEY]: true } });
     const pins = new PinManager(t.deps);
@@ -4134,6 +4234,20 @@ describe('layout backups', () => {
     ).rejects.toThrow(/room|limit|50/i);
     expect(pins.setups()).toEqual(before);
   });
+});
+
+it('prunes consumed setup ids on load and writes them with a backup restore', async () => {
+  const t = setup({
+    windows: {},
+    local: { 'layouts:applied': ['gone'] },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  expect(await pins.restoreBackupLayouts([layout(99, [item('new', 'https://new.test/')])])).toBe(1);
+  const write = t.local.sets.find((items) => LAYOUTS_KEY in items && 'layouts:applied' in items);
+  expect(write?.['layouts:applied']).toEqual([]);
 });
 
 it('does not report a successful backup restore or add setups when storage fails', async () => {

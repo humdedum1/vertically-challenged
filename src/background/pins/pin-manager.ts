@@ -217,7 +217,15 @@ function closeRows(contents: string): [string, boolean][] | null {
     return null;
   }
   return Array.isArray(rows) &&
-    rows.every((r) => Array.isArray(r) && typeof r[0] === 'string' && typeof r[1] === 'boolean')
+    rows.length > 0 &&
+    rows.every(
+      (r) =>
+        Array.isArray(r) &&
+        r.length === 2 &&
+        typeof r[0] === 'string' &&
+        r[0] !== '' &&
+        typeof r[1] === 'boolean',
+    )
     ? (rows as [string, boolean][])
     : null;
 }
@@ -580,6 +588,8 @@ export class PinManager {
       }
     }
     this.restoreSessionLayouts(priv);
+    // A consumed id whose detached session copy is gone has nothing left to suppress.
+    for (const id of this.consumed) if (!this.sessionLayoutIds.has(id)) this.consumed.delete(id);
 
     if (alive) {
       // Windows closed while the worker was gone. An empty list means the query failed,
@@ -1523,7 +1533,15 @@ export class PinManager {
         }
         const data = this.storeFor(false);
         data.layouts.push(...restored);
-        const write = this.writes.then(() => this.deps.storage.local.set({ [LAYOUTS_KEY]: data }));
+        // Applied setups' destinations are in `data`: record that they consumed their source.
+        const consumed = [...new Set([...this.consumed, ...this.appliedPending.keys()])];
+        const consumedJson = JSON.stringify(consumed);
+        const items: Record<string, unknown> = { [LAYOUTS_KEY]: data };
+        if (consumedJson !== this.lastConsumed) items[APPLIED_KEY] = consumed;
+        const write = this.writes.then(async () => {
+          await this.deps.storage.local.set(items);
+          if (APPLIED_KEY in items) this.lastConsumed = consumedJson;
+        });
         this.writes = write.catch(() => {});
         await write;
         for (const l of restored) this.layouts.set(l.id, l);

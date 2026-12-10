@@ -72,6 +72,15 @@ export class ChangeSet {
     return out;
   }
 
+  /**
+   * Queues these changes' windows to be read again in `into` after a failed flush: every
+   * window is resynced, and group windows also re-read their group metadata.
+   */
+  requeue(into: ChangeSet, stored: (tabId: number) => TabInfo | undefined): void {
+    for (const w of this.windows(stored)) into.resync.add(w);
+    for (const w of this.groupWindows) into.groupWindows.add(w);
+  }
+
   get isEmpty(): boolean {
     return (
       this.upserts.size === 0 &&

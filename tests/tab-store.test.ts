@@ -53,6 +53,21 @@ describe('ChangeSet', () => {
     }
   });
 
+  it('windows() includes the window a moved or removed tab left', () => {
+    const stored = new Map<number, TabInfo>([
+      [1, tab(1, { windowId: 1 })],
+      [2, tab(2, { windowId: 3 })],
+    ]);
+    const lookup = (id: number) => stored.get(id);
+    const moved = new ChangeSet();
+    moved.upserts.set(1, tab(1, { windowId: 2 }));
+    expect([...moved.windows(lookup)].sort()).toEqual([1, 2]);
+    const removed = new ChangeSet();
+    removed.removed.add(2);
+    removed.removed.add(99); // not stored: reaches no window
+    expect([...removed.windows(lookup)]).toEqual([3]);
+  });
+
   it('counts only pin-relevant updates to a tab the window already has (#145)', () => {
     const stored = new Map<number, TabInfo>([
       [1, tab(1, { windowId: 1, pinned: true, url: 'https://a.test/' })],

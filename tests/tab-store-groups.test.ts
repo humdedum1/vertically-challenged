@@ -25,6 +25,27 @@ describe('ChangeSet.groupWindows', () => {
   });
 });
 
+describe('ChangeSet.requeue', () => {
+  it('re-reads group metadata of a dropped set so the retry publishes it', () => {
+    const store = new TabStore();
+    load(store, 1, [tab(1, { groupId: 10 })], [group(10, { title: 'Old', color: 'blue' })]);
+    // A flush that throws drops this set: only the group changed.
+    const dropped = new ChangeSet();
+    dropped.groupWindows.add(1);
+    const pending = new ChangeSet();
+    dropped.requeue(pending, (id) => store.get(id));
+    expect([...pending.resync]).toEqual([1]);
+    expect([...pending.groupWindows]).toEqual([1]);
+    const latest = group(10, { title: 'New', color: 'red' });
+    const patches = store.apply(
+      pending,
+      new Map([[1, [tab(1, { groupId: 10 })]]]),
+      new Map([[1, [latest]]]),
+    );
+    expect(patches[0]?.groups).toEqual([latest]);
+  });
+});
+
 describe('TabStore groups', () => {
   it('initial load patches groups and snapshot includes them', () => {
     const store = new TabStore();

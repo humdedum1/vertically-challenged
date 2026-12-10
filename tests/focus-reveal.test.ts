@@ -135,4 +135,32 @@ describe('focus reveal', () => {
     vi.advanceTimersByTime(1000);
     expect(reveal).not.toHaveBeenCalled();
   });
+  it('handlers are plain functions, so TabList can pass them to <svelte:window> unbound', () => {
+    const { windowFocus, treeFocus, pointerDown, pointerUp, pointerCancel, dispose } = fr;
+    windowFocus();
+    treeFocus();
+    pointerDown();
+    pointerUp();
+    pointerCancel();
+    dispose();
+    vi.advanceTimersByTime(1000);
+    expect(reveal).not.toHaveBeenCalled();
+  });
+
+  it('a click that follows a lost pointerup still ends in a normal state: the next focus reveals', () => {
+    fr.pointerDown(); // pointerup never arrives
+    fr.treeFocus();
+    expect(reveal).not.toHaveBeenCalled(); // still looks held
+    fr.pointerDown(); // the next click
+    fr.pointerUp();
+    fr.treeFocus();
+    expect(reveal).toHaveBeenCalledTimes(1);
+  });
+
+  it('a pointercancel after a lost pointerup also clears the held state', () => {
+    fr.pointerDown();
+    fr.pointerCancel();
+    fr.treeFocus();
+    expect(reveal).toHaveBeenCalledTimes(1);
+  });
 });

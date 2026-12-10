@@ -198,6 +198,7 @@ async function redirectTarget(
       redirect: 'follow',
       signal,
     });
+    signal?.throwIfAborted(); // a late answer still counts as a missed deadline
     if (!probe.redirected || !probe.url) return null;
     return { url: probe.url, status: 0, verified: probe.status === 401 || probe.status === 403 };
   } catch {

@@ -1,0 +1,38 @@
+name: Ticket
+description: One behaviour, ready for an agent to build (factory ticket format)
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is wrong or missing, in two to five sentences. Name the user-visible behaviour.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: One checkable outcome per line. Include the test that proves it.
+      value: |
+        - [ ] 
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Files
+      description: Paths or globs the change should touch, one per line in backticks.
+      value: |
+        - ``
+    validations:
+      required: true
+  - type: textarea
+    id: out-of-scope
+    attributes:
+      label: Out of scope
+      description: What must not be touched or "improved" on the way.
+  - type: textarea
+    id: verify
+    attributes:
+      label: Verify
+      description: The gate command plus any manual check.

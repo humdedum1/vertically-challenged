@@ -457,7 +457,7 @@ describe('oxicloud', () => {
 
   // OxiCloud resolves `/webdav/<drive-root name>/x` to `<drive root>/x` (legacy bookmark tolerance),
   // so these folders would not be the folder the user entered.
-  it.each(['Personal', 'Personal/Backups'])(
+  it.each(['Personal', 'Personal/Backups', 'Personal /Backups'])(
     'does not treat the personal-drive root name as a folder: %s',
     async (folder) => {
       const { f, calls } = fake(route);
@@ -467,6 +467,32 @@ describe('oxicloud', () => {
       expect(calls.map((c) => c.method)).toEqual(['PROPFIND', 'PROPFIND']);
     },
   );
+
+  it('ignores padding around the reported drive name', async () => {
+    const { f } = fake((c) =>
+      c.url.endsWith('/webdav/')
+        ? multistatus(
+            davEntry('/webdav/', `${folderType}<d:displayname> Personal </d:displayname>`),
+          )
+        : route(c),
+    );
+    contains.mockReset().mockResolvedValue(true);
+    vi.stubGlobal('fetch', f);
+    await expect(configuredTarget('Personal/Backups').list?.()).rejects.toThrow(/personal drive/);
+  });
+
+  // OxiCloud matches the drive-root name case-sensitively, so this is an ordinary folder.
+  it('accepts a folder that differs from the drive name only in case', async () => {
+    const { f, calls } = fake((c) =>
+      c.method === 'PROPFIND' && c.url.endsWith('/personal')
+        ? multistatus(davEntry('/webdav/personal/', folderType))
+        : route(c),
+    );
+    contains.mockReset().mockResolvedValue(true);
+    vi.stubGlobal('fetch', f);
+    expect(await configuredTarget('personal').list?.()).toEqual([]);
+    expect(calls.at(-1)?.url).toBe('https://oxi.example/webdav/personal');
+  });
 
   it('accepts a folder that only contains the drive name deeper down', async () => {
     const { f, calls } = fake((c) =>

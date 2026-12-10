@@ -48,6 +48,39 @@ describe('session export', () => {
     expect(md).toContain('- [https://b.example/\\<x>\\[1\\]](https://b.example/<x>[1])');
   });
 
+  it('falls back to the URL for a whitespace-only title', () => {
+    const s = {
+      ...session,
+      windows: [
+        {
+          groups: [],
+          tabs: [{ url: 'https://c.example/', title: '   ', pinned: false, group: null }],
+        },
+      ],
+    } as unknown as Session;
+    expect(sessionToMarkdown(s)).toContain('- [https://c.example/](https://c.example/)');
+  });
+
+  it('renders heading markers, emphasis, backticks and entities literally', () => {
+    const s = {
+      id: 's3',
+      name: '# *a* _b_ `c` &lt; #',
+      createdAt: 0,
+      windows: [
+        {
+          groups: [{ title: '# *g*', color: 'blue', collapsed: false }],
+          tabs: [
+            { url: 'https://a.example/', title: '*x* _y_ `z` &amp;', pinned: false, group: 0 },
+          ],
+        },
+      ],
+    } as unknown as Session;
+    const md = sessionToMarkdown(s);
+    expect(md).toContain('# \\# \\*a\\* \\_b\\_ \\`c\\` \\&lt; \\#');
+    expect(md).toContain('### \\# \\*g\\*');
+    expect(md).toContain('- [\\*x\\* \\_y\\_ \\`z\\` \\&amp;](https://a.example/)');
+  });
+
   it('writes a bookmarks file with every field escaped', () => {
     const html = sessionToBookmarksHtml(session);
     expect(html.startsWith('<!DOCTYPE NETSCAPE-Bookmark-file-1>')).toBe(true);

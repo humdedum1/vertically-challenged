@@ -1836,6 +1836,44 @@ describe('PinManager window close', () => {
       expect(JSON.stringify(recovery(t))).not.toContain('p.com');
     });
 
+    it('does not write an empty Recovery while the key is absent', async () => {
+      const t = setup({
+        windows: { 1: [tab(20, { windowId: 1 })] },
+        local: { [LAYOUTS_KEY]: stored([layout(1, [item('a', 'https://a.com/')], { name: 'A' })]) },
+        session: { [ALIVE_KEY]: true },
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      await pins.mutate(1, (l) => ({ ...l, name: 'Edit' }));
+      await settle();
+      expect(t.local.sets.length).toBeGreaterThan(0);
+      expect(t.local.sets.some((items) => RECOVERY_KEY in items)).toBe(false);
+      expect(t.local.data.has(RECOVERY_KEY)).toBe(false);
+    });
+
+    it('rewrites Recovery when a backup restore lands during a persist retry', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const waiting = layout(300, [item('r', 'https://r.com/')], { lastUsed: 0, name: 'Waiting' });
+      const t = atCap({ [RECOVERY_KEY]: stored([waiting]) });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      expect(pins.setups().filter((s) => s.recovered)).toHaveLength(1);
+
+      // Two deletions free room, but the write that would empty Recovery fails.
+      const failure = vi.spyOn(t.local, 'set').mockRejectedValue(new Error('Disk full'));
+      await pins.deleteSetup(ID(50));
+      await pins.deleteSetup(ID(49));
+      await settle();
+      expect(recovery(t).layouts.map((l) => l.id)).toEqual([waiting.id]);
+      failure.mockRestore();
+
+      await pins.restoreBackupLayouts([layout(99, [item('new', 'https://new.test/')])]);
+      expect(recovery(t).layouts).toEqual([]);
+      expect(disk(t).layouts.map((l) => l.id)).toContain(waiting.id);
+    });
+
     it('does not write Recovery when it could not be read', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       const t = atCap({ [RECOVERY_KEY]: stored([layout(300, [item('r', 'https://r.com/')])]) });
@@ -1869,7 +1907,11 @@ function releasedParseLayoutStore(raw: unknown): LayoutStore {
     const l = parseLayoutStore({ v: 1, layouts: [r], bindings: [] }).layouts[0];
     if (!l || seen.has(l.id)) continue;
     seen.add(l.id);
-    parsed.push(l);
+    // The per-layout parse knows no other layouts, so it empties `collapsed`; keep the stored ids.
+    const collapsed = Array.isArray(r.collapsed)
+      ? r.collapsed.filter((x): x is string => typeof x === 'string')
+      : [];
+    parsed.push({ ...l, collapsed });
   }
   const known = new Set(parsed.map((l) => l.id));
   const bindings: LayoutStore['bindings'] = [];

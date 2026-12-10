@@ -1520,6 +1520,12 @@ export class PinManager {
         await write;
         for (const l of restored) this.layouts.set(l.id, l);
         this.rebindRestored(restored);
+        // While a retry is pending, Recovery on disk still reflects the state before this
+        // import; rewrite it now instead of waiting for the retry.
+        if (this.retrying) {
+          this.persist();
+          await this.writes;
+        }
       } finally {
         this.importing = null;
         committed();
@@ -3492,7 +3498,13 @@ export class PinManager {
       const items: Record<string, unknown> = { [key]: data };
       // One write moves a setup between the ordinary list and Recovery, so neither a crash
       // nor a failed write can lose it in between.
-      if (key === LAYOUTS_KEY && recoveryJson !== this.lastRecovery) items[RECOVERY_KEY] = recovery;
+      // An empty Recovery is not written while the key is absent.
+      if (
+        key === LAYOUTS_KEY &&
+        recoveryJson !== this.lastRecovery &&
+        !(recovery.layouts.length === 0 && this.lastRecovery === 'null')
+      )
+        items[RECOVERY_KEY] = recovery;
       // An applied setup's destination and the record that it consumed its source.
       if (key === LAYOUTS_KEY && consumedJson !== this.lastConsumed) items[APPLIED_KEY] = consumed;
       // Session only, and normal windows only: written with the session layouts.

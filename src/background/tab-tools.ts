@@ -23,8 +23,28 @@ const pageOf = (t: ToolTab): string => (t.pendingUrl || t.url || '').replace(/#.
 /**
  * Tabs to close so each page is open once. The kept copy is the active tab, else a pinned
  * one, else the leftmost; pinned tabs are never closed. Blank pages aren't duplicates.
+ * When `onlyForIds` is given, only pages matching those tabs are deduplicated and every
+ * supplied tab id is excluded from removal so clicked/selected tabs always survive.
  */
-export function duplicateTabIds(tabs: readonly ToolTab[]): number[] {
+export function duplicateTabIds(
+  tabs: readonly ToolTab[],
+  onlyForIds?: readonly number[],
+): number[] {
+  if (onlyForIds) {
+    const selected = new Set(onlyForIds);
+    const allowedPages = new Set(
+      tabs
+        .filter((t) => t.id !== undefined && selected.has(t.id))
+        .map(pageOf)
+        .filter((page) => page && !isNewTabUrl(page) && page !== 'about:blank'),
+    );
+    return tabs
+      .filter(
+        (t) =>
+          t.id !== undefined && !t.pinned && !selected.has(t.id) && allowedPages.has(pageOf(t)),
+      )
+      .map((t) => t.id as number);
+  }
   const keep = new Map<string, ToolTab>();
   const rank = (t: ToolTab) => (t.active ? 0 : t.pinned ? 1 : 2);
   for (const t of [...tabs].sort((a, b) => rank(a) - rank(b) || a.index - b.index)) {
@@ -79,6 +99,78 @@ export function sortMoves(
     sorted.forEach((t, i) => {
       if (t !== run[i]) moves.push({ id: t.id as number, index: start + i });
     });
+  }
+  return moves;
+}
+
+/** Whether a tab URL can be saved as a browser bookmark. */
+export function isBookmarkableUrl(url: string | undefined): boolean {
+  if (!url || isNewTabUrl(url) || url === 'about:blank') return false;
+  try {
+    const protocol = new URL(url).protocol;
+    return protocol === 'http:' || protocol === 'https:' || protocol === 'ftp:';
+  } catch {
+    return false;
+  }
+}
+
+export type Edge = 'start' | 'end';
+
+/**
+ * Whether moving `selected` to the start or end of their section (pinned or unpinned)
+ * would change any tab's position.
+ */
+export function canMoveToEdge(
+  allTabs: readonly { id: number; pinned: boolean }[],
+  selected: readonly { id: number; pinned: boolean }[],
+  edge: Edge,
+): boolean {
+  if (selected.length === 0) return false;
+  const chosen = new Set(selected.map((t) => t.id));
+  for (const pinned of [true, false]) {
+    const section = allTabs.filter((t) => t.pinned === pinned);
+    const count = section.filter((t) => chosen.has(t.id)).length;
+    if (count === 0 || count === section.length) continue;
+    const edgeSlice = edge === 'start' ? section.slice(0, count) : section.slice(-count);
+    if (!edgeSlice.every((t) => chosen.has(t.id))) return true;
+  }
+  return false;
+}
+
+/**
+ * Sequential `tabs.move` calls to move `selectedIds` to the start or end of their section
+ * (pinned or unpinned) within one window while preserving their relative order.
+ */
+export function edgeMoveSteps(
+  tabs: readonly Pick<ToolTab, 'id' | 'index' | 'pinned'>[],
+  selectedIds: readonly number[],
+  edge: Edge,
+): { id: number; index: number }[] {
+  const chosen = new Set(selectedIds);
+  const ordered = [...tabs]
+    .filter(
+      (t): t is Pick<ToolTab, 'id' | 'index' | 'pinned'> & { id: number } => t.id !== undefined,
+    )
+    .sort((a, b) => a.index - b.index);
+  const pinnedCount = ordered.filter((t) => t.pinned).length;
+  const moves: { id: number; index: number }[] = [];
+
+  for (const pinned of [true, false]) {
+    const picked = ordered.filter((t) => t.pinned === pinned && chosen.has(t.id));
+    if (picked.length === 0) continue;
+    if (edge === 'start') {
+      const targetIndex = pinned ? 0 : pinnedCount;
+      // Moving in reverse order to the same start index preserves relative order.
+      for (const t of [...picked].reverse()) {
+        moves.push({ id: t.id, index: targetIndex });
+      }
+    } else {
+      const targetIndex = pinned ? pinnedCount - 1 : -1;
+      // Moving in forward order to the section's end preserves relative order.
+      for (const t of picked) {
+        moves.push({ id: t.id, index: targetIndex });
+      }
+    }
   }
   return moves;
 }

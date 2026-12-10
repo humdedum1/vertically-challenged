@@ -1229,6 +1229,8 @@ export function startBackground(): void {
         console.debug('[vc] command failed', msg.type, err);
         if (
           msg.type === 'reload' ||
+          msg.type === 'bookmarkTabs' ||
+          msg.type === 'reopenClosedTab' ||
           msg.type === 'restoreSession' ||
           msg.type === 'saveSession' ||
           msg.type === 'moveToNewWindow' ||

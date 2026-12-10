@@ -5,7 +5,7 @@ import { groupMenu, tabMenu } from '../src/sidepanel/model/menus';
 import { group, tab } from './helpers';
 
 const api = vi.hoisted(() => ({
-  tabs: { get: vi.fn(), query: vi.fn(), move: vi.fn(), remove: vi.fn() },
+  tabs: { get: vi.fn(), query: vi.fn(), move: vi.fn(), update: vi.fn(), remove: vi.fn() },
   windows: { get: vi.fn(), remove: vi.fn() },
   bookmarks: { create: vi.fn() },
   sessions: { getRecentlyClosed: vi.fn(), restore: vi.fn() },
@@ -325,14 +325,15 @@ it('runs bookmarkTabs, moveToEdge, and reopenClosedTab while blocking incognito 
 
   const winTabs = [
     { id: 10, windowId: 1, index: 0, pinned: true, active: false, url: 'https://a.test' },
-    { id: 11, windowId: 1, index: 1, pinned: false, active: false, url: 'https://a.test' },
-    { id: 12, windowId: 1, index: 2, pinned: false, active: false, url: 'https://b.test' },
+    { id: 11, windowId: 1, index: 1, pinned: false, active: true, url: 'https://a.test' },
+    { id: 12, windowId: 1, index: 2, pinned: false, active: false, url: 'https://a.test' },
     { id: 13, windowId: 1, index: 3, pinned: false, active: false, url: 'https://b.test' },
+    { id: 14, windowId: 1, index: 4, pinned: false, active: false, url: 'https://b.test' },
   ];
   api.tabs.get.mockImplementation(async (id: number) => winTabs.find((t) => t.id === id));
   api.tabs.query.mockResolvedValue(winTabs);
   const dupNotice = await runCommand(
-    { type: 'closeTabDuplicates', tabIds: [11] },
+    { type: 'closeTabDuplicates', tabIds: [12] },
     {} as CommandDeps,
   );
   expect(dupNotice).toBe('Closed 1 duplicate tab');

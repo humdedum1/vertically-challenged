@@ -115,10 +115,11 @@ export async function runCommand(
         list.push(t.id as number);
         byWindow.set(t.windowId, list);
       }
+      const selectedAll = new Set(msg.tabIds);
       const toClose: number[] = [];
       for (const [windowId, selectedIds] of byWindow) {
         const tabs = await browser.tabs.query({ windowId });
-        toClose.push(...duplicateTabIds(tabs, selectedIds));
+        toClose.push(...duplicateTabIds(tabs, selectedIds).filter((id) => !selectedAll.has(id)));
       }
       if (toClose.length) await closeTabs(toClose);
       return toClose.length

@@ -465,7 +465,7 @@ export function startBackground(): void {
     } catch (err) {
       const dropped = applying;
       if (dropped && ++flushFailures <= MAX_FLUSH_RETRIES) {
-        for (const w of dropped.windows((id) => store.get(id))) pending.resync.add(w);
+        dropped.requeue(pending, (id) => store.get(id));
         batcher.schedule();
       }
       throw err;

@@ -438,6 +438,13 @@ export function startBackground(): void {
     }
     const patches = store.apply(changes, resynced, groups);
     applying = undefined;
+    if (
+      patches.some(
+        (patch) =>
+          repair.isHeld(patch.windowId) && patch.removed?.some((id) => changes.removed.has(id)),
+      )
+    )
+      void repair.persist();
     for (const patch of patches) {
       if (!pins.isWindowClosing(patch.windowId))
         broadcast(patch.windowId, { type: 'patch', patch });

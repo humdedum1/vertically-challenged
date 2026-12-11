@@ -54,6 +54,7 @@ export class ReadRepair {
   private readonly held = new Map<number, { incognito: boolean; failures: number }>();
   private readonly timers = new Map<number, ReturnType<typeof setTimeout>>();
   private write: Promise<void> = Promise.resolve();
+  private saveFailed = false;
 
   constructor(
     private readonly deps: {
@@ -103,6 +104,7 @@ export class ReadRepair {
 
   /** The alarm fired: re-read every held window. */
   retryAll(): void {
+    if (this.saveFailed) void this.persist();
     for (const windowId of this.held.keys()) this.deps.resync(windowId);
   }
 
@@ -130,10 +132,16 @@ export class ReadRepair {
         value[id] = incognito ? null : this.deps.snapshot(id).filter((t) => !t.incognito);
       try {
         await this.deps.session.set({ [HELD_KEY]: value });
-        if (this.held.size > 0) await this.deps.alarms.create(REPAIR_ALARM, { periodInMinutes: 1 });
-        else await this.deps.alarms.clear(REPAIR_ALARM);
+        this.saveFailed = false;
       } catch (err) {
+        this.saveFailed = true;
         console.warn('[vc] held windows not saved', err);
+      }
+      try {
+        if (this.held.size > 0) await this.deps.alarms.create(REPAIR_ALARM, { periodInMinutes: 1 });
+        else if (!this.saveFailed) await this.deps.alarms.clear(REPAIR_ALARM);
+      } catch (err) {
+        console.warn('[vc] repair alarm not updated', err);
       }
     });
     return this.write;

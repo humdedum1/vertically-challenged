@@ -240,6 +240,47 @@ it('keeps the hold and its retry across a worker restart', async () => {
   expect(api.alarms.create).toHaveBeenCalledWith(REPAIR_ALARM, expect.anything());
 });
 
+it('does not restore a tab closed while its window was held', async () => {
+  const remaining = tab(302, 3, 1);
+  reads[3] = [...W3, remaining];
+  all = [...W1, ...W3, remaining];
+  const w = await boot();
+  reads[3] = undefined;
+  all = [...W1];
+  w.touchW3();
+  await advance();
+  expect(session[HELD_KEY]).toEqual({
+    3: [expect.objectContaining({ id: 301 }), expect.objectContaining({ id: 302 })],
+  });
+
+  emit(api.tabs.onRemoved, 301, { windowId: 3, isWindowClosing: false });
+  await advance();
+  expect(await w.ids(3)).toEqual([302]);
+
+  vi.clearAllMocks();
+  const next = await boot();
+  expect(await next.ids(3)).toEqual([302]);
+});
+
+it('keeps an alarm and saves the hold on retry after a failed session write', async () => {
+  const w = await boot();
+  const save = api.storage.session.set.getMockImplementation();
+  api.storage.session.set.mockImplementationOnce(async (values) => {
+    if (HELD_KEY in values) throw new Error('Session storage unavailable');
+    await save?.(values);
+  });
+  reads[3] = undefined;
+  all = [...W1];
+  w.touchW3();
+  await advance();
+  expect(session[HELD_KEY]).toBeUndefined();
+  expect(api.alarms.create).toHaveBeenCalledWith(REPAIR_ALARM, { periodInMinutes: 1 });
+
+  emit(api.alarms.onAlarm, { name: REPAIR_ALARM });
+  await advance();
+  expect(session[HELD_KEY]).toEqual({ 3: [expect.objectContaining({ id: 301 })] });
+});
+
 it('keeps the tabs a partial startup read found and adds the held ones it missed', async () => {
   const w = await boot();
   all = [...W1, tab(302, 3, 1)];

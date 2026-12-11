@@ -155,6 +155,7 @@ const DETACHED = -1000;
 const PERSIST_DELAY_MS = 250;
 const PERSIST_RETRY_MS = 10_000;
 const WINDOW_PROBE_RETRY_MS = 10_000;
+const WINDOW_PROBE_MAX_ATTEMPTS = 6;
 const LAST_USED_THROTTLE_MS = 60_000;
 /** How long Chrome gets to report a batch of moves before it is re-planned. */
 const SETTLE_TIMEOUT_MS = 1000;
@@ -679,7 +680,11 @@ export class PinManager {
   }
 
   /** Retry a failed wake probe while the same window binding still needs confirmation. */
-  private async probeBoundClosure(windowId: number, layoutId: string): Promise<boolean> {
+  private async probeBoundClosure(
+    windowId: number,
+    layoutId: string,
+    attempt = 1,
+  ): Promise<boolean> {
     const stillBound = () => this.bindings.get(windowId) === layoutId && !this.closed.has(windowId);
     if (!stillBound()) return false;
     const gone = await (this.deps.windowGone?.(windowId).catch(() => null) ?? true);
@@ -688,11 +693,11 @@ export class PinManager {
     if (gone === true) {
       this.unbind(windowId);
       return true;
-    } else if (gone === null) {
+    } else if (gone === null && attempt < WINDOW_PROBE_MAX_ATTEMPTS) {
       setTimeout(() => {
         void this.exclusive(async () => {
           if (this.deps.windows().some((w) => w.id === windowId)) return;
-          if (await this.probeBoundClosure(windowId, layoutId)) this.publishSetups();
+          if (await this.probeBoundClosure(windowId, layoutId, attempt + 1)) this.publishSetups();
         });
       }, WINDOW_PROBE_RETRY_MS);
     }

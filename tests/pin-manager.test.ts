@@ -4593,6 +4593,31 @@ describe('PinManager at capacity while a window is unsettled (#61)', () => {
     expect(pins.setups().map((s) => s.id)).toEqual([ID(100)]);
   });
 
+  it.each(['inconclusive responses', 'rejections'])(
+    'stops probing after six attempts and keeps the binding after %s',
+    async (outcome) => {
+      const bindings = [{ windowId: 7, layoutId: ID(100) }];
+      const t = setup({
+        windows: { 1: [tab(1)] },
+        local: { [LAYOUTS_KEY]: stored([mine()], bindings) },
+        session: { [ALIVE_KEY]: true },
+      });
+      const probe = vi.fn<(windowId: number) => Promise<boolean | null>>();
+      if (outcome === 'rejections') probe.mockRejectedValue(new Error('Window unavailable'));
+      else probe.mockResolvedValue(null);
+      t.deps.windowGone = probe;
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+
+      await vi.advanceTimersByTimeAsync(120_000);
+
+      expect(probe).toHaveBeenCalledTimes(6);
+      expect(pins.heldWorkspaces().has(ID(100))).toBe(true);
+      expect(pins.setups()).toEqual([]);
+      expect((t.local.data.get(LAYOUTS_KEY) as LayoutStore).bindings).toEqual(bindings);
+    },
+  );
+
   it.each([
     [false, 'keeps the binding of a window missing from the list'],
     [true, 'unbinds a window the browser confirms is gone'],

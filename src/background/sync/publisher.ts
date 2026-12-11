@@ -39,8 +39,8 @@ export interface PublisherDeps {
   /** Open windows' workspaces first, then setups by last use (never incognito). */
   workspaces: () => Promise<SyncWorkspace[]>;
   /**
-   * Layout ids whose window may still appear (restoring, or bound but unlisted). Each keeps
-   * its entry from this device's last published document until that settles (#61).
+   * Layout ids waiting for a window to appear or for read repair to complete. Each keeps
+   * its entry from this device's last published document until that settles.
    */
   held?: () => Promise<ReadonlySet<string>>;
   /** Saved sessions, newest first. */

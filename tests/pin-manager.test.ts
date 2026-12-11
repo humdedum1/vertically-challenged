@@ -13,6 +13,7 @@ import {
   type PinManagerDeps,
 } from '../src/background/pins/pin-manager';
 import { runSyncCommand, type SyncCommandDeps } from '../src/background/sync/commands';
+import { holdPrior } from '../src/background/sync/publisher';
 import { ChangeSet, TabStore } from '../src/background/tab-store';
 import {
   flattenItems,
@@ -3608,7 +3609,26 @@ describe('PinManager worker wake (round trip through storage)', () => {
   });
 });
 
-describe('PinManager sync holds for unlisted windows (#61)', () => {
+describe('PinManager sync holds', () => {
+  it('keeps the last published workspace while a listed window is held with an empty snapshot', async () => {
+    const t = setup({ windows: { 1: [tab(10, { url: 'https://a.com/', windowId: 1 })] } });
+    let readHeld = false;
+    const pins = new PinManager({ ...t.deps, windowReadHeld: () => readHeld });
+    await pins.loaded;
+    await settle();
+    const prior = pins.syncWorkspaces();
+    expect(prior).toHaveLength(1);
+
+    readHeld = true;
+    t.resync(1, []);
+    const current = pins.syncWorkspaces();
+    expect(current).toEqual([]);
+    expect(holdPrior(current, pins.heldWorkspaces(), prior)).toEqual(prior);
+
+    readHeld = false;
+    expect(pins.heldWorkspaces().size).toBe(0);
+  });
+
   it('holds a bound layout whose window is missing from the list until the window closes', async () => {
     const t = setup({
       windows: {

@@ -834,6 +834,7 @@ export function startBackground(): void {
         await batcher.flushed();
       }
     },
+    windowReadHeld: (windowId) => repair.isHeld(windowId),
     // A listed window whose tabs have not reached the store yet is unread, not empty.
     storeComplete: (windowId) =>
       store.order(windowId).length > 0 &&

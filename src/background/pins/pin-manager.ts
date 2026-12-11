@@ -102,6 +102,8 @@ export interface PinManagerDeps {
    * the window list may still be restoring. Without this, a missing entry counts as gone.
    */
   windowGone?: (windowId: number) => Promise<boolean>;
+  /** Whether read repair is holding this window until a complete read. */
+  windowReadHeld?: (windowId: number) => boolean;
   /**
    * Whether the store's snapshot of the window came from a complete read: no tab was
    * dropped and the window is not held after a failed read. Without this, every snapshot
@@ -1483,16 +1485,24 @@ export class PinManager {
   }
 
   /**
-   * Layouts whose window may still appear, so sync keeps their last published entry (#61):
-   * a layout a restoring window can still claim during the late-restore grace, and a bound
-   * layout whose window is missing from the window list without a confirmed close.
+   * Layouts waiting for a window to appear or for read repair to fill an empty snapshot.
+   * Sync keeps their last published entry until the window's state settles.
    */
   heldWorkspaces(): Set<string> {
     const held = new Set<string>();
     if (this.lateUntil !== 0 && this.now() < this.lateUntil)
       for (const id of this.lateCandidates) held.add(id);
-    const listed = new Set(this.deps.windows().map((w) => w.id));
-    for (const [w, id] of this.bindings) if (!listed.has(w) && !this.closed.has(w)) held.add(id);
+    const listed = new Map(this.deps.windows().map((w) => [w.id, w]));
+    for (const [w, id] of this.bindings) {
+      if (this.closed.has(w)) continue;
+      const window = listed.get(w);
+      if (
+        !window ||
+        (!window.incognito && this.deps.windowReadHeld?.(w) && !this.deps.store.order(w).length)
+      ) {
+        held.add(id);
+      }
+    }
     for (const id of held) if (this.layouts.get(id)?.incognito !== false) held.delete(id);
     // Session-only copies whose window is not yet known to be normal, private or closed.
     for (const l of this.unconfirmed.values()) if (!l.incognito) held.add(l.id);

@@ -822,23 +822,31 @@ export class PinManager {
     this.pendingMatch = false;
     const now = this.now();
     this.lateUntil = now + LATE_RESTORE_MS;
-    const open = windows.filter((w) => {
-      if (this.hasReplacingTabs(this.deps.store.snapshot(w.id).tabs)) return false;
+    const unbound = windows.filter((w) => {
       const id = this.bindings.get(w.id);
       const l = id === undefined ? undefined : this.layouts.get(id);
       return !l || isEmptyLayout(l);
     });
+    // A window mid-replacement cannot commit yet, but it may own a layout: it stays a
+    // rival (not ready) so another window cannot match too early.
+    const settling = unbound.filter((w) =>
+      this.hasReplacingTabs(this.deps.store.snapshot(w.id).tabs),
+    );
+    const open = unbound.filter((w) => !settling.includes(w));
     const bound = new Set(this.bindings.values());
     // Every open window is a witness: a pin copied into a bound window, or a window whose
     // tabs could not be read, can make the evidence for an unbound one ambiguous.
     const { matches, remaining } = resolveLayouts(
       [...this.layouts.values()].filter((x) => !bound.has(x.id)),
-      open.map((w) => this.restoreWindow(w.id, w.incognito)),
+      [
+        ...open.map((w) => this.restoreWindow(w.id, w.incognito)),
+        ...settling.map((w) => ({ ...this.restoreWindow(w.id, w.incognito), ready: false })),
+      ],
       this.witnesses(),
     );
     for (const [windowId, m] of matches) this.bindMatch(windowId, m);
     this.recordTies(remaining);
-    for (const w of open) if (!matches.has(w.id)) this.contenders.add(w.id);
+    for (const w of [...open, ...settling]) if (!matches.has(w.id)) this.contenders.add(w.id);
     // Unmatched layouts are setups now, but a window still restoring may claim one (#61).
     setTimeout(
       () => void this.exclusive(() => this.inLateRestore() || this.publishSetups()),

@@ -4482,6 +4482,36 @@ describe('restart matching binds only a confirmed unique match (#110)', () => {
     await expectKept(t, pins, saved);
   });
 
+  it('keeps a restart window mid-replacement as a rival until the grace period ends', async () => {
+    const saved = layout(1, [item('ia', 'https://a.com/'), item('ib', 'https://b.com/')], {
+      name: 'Work',
+    });
+    const t = setup({
+      windows: {
+        7: [pinned(10, 7, 'https://a.com/')],
+        8: [pinned(20, 8, 'https://a.com/'), pinned(21, 8, 'https://b.com/')],
+      },
+      windowList: [],
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    // Window 8 is still replacing a tab id when the windows first show up.
+    pins.onReplaced(21, 22);
+    t.setWindows([7, 8].map((id) => ({ id, incognito: false, focused: false })));
+    await pins.afterFlush([7, 8]);
+    await settle();
+    expect(pins.layoutOf(7).id).not.toBe(saved.id);
+    expect(pins.layoutOf(8).id).not.toBe(saved.id);
+
+    // Once the replacement and the grace period are over, window 8 no longer blocks: Work
+    // goes to the window that really holds its pins.
+    await vi.advanceTimersByTimeAsync(LATE_RESTORE_MS);
+    expect(pins.layoutOf(8).id).toBe(saved.id);
+    expect(pins.layoutOf(7).id).not.toBe(saved.id);
+  });
+
   it('still binds a unique match when the peer windows are readable', async () => {
     const saved = work();
     const t = setup({

@@ -4465,10 +4465,11 @@ describe('layout backups', () => {
   });
 
   it('gives an open window the appearance of a matching appearance-only restored layout', async () => {
-    const t = setup({ windows: { 1: [pinned(1, 1, 'https://mail.test/')] } });
+    const t = setup({ windows: { 1: [pinned(1, 1, 'https://mail.test/', { title: 'mail' })] } });
     const pins = new PinManager(t.deps);
     await pins.loaded;
     await settle();
+    t.sent.length = 0;
     const backup = layout(9, [item('mail', 'https://mail.test/')], {
       themeId: 'dracula',
       density: 'compact',
@@ -4477,6 +4478,10 @@ describe('layout backups', () => {
     await settle();
     expect(pins.layoutOf(1)).toMatchObject({ name: null, themeId: 'dracula', density: 'compact' });
     expect(flattenItems(pins.layoutOf(1)).map((i) => i.tabId)).toEqual([1]);
+    expect(t.sent).toContainEqual({
+      windowId: 1,
+      msg: { type: 'layout', windowId: 1, layout: pins.layoutOf(1) },
+    });
     expect(pins.setups()).toHaveLength(0);
   });
 

@@ -907,7 +907,13 @@ export class PinManager {
     for (const [windowId, m] of matches)
       if (this.looksClash(windowId, m)) matches.delete(windowId);
       else this.bindMatch(windowId, m);
-    if (matches.size) this.publish(this.pass([...matches.keys()], 0, null));
+    if (matches.size) {
+      const rebound = [...matches.keys()];
+      const changed = this.pass(rebound, 0, null);
+      // Replacing the layout can change its appearance without changing its pins.
+      for (const windowId of rebound) changed.add(windowId);
+      this.publish(changed);
+    }
   }
 
   private plainImportWindows(): WindowInfo[] {

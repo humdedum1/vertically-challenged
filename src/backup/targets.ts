@@ -228,7 +228,12 @@ function mayRepeat(method: string, status: number): boolean {
  */
 export function sameOriginFetch(
   fetcher: Fetch,
-  { origin, server, hint }: { origin?: string; server: string; hint: string },
+  {
+    origin,
+    server,
+    hint,
+    showRedirectHost,
+  }: { origin?: string; server: string; hint: string; showRedirectHost?: boolean },
 ): Fetch {
   return async (u, init) => {
     let url = String(u);
@@ -248,16 +253,23 @@ export function sameOriginFetch(
       const next = await redirectTarget(res, url, fetcher, init?.signal);
       const unchecked = `${server} redirected the request and its new address couldn’t be checked, so the login was not sent. ${hint}`;
       if (!next) throw new Error(unchecked);
-      const to = new URL(next.url).origin;
+      const destination = new URL(next.url);
+      const to = destination.origin;
       if (to !== home)
         throw new Error(
           `${server} redirected to ${to}, which is not the configured server; the login was not sent. ${hint}`,
         );
       if (!mayRepeat(init?.method ?? 'GET', next.status))
         throw new Error(
-          `${server} redirected the request to another address, so it was not repeated there. ${hint}`,
+          `${server} redirected the request to ${showRedirectHost ? destination.host : 'another address'}, so it was not repeated there. ${hint}`,
         );
-      if (!next.verified) throw new Error(unchecked);
+      if (!next.verified) {
+        if (showRedirectHost)
+          throw new Error(
+            `${server} redirected to ${destination.host}, but its new address couldn’t be checked, so the login was not sent. ${hint}`,
+          );
+        throw new Error(unchecked);
+      }
       url = next.url;
     }
   };
@@ -561,6 +573,7 @@ export function s3Target(
     sameOriginFetch(fetcher, {
       server: 'S3 endpoint',
       hint: 'Check the endpoint and region',
+      showRedirectHost: true,
     }),
   );
   const prefix = c.prefix

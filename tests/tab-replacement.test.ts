@@ -293,6 +293,32 @@ it('rebinds from a scoped read after the lookup fails without another tab event'
   expect(api.tabs.move).not.toHaveBeenCalled();
 });
 
+it('retries a failed window read during replacement without another tab event', async () => {
+  const w = await reviewFixture();
+  api.tabs.get.mockRejectedValueOnce(new Error('Lookup failed'));
+  api.tabs.query
+    .mockClear()
+    .mockRejectedValueOnce(new Error('Window read failed'))
+    .mockResolvedValue([tab(20), tab(11, 1), tab(12, 2)]);
+  w.replace(20, 10);
+  await advance(600);
+  expect(api.tabs.query).toHaveBeenCalledExactlyOnceWith({ windowId: 1 });
+
+  await advance(5500);
+  expect(api.tabs.query.mock.calls).toEqual([[{ windowId: 1 }], [{ windowId: 1 }]]);
+  expectFolder(w.layout(), [
+    [10, 20],
+    [11, 11],
+    [12, 12],
+  ]);
+  expect(w.messages()).toContainEqual(
+    expect.objectContaining({
+      type: 'patch',
+      patch: expect.objectContaining({ order: [20, 11, 12] }),
+    }),
+  );
+});
+
 it('rereads a replacement invalidated while another window holds the pin queue', async () => {
   const dormantUrl = 'https://saved.test/pin';
   const w = await reviewFixture({ dormantUrl, dormantInOtherWindow: true });

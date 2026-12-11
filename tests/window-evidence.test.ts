@@ -189,6 +189,27 @@ it('keeps a window whose targeted read fails, and repairs only that window from 
   expect(session[HELD_KEY]).toEqual({});
 });
 
+it.each([
+  ['unreadable row', { ...tab(301, 3, 1), id: undefined }, tab(302, 3, 0)],
+  ['index gap', tab(302, 3, 1)],
+] as const)('keeps a held window through a targeted read with an %s', async (_, ...partial) => {
+  const w = await boot();
+  reads[3] = undefined;
+  w.touchW3();
+  await advance();
+  expect(session[HELD_KEY]).toHaveProperty('3');
+
+  reads[3] = [...partial] as Raw[];
+  await advance(1200);
+  expect(await w.ids(3)).toEqual([301]);
+  expect(session[HELD_KEY]).toHaveProperty('3');
+
+  reads[3] = [tab(301, 3, 0), tab(302, 3, 1)];
+  await advance(3100);
+  expect(await w.ids(3)).toEqual([301, 302]);
+  expect(session[HELD_KEY]).toEqual({});
+});
+
 it('settles a window only once the browser confirms it is gone', async () => {
   const w = await boot();
   reads[3] = undefined;

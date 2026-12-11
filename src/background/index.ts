@@ -193,7 +193,7 @@ export function startBackground(): void {
   let applying: ChangeSet | undefined;
   const uncertainOrder = new Set<number>();
   let coherentReads = new Set<number>();
-  /** Windows whose last applied read dropped a tab (no id, or listed in another window). */
+  /** Windows whose startup read dropped a tab (no id, or listed in another window). */
   const incompleteReads = new Set<number>();
   /** Windows whose read failed or came back incomplete; they keep their snapshot (#61). */
   const repair = new ReadRepair({
@@ -406,8 +406,7 @@ export function startBackground(): void {
       const replacing = pins.isReplacing(w);
       const fresh = tabs !== undefined && current(w);
       uncertainOrder.add(w);
-      if ((replacing || coherent.has(w)) && !fresh) continue;
-      if (tabs === undefined && !gone.has(w)) {
+      if (!completeOrders.has(w) && !gone.has(w)) {
         // Held: explicit events still apply, a fallback repairs only this window.
         const repaired = fallback.get(w);
         if (repaired && current(w)) resynced.set(w, repaired);
@@ -415,6 +414,7 @@ export function startBackground(): void {
         if (repaired) void repair.persist();
         continue;
       }
+      if ((replacing || coherent.has(w)) && !fresh) continue;
       if (tabs !== undefined && !fresh) {
         // A newer event came in during the read: read again rather than undo it.
         pending.resync.add(w);
@@ -422,12 +422,10 @@ export function startBackground(): void {
         continue;
       }
       repair.settle(w);
-      if (tabs === undefined || completeReads.has(w)) incompleteReads.delete(w);
-      else incompleteReads.add(w);
+      incompleteReads.delete(w);
       if (replacing) replacementWindows.add(w);
       const accepted = (tabs ?? []).filter((t) => !pins.hasReplacementDeparture(t));
-      if (fresh && completeOrders.has(w) && accepted.length === tabs.length)
-        uncertainOrder.delete(w);
+      if (fresh && accepted.length === tabs.length) uncertainOrder.delete(w);
       for (const t of accepted) {
         if (!nativeArrivals.has(t.id) && t.pinned && !store.get(t.id)) queryOnly.add(t.id);
       }

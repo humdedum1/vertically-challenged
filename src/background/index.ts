@@ -447,6 +447,8 @@ export function startBackground(): void {
       if (!pins.isWindowClosing(patch.windowId))
         broadcast(patch.windowId, { type: 'patch', patch });
     }
+    // The failed read confirms absence through windows.get, but cannot supply close contents.
+    for (const w of gone) pins.onWindowRemoved(w, () => null);
     // Layouts follow the store; awaiting keeps the next flush from moving it underneath.
     await pins.afterFlush(
       [...patches.map((p) => p.windowId), ...replacementWindows, ...coherent],
@@ -822,9 +824,7 @@ export function startBackground(): void {
     windowGone: (windowId) =>
       browser.windows.get(windowId).then(
         () => false,
-        (err: unknown) =>
-          err instanceof Error &&
-          new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
+        (err: unknown) => (windowGone(err, windowId) ? true : null),
       ),
     tabsPending,
     // A flush can queue a re-read of its own; after a few rounds the caller refuses instead.

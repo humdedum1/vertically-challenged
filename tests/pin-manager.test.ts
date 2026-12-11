@@ -3920,6 +3920,54 @@ it('keeps the full named-window fingerprint when shutdown removes tabs in separa
 });
 
 describe('layout backups', () => {
+  it.each([{ loading: true }, { discarded: true }])(
+    'waits for a transient blank pin to reveal its intended URL (%j)',
+    async (state) => {
+      const url = 'https://intended.test/';
+      const t = setup({ windows: { 1: [pinned(10, 1, 'about:blank', state)] } });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      const blank = layout(8, [], { name: 'Blank', essentials: [item('blank', 'about:blank')] });
+      const intended = layout(9, [], { name: 'Intended', essentials: [item('intended', url)] });
+
+      expect(await pins.restoreBackupLayouts([blank, intended])).toBe(2);
+      expect(pins.layoutOf(1).name).toBeNull();
+      expect(pins.setups().map((s) => s.name)).toEqual(
+        expect.arrayContaining(['Blank', 'Intended']),
+      );
+
+      t.resync(1, [pinned(10, 1, url, state)]);
+      expect(await pins.restoreBackupLayouts([intended])).toBe(1);
+      expect(pins.layoutOf(1)).toMatchObject({ name: intended.name, essentials: [{ tabId: 10 }] });
+    },
+  );
+
+  it('counts a previous replacement pin as a copy in its window', async () => {
+    const url = 'https://shared.test/';
+    const distinct = 'https://distinct.test/';
+    const others = [pinned(12, 1, 'https://a.test/'), pinned(13, 1, 'https://b.test/')];
+    const t = setup({
+      windows: {
+        1: [pinned(10, 1, url), ...others],
+        2: [pinned(20, 2, url), pinned(21, 2, distinct)],
+      },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    pins.onReplaced(11, 10);
+    t.resync(1, [pinned(11, 1, 'https://replacement.test/'), ...others]);
+    const shared = layout(9, [], { name: 'Shared', essentials: [item('shared', url)] });
+    const alternative = layout(8, [], {
+      name: 'Distinct',
+      essentials: [item('distinct', distinct), item('missing', 'https://missing.test/')],
+    });
+
+    expect(await pins.restoreBackupLayouts([shared, alternative])).toBe(2);
+    expect(pins.layoutOf(2).name).toBe(alternative.name);
+  });
+
   it('binds an independent import while a relevant peer import waits for replacement', async () => {
     const source = pinned(10, 1, 'https://held.test/');
     const peer = pinned(20, 2, 'https://independent.test/');
@@ -4480,6 +4528,40 @@ describe('restart matching binds only a confirmed unique match (#110)', () => {
 
     expect(pins.layoutOf(8).id).not.toBe(saved.id);
     await expectKept(t, pins, saved);
+  });
+
+  it.each([false, true])('persists a late contender only when newly added (%s)', async (listed) => {
+    let clock = 1_000_000;
+    const saved = work();
+    const t = setup({
+      windows: { 7: [tab(10, { windowId: 7 })] },
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+      session: {
+        [ALIVE_KEY]: true,
+        [LATE_KEY]: {
+          startup: true,
+          until: clock + 60_000,
+          candidates: [saved.id],
+          contenders: listed ? [7] : [],
+        },
+      },
+    });
+    t.deps.now = () => clock;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    t.session.sets.length = 0;
+
+    t.resync(7, [pinned(10, 7, 'https://different.test/')]);
+    await pins.afterFlush([7]);
+    clock += 6000;
+    await pins.afterFlush([7]);
+    await settle();
+
+    const lateWrites = t.session.sets.filter((write) => LATE_KEY in write);
+    expect(lateWrites.map((write) => write[LATE_KEY])).toEqual(
+      listed ? [] : [expect.objectContaining({ contenders: [7] })],
+    );
   });
 
   it('keeps a restart window mid-replacement as a rival until the grace period ends', async () => {

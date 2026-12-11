@@ -936,6 +936,28 @@ describe('s3 redirects (#63)', () => {
       true,
     );
   });
+
+  it.each([
+    [
+      'visible',
+      () => redirectTo('https://user:password@s3.example.com/final?token=secret', 301),
+      1,
+    ],
+    [
+      'opaque',
+      (call: Call) =>
+        call.method === 'HEAD'
+          ? followedTo('https://user:password@s3.example.com/final?token=secret')
+          : opaqueRedirect(),
+      2,
+    ],
+  ])('names only the destination host of a refused %s upload redirect', async (_, route, count) => {
+    const { calls, f } = fake(route);
+    await expect(s3Target(cfg, f, now).put('a.vcb', new Uint8Array([1]))).rejects.toThrow(
+      /^S3 endpoint redirected the request to s3\.example\.com, so it was not repeated there\. Check the endpoint and region$/,
+    );
+    expect(calls).toHaveLength(count);
+  });
 });
 
 describe('downloading backups', () => {

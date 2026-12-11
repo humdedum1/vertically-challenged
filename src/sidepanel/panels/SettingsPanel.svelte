@@ -200,8 +200,7 @@ $effect(() => {
     interpolate-size: allow-keywords;
   }
 
-  /* Sections ease open. Browsers without ::details-content just open instantly, and the global
-     reduced-motion rule turns the transition off. */
+  /* Sections ease open. Browsers without ::details-content just open instantly. */
   details::details-content {
     block-size: 0;
     overflow: clip;
@@ -212,6 +211,16 @@ $effect(() => {
 
   details[open]::details-content {
     block-size: auto;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :global(:root:not([data-motion="full"])) details::details-content {
+      transition: none;
+    }
+  }
+
+  :global(:root[data-motion="reduce"]) details::details-content {
+    transition: none;
   }
 
   summary {

@@ -274,7 +274,7 @@ export function startBackground(): void {
   const ready: Promise<void> = (async () => {
     await detachedReady;
     const [all, listed, prior] = await Promise.all([
-      browser.tabs.query({}),
+      browser.tabs.query({ windowType: 'normal' }),
       browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []),
       repair.restore(),
     ]);

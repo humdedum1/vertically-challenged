@@ -120,9 +120,9 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 const advance = (ms = 300) => vi.advanceTimersByTimeAsync(ms);
-/** All-tabs reads: the startup read and every fallback retry use `tabs.query({})`. */
+/** Both the startup read and fallback retries query across windows. */
 const allTabReads = () =>
-  api.tabs.query.mock.calls.filter(([query]) => Object.keys(query as object).length === 0).length;
+  api.tabs.query.mock.calls.filter(([query]) => !('windowId' in query)).length;
 /** Calls every listener registered on the event; returns the last one's result. */
 const emit = (event: { addListener: ReturnType<typeof vi.fn> }, ...args: unknown[]) => {
   const listeners = event.addListener.mock.calls.map(([fn]) => fn as (...a: unknown[]) => unknown);

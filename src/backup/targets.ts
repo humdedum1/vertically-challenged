@@ -198,6 +198,7 @@ async function redirectTarget(
       redirect: 'follow',
       signal,
     });
+    signal?.throwIfAborted(); // a late answer still counts as a missed deadline
     if (!probe.redirected || !probe.url) return null;
     return { url: probe.url, status: 0, verified: probe.status === 401 || probe.status === 403 };
   } catch {
@@ -522,14 +523,16 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
     const picker = await collection(drives, '<getetag/>');
     const personal =
       picker?.etag === '"root"' ? await collection(root, '<displayname/>') : undefined;
-    if (!personal?.displayName.trim())
+    const driveName = personal?.displayName.trim();
+    if (!driveName)
       throw new Error(
         'OxiCloud drive layout could not be verified. Use the default personal-drive WebDAV layout.',
       );
     // OxiCloud reads a first segment equal to the drive-root name as an old bookmark that already
     // names the drive (`/webdav/Personal/x` is `<drive root>/x`, not `<drive root>/Personal/x`), so
     // a folder named like the drive would write and list somewhere other than the folder entered.
-    if (davPath(url, root)?.[1] === personal.displayName)
+    // It matches case-sensitively, so only padding is ignored here.
+    if (davPath(url, root)?.[1]?.trim() === driveName)
       throw new Error('Choose a folder inside the OxiCloud personal drive, below its root.');
   }
   let layout: Promise<void> | undefined;

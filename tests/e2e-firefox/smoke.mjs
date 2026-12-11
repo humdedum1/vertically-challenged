@@ -117,6 +117,9 @@ opts.setPreference(
 );
 const driver = await new Builder().forBrowser(Browser.FIREFOX).setFirefoxOptions(opts).build();
 const results = [];
+const skipped = [];
+/** A check for a known bug: listed in the report, never run. */
+const skip = (name) => skipped.push(name);
 async function check(name, fn) {
   try {
     await fn();
@@ -1455,6 +1458,50 @@ try {
       }, original);
     }
   });
+  // Mirrors tests/e2e/new-tab-url.mjs: a browser-opened blank tab becomes the configured URL.
+  // TODO(https://github.com/humdedum1/vertically-challenged/issues/172): the redirect does not
+  // fire in Firefox private windows. Change `skip` back to `check` when that is fixed.
+  skip('a new tab in a private window is redirected to the configured new-tab URL', async () => {
+    await driver.get(PANEL);
+    const target = 'about:blank#custom-new-tab';
+    const original = await inPanel(
+      async () => (await browser.storage.sync.get('settings')).settings ?? null,
+    );
+    let win;
+    try {
+      await inPanel(async (u) => {
+        const { settings } = await browser.storage.sync.get('settings');
+        await browser.storage.sync.set({
+          settings: {
+            ...(settings ?? {}),
+            version: 10,
+            tabs: { ...(settings?.tabs ?? {}), newTabUrl: u },
+          },
+        });
+      }, target);
+      await driver.sleep(1000);
+      // No url: the private window opens its own about:privatebrowsing tab.
+      win = await inPanel(async () => (await browser.windows.create({ incognito: true })).id);
+      const urls = await waitFor(() =>
+        inPanel(async (w) => {
+          const tabs = await browser.tabs.query({ windowId: w });
+          return tabs.some((t) => t.url === 'about:blank#custom-new-tab')
+            ? tabs.map((t) => t.url)
+            : null;
+        }, win),
+      );
+      assert.deepEqual(urls, [target], 'the private blank tab was swapped, not kept');
+    } finally {
+      await inPanel(async (w) => {
+        if (w !== undefined) await browser.windows.remove(w).catch(() => {});
+        await browser.tabs.update((await browser.tabs.getCurrent()).id, { active: true });
+      }, win);
+      await inPanel(async (s) => {
+        if (s === null) await browser.storage.sync.remove('settings');
+        else await browser.storage.sync.set({ settings: s });
+      }, original);
+    }
+  });
   // Use the existing loopback proxy and a throwaway extension profile for the synthetic origin.
   const setFixtureGrant = async (method) => {
     const result =
@@ -1787,6 +1834,7 @@ try {
   await driver.quit();
   site.close();
 }
+for (const name of skipped) console.log(`SKIP  ${name}`);
 let failed = 0;
 for (const [name, ok, why] of results) {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : ` — ${why}`}`);

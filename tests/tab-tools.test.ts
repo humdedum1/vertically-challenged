@@ -1,5 +1,12 @@
 import { expect, it } from 'vitest';
-import { duplicateTabIds, sortMoves, type ToolTab } from '../src/background/tab-tools';
+import {
+  canMoveToEdge,
+  duplicateTabIds,
+  edgeMoveSteps,
+  isBookmarkableUrl,
+  sortMoves,
+  type ToolTab,
+} from '../src/background/tab-tools';
 
 const t = (id: number, url: string, more: Partial<ToolTab> = {}): ToolTab => ({
   id,
@@ -25,6 +32,11 @@ it('closes duplicates, keeping the active, then pinned, then leftmost copy', () 
     t(8, 'chrome://newtab/'),
   ];
   expect(duplicateTabIds(tabs)).toEqual([0, 1, 4, 6]);
+  // Tab-scoped deduplication keeps clicked/selected tabs (even over an active unselected copy)
+  // and never closes pinned tabs.
+  expect(duplicateTabIds(tabs, [4])).toEqual([]);
+  expect(duplicateTabIds(tabs, [3])).toEqual([4]);
+  expect(duplicateTabIds(tabs, [0, 5])).toEqual([1, 2, 6]);
 });
 
 /** Applies the moves like Chrome does, returning the ids in strip order. */
@@ -59,4 +71,56 @@ it('sorts by title and by most recently used', () => {
   ];
   expect(apply(tabs, sortMoves(tabs, 'title'))).toEqual([1, 0, 2]);
   expect(apply(tabs, sortMoves(tabs, 'recent'))).toEqual([1, 2, 0]);
+});
+
+it('recognises bookmarkable URLs and skips blank or browser-internal pages', () => {
+  expect(isBookmarkableUrl('https://example.com/a')).toBe(true);
+  expect(isBookmarkableUrl('http://localhost:3000/')).toBe(true);
+  expect(isBookmarkableUrl('about:newtab')).toBe(false);
+  expect(isBookmarkableUrl('about:blank')).toBe(false);
+  expect(isBookmarkableUrl('moz-extension://id/sidepanel.html')).toBe(false);
+  expect(isBookmarkableUrl(undefined)).toBe(false);
+});
+
+it('plans edge moves within pinned and unpinned sections while preserving order', () => {
+  const tabs = [
+    t(0, 'https://p0.test', { pinned: true }),
+    t(1, 'https://p1.test', { pinned: true }),
+    t(2, 'https://a.test'),
+    t(3, 'https://b.test'),
+    t(4, 'https://c.test'),
+  ];
+  const applyEdge = (moves: { id: number; index: number }[]) => {
+    const order = tabs.map((x) => x.id as number);
+    for (const m of moves) {
+      order.splice(order.indexOf(m.id), 1);
+      order.splice(m.index < 0 ? order.length : m.index, 0, m.id);
+    }
+    return order;
+  };
+  expect(
+    canMoveToEdge(
+      tabs as { id: number; pinned: boolean }[],
+      [tabs[2] as { id: number; pinned: boolean }],
+      'start',
+    ),
+  ).toBe(false);
+  expect(
+    canMoveToEdge(
+      tabs as { id: number; pinned: boolean }[],
+      [tabs[4] as { id: number; pinned: boolean }],
+      'end',
+    ),
+  ).toBe(false);
+  expect(
+    canMoveToEdge(
+      tabs as { id: number; pinned: boolean }[],
+      [tabs[3] as { id: number; pinned: boolean }],
+      'start',
+    ),
+  ).toBe(true);
+  expect(applyEdge(edgeMoveSteps(tabs, [3, 4], 'start'))).toEqual([0, 1, 3, 4, 2]);
+  expect(applyEdge(edgeMoveSteps(tabs, [2, 3], 'end'))).toEqual([0, 1, 4, 2, 3]);
+  expect(applyEdge(edgeMoveSteps(tabs, [1], 'start'))).toEqual([1, 0, 2, 3, 4]);
+  expect(applyEdge(edgeMoveSteps(tabs, [0], 'end'))).toEqual([1, 0, 2, 3, 4]);
 });

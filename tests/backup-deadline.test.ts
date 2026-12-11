@@ -3,7 +3,13 @@ import { downloadsTarget } from '../src/background/backup/downloads';
 import { type BackupStatus, CONFIG_KEY, runBackup } from '../src/background/backup/scheduler';
 import { decode } from '../src/backup/codec';
 import { dropboxTarget } from '../src/backup/dropbox';
-import { type BackupTarget, oxicloudTarget, s3Target, webdavTarget } from '../src/backup/targets';
+import {
+  type BackupTarget,
+  oxicloudTarget,
+  s3Target,
+  sameOriginFetch,
+  webdavTarget,
+} from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
 
 const browserApi = vi.hoisted(() => ({
@@ -55,6 +61,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -225,7 +232,7 @@ describe('targets send nothing after the deadline aborts them', () => {
     ['S3', (f: typeof fetch) => s3Target(s3, f)],
   ])('%s: a listing whose redirect probe stalls', async (_, target) => {
     const stop = new AbortController();
-    const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(stop.signal);
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValue(stop.signal);
     const seen: (string | undefined)[] = [];
     const probing = Promise.withResolvers<void>();
     const f = async (_url: string | URL | Request, init: RequestInit = {}) => {
@@ -243,7 +250,44 @@ describe('targets send nothing after the deadline aborts them', () => {
     stop.abort(abort);
     await rejected;
     expect(seen).toHaveLength(2);
-    timeout.mockRestore();
+  });
+
+  const opaque = () =>
+    Object.defineProperty(new Response(null), 'type', { value: 'opaqueredirect' });
+  const listing = 'https://dav.invalid/B/';
+  const redirected = (f: typeof fetch, signal: AbortSignal) =>
+    sameOriginFetch(f, { server: 'Server', hint: '' })(listing, { method: 'PROPFIND', signal });
+
+  it('redirect: no probe after the first request', async () => {
+    expect(await requests(1, opaque, redirected)).toEqual(['PROPFIND /B/']);
+  });
+
+  it('redirect: a late probe that was not redirected reports the deadline', async () => {
+    const respond = (_: string, init: RequestInit) =>
+      init.method === 'HEAD' ? new Response(null) : opaque();
+    expect(await requests(2, respond, redirected)).toEqual(['PROPFIND /B/', 'HEAD /B/']);
+  });
+
+  it('redirect: no replay after the probe', async () => {
+    const stop = new AbortController();
+    const seen: (string | undefined)[] = [];
+    const f = async (_url: string | URL | Request, init: RequestInit = {}) => {
+      seen.push(init.method);
+      if (init.method !== 'HEAD') return opaque();
+      // `status` is read after the probe's own abort check, so only the replay's check is left.
+      return Object.defineProperties(new Response(null), {
+        redirected: { value: true },
+        url: { value: `${listing}new` },
+        status: {
+          get: () => {
+            stop.abort(abort);
+            return 401;
+          },
+        },
+      });
+    };
+    await expect(redirected(f, stop.signal)).rejects.toThrow('late');
+    expect(seen).toEqual(['PROPFIND', 'HEAD']);
   });
 
   it('Downloads: the download after its permission check', async () => {

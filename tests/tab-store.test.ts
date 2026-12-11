@@ -30,6 +30,76 @@ describe('ChangeSet', () => {
     d.upserts.set(1, tab(1));
     expect(d.isEmpty).toBe(false);
   });
+
+  it('touches only the windows its tab changes reach (#132)', () => {
+    const windowOf = (id: number) => tab(id, { windowId: id < 10 ? 1 : 2 });
+    const cs = new ChangeSet();
+    cs.activations.set(1, 3);
+    cs.groupWindows.add(1);
+    expect(cs.touches(1, windowOf)).toBe(false);
+    for (const add of [
+      (c: ChangeSet) => c.resync.add(1),
+      (c: ChangeSet) => c.unlogged.add(1),
+      (c: ChangeSet) => c.ops.push({ kind: 'remove', windowId: 1, tabId: 3 }),
+      (c: ChangeSet) => c.upserts.set(3, tab(3, { windowId: 1, pinned: true })),
+      // A tab that left window 1 for window 2 still changes window 1.
+      (c: ChangeSet) => c.upserts.set(4, tab(4, { windowId: 2 })),
+      (c: ChangeSet) => c.removed.add(5),
+    ]) {
+      const c = new ChangeSet();
+      add(c);
+      expect(c.touches(1, windowOf)).toBe(true);
+      expect(c.touches(3, windowOf)).toBe(false);
+    }
+  });
+
+  it('windows() includes the window a moved or removed tab left', () => {
+    const stored = new Map<number, TabInfo>([
+      [1, tab(1, { windowId: 1 })],
+      [2, tab(2, { windowId: 3 })],
+    ]);
+    const lookup = (id: number) => stored.get(id);
+    const moved = new ChangeSet();
+    moved.upserts.set(1, tab(1, { windowId: 2 }));
+    expect([...moved.windows(lookup)].sort()).toEqual([1, 2]);
+    const removed = new ChangeSet();
+    removed.removed.add(2);
+    removed.removed.add(99); // not stored: reaches no window
+    expect([...removed.windows(lookup)]).toEqual([3]);
+  });
+
+  it('counts only pin-relevant updates to a tab the window already has (#145)', () => {
+    const stored = new Map<number, TabInfo>([
+      [1, tab(1, { windowId: 1, pinned: true, url: 'https://a.test/' })],
+      [2, tab(2, { windowId: 1, url: 'https://b.test/' })],
+    ]);
+    const touches = (t: TabInfo) => {
+      const c = new ChangeSet();
+      c.upserts.set(t.id, t);
+      return c.touches(1, (id) => stored.get(id));
+    };
+    const pinnedTab = stored.get(1) as TabInfo;
+    const plainTab = stored.get(2) as TabInfo;
+    // Title, favicon and loading updates leave the pins as they are.
+    expect(touches({ ...pinnedTab, title: 'Renamed' })).toBe(false);
+    expect(touches({ ...pinnedTab, favIconUrl: 'https://a.test/icon.png' })).toBe(false);
+    expect(touches({ ...pinnedTab, loading: true })).toBe(false);
+    expect(touches({ ...pinnedTab, audible: true, active: true })).toBe(false);
+    // An unpinned tab navigating pairs nothing.
+    expect(touches({ ...plainTab, url: 'https://elsewhere.test/' })).toBe(false);
+    // Pin state, a pinned tab's URL, and a tab new to the store or the window do count.
+    expect(touches({ ...pinnedTab, pinned: false })).toBe(true);
+    expect(touches({ ...plainTab, pinned: true })).toBe(true);
+    expect(touches({ ...pinnedTab, url: 'https://a.test/next' })).toBe(true);
+    expect(touches(tab(3, { windowId: 1 }))).toBe(true);
+    expect(touches({ ...plainTab, windowId: 2 })).toBe(true);
+    // A pinned about:blank tab that starts or stops loading changes whether its URL is known.
+    const blank = tab(4, { windowId: 1, pinned: true, url: 'about:blank' });
+    stored.set(4, blank);
+    expect(touches({ ...blank, loading: true })).toBe(true);
+    expect(touches({ ...blank, discarded: true })).toBe(true);
+    expect(touches({ ...blank, title: 'New Tab' })).toBe(false);
+  });
 });
 
 describe('tabsEqual', () => {

@@ -20,10 +20,65 @@ const session = {
 describe('session export', () => {
   it('writes Markdown with groups and safe link text and URLs', () => {
     const md = sessionToMarkdown(session);
-    expect(md).toContain('# Trip <plan>');
+    expect(md).toContain('# Trip \\<plan>');
     expect(md).toContain('### Hotels');
     expect(md).toContain('- [Hotel \\[A\\]](https://a.example/x?a=1&b=2)');
     expect(md).toContain('- [https://b.example/(menu)](https://b.example/%28menu%29)');
+  });
+
+  it('escapes < in titles, window and group names, and in the URL fallback', () => {
+    const s = {
+      id: 's2',
+      name: '<b>',
+      createdAt: 0,
+      windows: [
+        {
+          groups: [{ title: '<script>', color: 'blue', collapsed: false }],
+          tabs: [
+            { url: 'https://a.example/', title: '<script>', pinned: false, group: 0 },
+            { url: 'https://b.example/<x>[1]', title: '', pinned: false, group: null },
+          ],
+        },
+      ],
+    } as unknown as Session;
+    const md = sessionToMarkdown(s);
+    expect(md).toContain('# \\<b>');
+    expect(md).toContain('### \\<script>');
+    expect(md).toContain('- [\\<script>](https://a.example/)');
+    expect(md).toContain('- [https://b.example/\\<x>\\[1\\]](https://b.example/<x>[1])');
+  });
+
+  it('falls back to the URL for a whitespace-only title', () => {
+    const s = {
+      ...session,
+      windows: [
+        {
+          groups: [],
+          tabs: [{ url: 'https://c.example/', title: '   ', pinned: false, group: null }],
+        },
+      ],
+    } as unknown as Session;
+    expect(sessionToMarkdown(s)).toContain('- [https://c.example/](https://c.example/)');
+  });
+
+  it('renders heading markers, emphasis, backticks and entities literally', () => {
+    const s = {
+      id: 's3',
+      name: '# *a* _b_ `c` &lt; #',
+      createdAt: 0,
+      windows: [
+        {
+          groups: [{ title: '# *g*', color: 'blue', collapsed: false }],
+          tabs: [
+            { url: 'https://a.example/', title: '*x* _y_ `z` &amp;', pinned: false, group: 0 },
+          ],
+        },
+      ],
+    } as unknown as Session;
+    const md = sessionToMarkdown(s);
+    expect(md).toContain('# \\# \\*a\\* \\_b\\_ \\`c\\` \\&lt; \\#');
+    expect(md).toContain('### \\# \\*g\\*');
+    expect(md).toContain('- [\\*x\\* \\_y\\_ \\`z\\` \\&amp;](https://a.example/)');
   });
 
   it('writes a bookmarks file with every field escaped', () => {

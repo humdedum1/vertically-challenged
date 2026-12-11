@@ -1,4 +1,4 @@
-import type { SortKey } from '../../background/tab-tools';
+import { canMoveToEdge, isBookmarkableUrl, type SortKey } from '../../background/tab-tools';
 import { FIREFOX, isNewTabUrl } from '../../shared/browser-urls';
 import { hostOf, matchesHostPattern } from '../../shared/host-pattern';
 import {
@@ -32,6 +32,8 @@ export interface TabMenuContext {
   /** Current never-auto-suspend host patterns. */
   whitelist: readonly string[];
   onWhitelist: (host: string, add: boolean) => void;
+  /** Selects every tab in the target tab's window (used by Firefox's "Select all tabs"). */
+  onSelectAll?: () => void;
 }
 
 /** Display order shared by the tree and the menus: home window first, then by id. */
@@ -60,6 +62,8 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
   };
   const n = ids.length;
   const plural = n > 1 ? ` (${n})` : '';
+  const anyIncognito = c.tabs.some((t) => t.incognito);
+  const bookmarkable = c.tabs.filter((t) => !t.incognito && isBookmarkableUrl(t.url));
   const suspendable = c.tabs.filter((t) => !t.discarded).map((t) => t.id);
   const host = hostOf(c.target.url);
   const listed = host !== null && c.whitelist.includes(host);
@@ -124,6 +128,20 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
       label: allMuted ? `Unmute${plural}` : `Mute${plural}`,
       onselect: () => c.send({ type: 'setMuted', tabIds: ids, muted: !allMuted }),
     },
+    ...(FIREFOX
+      ? [
+          {
+            type: 'item' as const,
+            label: n > 1 ? `Bookmark tabs${plural}` : 'Bookmark tab',
+            disabled: anyIncognito || bookmarkable.length === 0,
+            onselect: () => {
+              if (!anyIncognito && bookmarkable.length > 0) {
+                c.send({ type: 'bookmarkTabs', tabIds: bookmarkable.map((t) => t.id) });
+              }
+            },
+          },
+        ]
+      : []),
     SEP,
     {
       type: 'item',
@@ -185,6 +203,28 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
         },
       ],
     },
+    ...(FIREFOX
+      ? [
+          {
+            type: 'submenu' as const,
+            label: 'Move tab',
+            items: [
+              {
+                type: 'item' as const,
+                label: 'Move to start',
+                disabled: !canMoveToEdge(c.allTabs, c.tabs, 'start'),
+                onselect: () => c.send({ type: 'moveToEdge', tabIds: ids, edge: 'start' }),
+              },
+              {
+                type: 'item' as const,
+                label: 'Move to end',
+                disabled: !canMoveToEdge(c.allTabs, c.tabs, 'end'),
+                onselect: () => c.send({ type: 'moveToEdge', tabIds: ids, edge: 'end' }),
+              },
+            ],
+          },
+        ]
+      : []),
     SEP,
     {
       type: 'submenu',
@@ -231,6 +271,31 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
       },
     },
     SEP,
+    ...(FIREFOX
+      ? [
+          ...(c.onSelectAll
+            ? [
+                {
+                  type: 'item' as const,
+                  label: 'Select all tabs',
+                  disabled: c.allTabs.length <= 1 || c.tabs.length >= c.allTabs.length,
+                  onselect: () => c.onSelectAll?.(),
+                },
+              ]
+            : []),
+          {
+            type: 'item' as const,
+            label: 'Reopen closed tab',
+            disabled: c.target.incognito,
+            onselect: () => {
+              if (!c.target.incognito) {
+                c.send({ type: 'reopenClosedTab', windowId: c.target.windowId });
+              }
+            },
+          },
+          SEP,
+        ]
+      : []),
     {
       type: 'item',
       label: `Close${plural}`,
@@ -255,6 +320,16 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
       disabled: last === undefined || last.id === c.target.id,
       onselect: () => c.send({ type: 'closeBelow', tabId: c.target.id }),
     },
+    ...(FIREFOX
+      ? [
+          {
+            type: 'item' as const,
+            label: 'Close duplicate tabs',
+            disabled: c.allTabs.length < 2,
+            onselect: () => c.send({ type: 'closeTabDuplicates', tabIds: ids }),
+          },
+        ]
+      : []),
   );
   return items;
 }

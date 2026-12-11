@@ -1,4 +1,4 @@
-import type { SortKey } from '../background/tab-tools';
+import type { Edge, SortKey } from '../background/tab-tools';
 import {
   FOLDER_ICONS,
   type FolderIcon,
@@ -51,9 +51,14 @@ export type PanelMessage =
   | { type: 'closeAbove'; tabId: number }
   /** Closes repeated pages in the window, keeping one copy of each. */
   | { type: 'closeDuplicates'; windowId: number }
+  /** Closes duplicates of the given tab(s) in their window(s), never closing pinned tabs. */
+  | { type: 'closeTabDuplicates'; tabIds: number[] }
   /** Sorts the window's tabs (or one group's) without moving tabs across group edges. */
   | { type: 'sortTabs'; windowId: number; groupId: number | null; by: SortKey }
   | { type: 'duplicate'; tabId: number }
+  | { type: 'bookmarkTabs'; tabIds: number[] }
+  | { type: 'moveToEdge'; tabIds: number[]; edge: Edge }
+  | { type: 'reopenClosedTab'; windowId: number }
   | { type: 'setPinned'; tabIds: number[]; pinned: boolean }
   | { type: 'setMuted'; tabIds: number[]; muted: boolean }
   | { type: 'newTab'; windowId: number; afterTabId: number | null }
@@ -487,7 +492,8 @@ export function parsePanelMessage(raw: unknown): PanelMessage | null {
     case 'autoGroup':
       return isId(m.windowId) ? { type: 'autoGroup', windowId: m.windowId } : null;
     case 'closeDuplicates':
-      return isId(m.windowId) ? { type: 'closeDuplicates', windowId: m.windowId } : null;
+    case 'reopenClosedTab':
+      return isId(m.windowId) ? { type: m.type, windowId: m.windowId } : null;
     case 'sortTabs':
       return isId(m.windowId) &&
         isIdOrNull(m.groupId) &&
@@ -497,7 +503,13 @@ export function parsePanelMessage(raw: unknown): PanelMessage | null {
     case 'reload':
     case 'close':
     case 'ungroup':
+    case 'bookmarkTabs':
+    case 'closeTabDuplicates':
       return isIds(m.tabIds) ? { type: m.type, tabIds: m.tabIds } : null;
+    case 'moveToEdge':
+      return isIds(m.tabIds) && (m.edge === 'start' || m.edge === 'end')
+        ? { type: 'moveToEdge', tabIds: m.tabIds, edge: m.edge }
+        : null;
     case 'setPinned':
       return isIds(m.tabIds) && isBool(m.pinned)
         ? { type: 'setPinned', tabIds: m.tabIds, pinned: m.pinned }

@@ -63,6 +63,9 @@ interface SidebarAction {
   toggle(): Promise<void>;
 }
 
+/** Re-reads a failed flush's windows this many times in a row before giving up. */
+const MAX_FLUSH_RETRIES = 3;
+
 export function startBackground(): void {
   // Side panel or in-page popup (Display setting). In side-panel mode Chrome opens the panel
   // from the toolbar button itself; the behaviour persists, and is set again on every wake.
@@ -271,7 +274,7 @@ export function startBackground(): void {
   const ready: Promise<void> = (async () => {
     await detachedReady;
     const [all, listed, prior] = await Promise.all([
-      browser.tabs.query({}),
+      browser.tabs.query({ windowType: 'normal' }),
       browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []),
       repair.restore(),
     ]);
@@ -330,7 +333,7 @@ export function startBackground(): void {
     if (querying === 'all') querying = new Set();
   });
 
-  const batcher = createBatcher(async () => {
+  const flushTabs = async () => {
     await ready;
     const changes = pending;
     const coherent = coherentReads;
@@ -450,7 +453,30 @@ export function startBackground(): void {
       (w) => !uncertainOrder.has(w),
     );
     if (patches.some((p) => !windowIncognito(p.windowId))) void publisher.schedule();
+  };
+  // A flush that throws must not leave its changes counted as pending for good (#145).
+  // A flush that throws drops its change set, so its windows are read again; the limit
+  // keeps an exception that repeats from looping (#147).
+  let flushFailures = 0;
+  const batcher = createBatcher(async () => {
+    try {
+      await flushTabs();
+      flushFailures = 0;
+    } catch (err) {
+      const dropped = applying;
+      if (dropped && ++flushFailures <= MAX_FLUSH_RETRIES) {
+        dropped.requeue(pending, (id) => store.get(id));
+        batcher.schedule();
+      }
+      throw err;
+    } finally {
+      applying = undefined;
+    }
   });
+
+  /** Whether tab events for the window wait for a flush, queued or being applied. */
+  const tabsPending = (windowId: number): boolean =>
+    [pending, applying].some((c) => c?.touches(windowId, (id) => store.get(id)));
 
   /** Whether a window is incognito: the window list first, then its tabs; unknown = yes. */
   function windowIncognito(windowId: number): boolean {
@@ -795,6 +821,14 @@ export function startBackground(): void {
           err instanceof Error &&
           new RegExp(`^(Invalid window ID|No window with id): ${windowId}\\.?$`).test(err.message),
       ),
+    tabsPending,
+    // A flush can queue a re-read of its own; after a few rounds the caller refuses instead.
+    drainTabs: async (windowId) => {
+      for (let i = 0; i < 3 && tabsPending(windowId); i++) {
+        batcher.schedule();
+        await batcher.flushed();
+      }
+    },
     // A listed window whose tabs have not reached the store yet is unread, not empty.
     storeComplete: (windowId) =>
       store.order(windowId).length > 0 &&
@@ -1195,6 +1229,8 @@ export function startBackground(): void {
         console.debug('[vc] command failed', msg.type, err);
         if (
           msg.type === 'reload' ||
+          msg.type === 'bookmarkTabs' ||
+          msg.type === 'reopenClosedTab' ||
           msg.type === 'restoreSession' ||
           msg.type === 'saveSession' ||
           msg.type === 'moveToNewWindow' ||

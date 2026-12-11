@@ -86,11 +86,81 @@ describe('focus reveal', () => {
     expect(reveal).toHaveBeenCalledTimes(2);
   });
 
+  it('calls enter at once when focus comes in from outside with no press (#162)', () => {
+    const enter = vi.fn<() => void>();
+    const f = createFocusReveal(reveal, enter);
+    f.windowFocus();
+    f.treeFocus();
+    expect(enter).toHaveBeenCalledTimes(1);
+    expect(reveal).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(100);
+    expect(reveal).toHaveBeenCalledTimes(1);
+    f.dispose();
+  });
+
+  it('calls enter and reveals at once for outside focus with no window focus first (#162)', () => {
+    const enter = vi.fn<() => void>();
+    const f = createFocusReveal(reveal, enter);
+    f.treeFocus(true);
+    expect(enter).toHaveBeenCalledTimes(1);
+    expect(reveal).toHaveBeenCalledTimes(1);
+    f.dispose();
+  });
+
+  it('outside focus during a press does not enter', () => {
+    const enter = vi.fn<() => void>();
+    const f = createFocusReveal(reveal, enter);
+    f.pointerDown();
+    f.treeFocus(true);
+    expect(enter).not.toHaveBeenCalled();
+    f.dispose();
+  });
+
+  it('does not call enter for focus inside the panel or during a press', () => {
+    const enter = vi.fn<() => void>();
+    const f = createFocusReveal(reveal, enter);
+    f.treeFocus();
+    f.pointerDown();
+    f.windowFocus();
+    f.treeFocus();
+    f.pointerUp();
+    expect(enter).not.toHaveBeenCalled();
+    f.dispose();
+  });
+
   it('dispose drops a pending reveal', () => {
     fr.windowFocus();
     fr.treeFocus();
     fr.dispose();
     vi.advanceTimersByTime(1000);
     expect(reveal).not.toHaveBeenCalled();
+  });
+  it('handlers are plain functions, so TabList can pass them to <svelte:window> unbound', () => {
+    const { windowFocus, treeFocus, pointerDown, pointerUp, pointerCancel, dispose } = fr;
+    windowFocus();
+    treeFocus();
+    pointerDown();
+    pointerUp();
+    pointerCancel();
+    dispose();
+    vi.advanceTimersByTime(1000);
+    expect(reveal).not.toHaveBeenCalled();
+  });
+
+  it('a click that follows a lost pointerup still ends in a normal state: the next focus reveals', () => {
+    fr.pointerDown(); // pointerup never arrives
+    fr.treeFocus();
+    expect(reveal).not.toHaveBeenCalled(); // still looks held
+    fr.pointerDown(); // the next click
+    fr.pointerUp();
+    fr.treeFocus();
+    expect(reveal).toHaveBeenCalledTimes(1);
+  });
+
+  it('a pointercancel after a lost pointerup also clears the held state', () => {
+    fr.pointerDown();
+    fr.pointerCancel();
+    fr.treeFocus();
+    expect(reveal).toHaveBeenCalledTimes(1);
   });
 });

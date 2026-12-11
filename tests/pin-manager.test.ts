@@ -824,6 +824,106 @@ describe('PinManager window close', () => {
     expect(flattenItems(pins.layoutOf(2)).map((i) => [i.id, i.tabId])).toEqual([['only', 20]]);
   });
 
+  it.each([
+    ['empty rows', '[]'],
+    ['empty URL', JSON.stringify([['', true]])],
+    ['extra tuple element', JSON.stringify([['https://a.com/', true, 1]])],
+  ])('falls back to pairing when stored close evidence has %s', async (_name, contents) => {
+    const saved = layout(1, [item('only', 'https://a.com/')]);
+    const owners = contents === '[]' ? [] : ['only'];
+    const t = setup({
+      windows: {},
+      windowList: [],
+      local: { [LAYOUTS_KEY]: stored([saved], []) },
+      session: {
+        [ALIVE_KEY]: true,
+        [CLOSED_KEY]: {
+          v: 3,
+          candidates: [{ windowId: 1, layoutId: ID(1), evidence: { contents, owners } }],
+        },
+      },
+    });
+    const values = new Map<number, unknown>([[2, `1:${ID(1)}`]]);
+    t.deps.windowIdentity = {
+      get: async (id) => values.get(id),
+      set: async (id, value) => void values.set(id, value),
+    };
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    t.setWindows([{ id: 2, incognito: false, focused: true }]);
+    t.resync(2, [pinned(20, 2, 'https://a.com/')]);
+    await pins.afterFlush([2]);
+    await settle();
+    expect(pins.layoutOf(2).id).toBe(ID(1));
+    expect(flattenItems(pins.layoutOf(2)).map((i) => [i.id, i.tabId])).toEqual([['only', 20]]);
+  });
+
+  describe('after the identity stamp', () => {
+    const evidence = (t: ReturnType<typeof setup>) =>
+      (
+        t.session.data.get(CLOSED_KEY) as {
+          contents: { windowId: number; contents: string; owners: (string | null)[] }[];
+        }
+      ).contents.find((c) => c.windowId === 1);
+
+    async function stamped(pins: { id: string; url: string; tabId: number }[]) {
+      const saved = layout(
+        1,
+        pins.map((p) => item(p.id, p.url, p.tabId)),
+      );
+      const t = setup({
+        windows: { 1: pins.map((p) => pinned(p.tabId, 1, p.url)) },
+        local: { [LAYOUTS_KEY]: stored([saved], [{ windowId: 1, layoutId: ID(1) }]) },
+        session: { [ALIVE_KEY]: true },
+      });
+      const set = vi.fn(async () => {});
+      t.deps.windowIdentity = { get: async () => undefined, set };
+      const manager = new PinManager(t.deps);
+      await manager.loaded;
+      await settle();
+      return { t, manager, set };
+    }
+
+    it('writes the stamp once across later flushes', async () => {
+      const { t, manager, set } = await stamped([{ id: 'a', url: 'https://a.com/', tabId: 10 }]);
+      expect(set).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 3; i++) {
+        t.resync(1, [pinned(10, 1, 'https://a.com/'), tab(11 + i, { windowId: 1 })]);
+        await manager.afterFlush([1]);
+        await settle();
+      }
+      expect(set).toHaveBeenCalledTimes(1);
+    });
+
+    it('follows an owner swap between duplicate-URL pins', async () => {
+      const url = 'https://dup.test/';
+      const { t, manager, set } = await stamped([
+        { id: 'x', url, tabId: 10 },
+        { id: 'y', url, tabId: 11 },
+      ]);
+      expect(evidence(t)?.owners).toEqual(['x', 'y']);
+      t.resync(1, [pinned(11, 1, url), pinned(10, 1, url)]);
+      await manager.afterFlush([1]);
+      await settle();
+      expect(evidence(t)?.owners).toEqual(['y', 'x']);
+      expect(set).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops a removed pin from the close evidence', async () => {
+      const { t, manager, set } = await stamped([
+        { id: 'a', url: 'https://a.com/', tabId: 10 },
+        { id: 'b', url: 'https://b.com/', tabId: 11 },
+      ]);
+      expect(evidence(t)?.owners).toEqual(['a', 'b']);
+      t.resync(1, [pinned(11, 1, 'https://b.com/')]);
+      await manager.afterFlush([1]);
+      await settle();
+      expect(JSON.parse(evidence(t)?.contents ?? '[]')).toEqual([['https://b.com/', true]]);
+      expect(evidence(t)?.owners).toEqual(['b']);
+      expect(set).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it('deletes an empty layout', async () => {
     const t = setup({ windows: { 1: [tab(1)] }, session: { [ALIVE_KEY]: true } });
     const pins = new PinManager(t.deps);
@@ -1836,6 +1936,44 @@ describe('PinManager window close', () => {
       expect(JSON.stringify(recovery(t))).not.toContain('p.com');
     });
 
+    it('does not write an empty Recovery while the key is absent', async () => {
+      const t = setup({
+        windows: { 1: [tab(20, { windowId: 1 })] },
+        local: { [LAYOUTS_KEY]: stored([layout(1, [item('a', 'https://a.com/')], { name: 'A' })]) },
+        session: { [ALIVE_KEY]: true },
+      });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      await pins.mutate(1, (l) => ({ ...l, name: 'Edit' }));
+      await settle();
+      expect(t.local.sets.length).toBeGreaterThan(0);
+      expect(t.local.sets.some((items) => RECOVERY_KEY in items)).toBe(false);
+      expect(t.local.data.has(RECOVERY_KEY)).toBe(false);
+    });
+
+    it('rewrites Recovery when a backup restore lands during a persist retry', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const waiting = layout(300, [item('r', 'https://r.com/')], { lastUsed: 0, name: 'Waiting' });
+      const t = atCap({ [RECOVERY_KEY]: stored([waiting]) });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      expect(pins.setups().filter((s) => s.recovered)).toHaveLength(1);
+
+      // Two deletions free room, but the write that would empty Recovery fails.
+      const failure = vi.spyOn(t.local, 'set').mockRejectedValue(new Error('Disk full'));
+      await pins.deleteSetup(ID(50));
+      await pins.deleteSetup(ID(49));
+      await settle();
+      expect(recovery(t).layouts.map((l) => l.id)).toEqual([waiting.id]);
+      failure.mockRestore();
+
+      await pins.restoreBackupLayouts([layout(99, [item('new', 'https://new.test/')])]);
+      expect(recovery(t).layouts).toEqual([]);
+      expect(disk(t).layouts.map((l) => l.id)).toContain(waiting.id);
+    });
+
     it('does not write Recovery when it could not be read', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       const t = atCap({ [RECOVERY_KEY]: stored([layout(300, [item('r', 'https://r.com/')])]) });
@@ -1869,7 +2007,11 @@ function releasedParseLayoutStore(raw: unknown): LayoutStore {
     const l = parseLayoutStore({ v: 1, layouts: [r], bindings: [] }).layouts[0];
     if (!l || seen.has(l.id)) continue;
     seen.add(l.id);
-    parsed.push(l);
+    // The per-layout parse knows no other layouts, so it empties `collapsed`; keep the stored ids.
+    const collapsed = Array.isArray(r.collapsed)
+      ? r.collapsed.filter((x): x is string => typeof x === 'string')
+      : [];
+    parsed.push({ ...l, collapsed });
   }
   const known = new Set(parsed.map((l) => l.id));
   const bindings: LayoutStore['bindings'] = [];
@@ -4094,6 +4236,20 @@ describe('layout backups', () => {
   });
 });
 
+it('prunes consumed setup ids on load and writes them with a backup restore', async () => {
+  const t = setup({
+    windows: {},
+    local: { 'layouts:applied': ['gone'] },
+    session: { [ALIVE_KEY]: true },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  await settle();
+  expect(await pins.restoreBackupLayouts([layout(99, [item('new', 'https://new.test/')])])).toBe(1);
+  const write = t.local.sets.find((items) => LAYOUTS_KEY in items && 'layouts:applied' in items);
+  expect(write?.['layouts:applied']).toEqual([]);
+});
+
 it('does not report a successful backup restore or add setups when storage fails', async () => {
   const t = setup({ windows: {} });
   const pins = new PinManager(t.deps);
@@ -4326,6 +4482,36 @@ describe('restart matching binds only a confirmed unique match (#110)', () => {
     await expectKept(t, pins, saved);
   });
 
+  it('keeps a restart window mid-replacement as a rival until the grace period ends', async () => {
+    const saved = layout(1, [item('ia', 'https://a.com/'), item('ib', 'https://b.com/')], {
+      name: 'Work',
+    });
+    const t = setup({
+      windows: {
+        7: [pinned(10, 7, 'https://a.com/')],
+        8: [pinned(20, 8, 'https://a.com/'), pinned(21, 8, 'https://b.com/')],
+      },
+      windowList: [],
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    // Window 8 is still replacing a tab id when the windows first show up.
+    pins.onReplaced(21, 22);
+    t.setWindows([7, 8].map((id) => ({ id, incognito: false, focused: false })));
+    await pins.afterFlush([7, 8]);
+    await settle();
+    expect(pins.layoutOf(7).id).not.toBe(saved.id);
+    expect(pins.layoutOf(8).id).not.toBe(saved.id);
+
+    // Once the replacement and the grace period are over, window 8 no longer blocks: Work
+    // goes to the window that really holds its pins.
+    await vi.advanceTimersByTimeAsync(LATE_RESTORE_MS);
+    expect(pins.layoutOf(8).id).toBe(saved.id);
+    expect(pins.layoutOf(7).id).not.toBe(saved.id);
+  });
+
   it('still binds a unique match when the peer windows are readable', async () => {
     const saved = work();
     const t = setup({
@@ -4357,8 +4543,10 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
   const changed = 'The window or setup changed. Choose a setup again in Window setups.';
 
   /** Windows 7 and 8 both show Work's pins, so restart matching leaves Work tied with both. */
-  async function tied(o: { session?: Record<string, unknown>; others?: WindowLayout[] } = {}) {
-    const saved = work();
+  async function tied(
+    o: { session?: Record<string, unknown>; others?: WindowLayout[]; saved?: WindowLayout } = {},
+  ) {
+    const saved = o.saved ?? work();
     const t = setup({
       windows: {
         7: [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')],
@@ -4372,10 +4560,10 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     const pins = new PinManager(t.deps);
     await pins.loaded;
     await settle();
-    const token = (w: number) =>
+    const token = (w: number, setupId = saved.id) =>
       pins
         .setups()
-        .find((s) => s.id === saved.id)
+        .find((s) => s.id === setupId)
         ?.restore?.find((r) => r.windowId === w)?.token;
     return { t, pins, saved, token };
   }
@@ -4456,6 +4644,124 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     expect(flattenItems(pins.layoutOf(7)).map((i) => i.tabId)).toEqual([null, 10, 11, 12]);
   });
 
+  it('refuses a token for another setup offered to the same window', async () => {
+    const other = { ...work(), id: ID(2), name: 'Other' };
+    const { t, pins, saved, token } = await tied({ others: [other] });
+    const otherToken = token(7, other.id);
+    expect(otherToken).toBeDefined();
+    expect(token(7)).toBeDefined();
+    expect(await pins.associateSetup(saved.id, 7, otherToken as string)).toBe(false);
+    expect(pins.hasSetup(other.id)).toBe(true);
+    await expectKept(t, pins, saved);
+  });
+
+  it('keeps both setup items with the same home URL when only one has a pinned tab', async () => {
+    const saved = work();
+    saved.pinned.push(item('ia2', 'https://a.com/'));
+    const { pins, token } = await tied({ saved });
+    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(true);
+    expect(flattenItems(pins.layoutOf(7)).map((i) => [i.id, i.tabId])).toEqual([
+      ['is', null],
+      ['ia', 10],
+      ['ib', 11],
+      ['ia2', null],
+    ]);
+  });
+
+  it('reports the item limit and keeps both layouts when Match would exceed it', async () => {
+    const saved = work();
+    saved.pinned.push(
+      ...Array.from({ length: MAX_ITEMS - 3 }, (_, i) => item(`extra${i}`, `https://x${i}.test/`)),
+    );
+    const { t, pins, token } = await tied({ saved });
+    await vi.advanceTimersByTimeAsync(LATE_RESTORE_MS);
+    const ab = [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')];
+    t.resync(7, [...ab, pinned(12, 7, 'https://new.test/')]);
+    await pins.afterFlush([7]);
+    pins.onTabRemoved(12, 7);
+    t.resync(7, ab);
+    await pins.afterFlush([7]);
+    await settle();
+    const own = pins.layoutOf(7);
+    expect(flattenItems(own)).toContainEqual(
+      expect.objectContaining({ homeUrl: 'https://new.test/', tabId: null }),
+    );
+    const before = structuredClone(t.local.data.get(LAYOUTS_KEY));
+    const shown = token(7);
+    expect(shown).toBeDefined();
+
+    expect(
+      await runPinCommand(
+        { type: 'setupAssociate', setupId: saved.id, windowId: 7, token: shown as string },
+        pins,
+        {} as CommandDeps,
+        false,
+      ),
+    ).toBe(`A window holds at most ${MAX_ITEMS} pinned tabs`);
+    await settle();
+    expect(pins.layoutOf(7)).toEqual(own);
+    expect(pins.hasSetup(saved.id)).toBe(true);
+    expect(t.local.data.get(LAYOUTS_KEY)).toEqual(before);
+  });
+
+  it('sees a native unpin still waiting for a flush before it binds (#132)', async () => {
+    const { t, pins, saved, token } = await tied();
+    const shown = token(7) as string;
+    // Tab 11 was unpinned natively; the event is queued but the store has not seen it yet.
+    let queued = new ChangeSet();
+    queued.upserts.set(11, tab(11, { windowId: 7, url: 'https://b.com/', title: 'T11' }));
+    queued.resync.add(7);
+    const flushes: number[] = [];
+    t.deps.tabsPending = (w) => queued.touches(w, (id) => t.store.get(id));
+    t.deps.drainTabs = async (w) => {
+      flushes.push(w);
+      t.resync(7, [
+        pinned(10, 7, 'https://a.com/'),
+        tab(11, { windowId: 7, url: 'https://b.com/' }),
+      ]);
+      queued = new ChangeSet();
+      await pins.afterFlush([7]);
+    };
+    expect(await pins.associateSetup(saved.id, 7, shown)).toBe(false);
+    expect(flushes).toEqual([7]);
+    await settle();
+    expect(pins.layoutOf(7).id).not.toBe(saved.id);
+    // The setup keeps every item. With the tie gone, matching binds it to window 8 alone.
+    const persisted = t.local.data.get(LAYOUTS_KEY) as LayoutStore;
+    const kept = persisted.layouts.filter((l) => l.id === saved.id);
+    expect(kept).toHaveLength(1);
+    expect(flattenItems(kept[0] as WindowLayout).map((i) => i.id)).toEqual(['is', 'ia', 'ib']);
+    expect(persisted.bindings.filter((b) => b.layoutId === saved.id)).toEqual([
+      expect.objectContaining({ windowId: 8 }),
+    ]);
+  });
+
+  it('binds nothing while tab changes for the window stay queued (#132)', async () => {
+    const { t, pins, saved, token } = await tied();
+    t.deps.tabsPending = (w) => w === 7;
+    t.deps.drainTabs = async () => {};
+    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(false);
+    await expectKept(t, pins, saved);
+    // Other windows' queued changes don't hold this one up.
+    expect(await pins.associateSetup(saved.id, 8, token(8) as string)).toBe(true);
+  });
+
+  it('binds a busy window whose queued updates leave its pins alone (#145)', async () => {
+    const { t, pins, saved, token } = await tied();
+    // Title, favicon and loading updates keep arriving faster than the flushes clear them.
+    const busy = new ChangeSet();
+    busy.upserts.set(
+      10,
+      pinned(10, 7, 'https://a.com/', { title: 'Loading…', loading: true, favIconUrl: 'x' }),
+    );
+    busy.upserts.set(11, pinned(11, 7, 'https://b.com/', { title: 'Inbox (3)' }));
+    t.deps.tabsPending = (w) => busy.touches(w, (id) => t.store.get(id));
+    t.deps.drainTabs = async () => {};
+    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(true);
+    await settle();
+    expect(pins.layoutOf(7).id).toBe(saved.id);
+  });
+
   it('refuses an incognito window', async () => {
     const { t, pins, saved, token } = await tied();
     const commands = {} as CommandDeps;
@@ -4511,16 +4817,26 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     const { t, pins, saved, token } = await tied();
     const old = token(7) as string;
     t.deps.storeComplete = (w) => w !== 7;
-    expect(await pins.applySetup(saved.id, 7)).toBe('restore');
+    expect(token(7)).toBeUndefined();
+    expect(await pins.applySetup(saved.id, 7)).toBe('restore-pending');
     expect(await pins.associateSetup(saved.id, 7, old)).toBe(false);
     t.deps.storeComplete = () => true;
     t.resync(7, [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'about:blank', { loading: true })]);
     await pins.afterFlush([7]);
     expect(token(7)).toBeUndefined();
-    expect(await pins.applySetup(saved.id, 7)).toBe('restore');
+    expect(
+      await runPinCommand(
+        { type: 'setupApply', setupId: saved.id, windowId: 7 },
+        pins,
+        {} as CommandDeps,
+        false,
+      ),
+    ).toBe('This setup belongs to this window. Wait for its pinned tabs to load, then try again.');
+    await expectKept(t, pins, saved);
     t.resync(7, [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')]);
     await pins.afterFlush([7]);
     expect(token(7)).toBeDefined();
+    expect(await pins.applySetup(saved.id, 7)).toBe('restore');
   });
 
   it('keeps a pin the window holds dormant when it is matched', async () => {

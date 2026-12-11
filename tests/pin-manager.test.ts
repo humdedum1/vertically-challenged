@@ -2,6 +2,7 @@ import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBatcher } from '../src/background/batcher';
 import type { CommandDeps } from '../src/background/commands';
+import { startBackground } from '../src/background/index';
 import { runPinCommand } from '../src/background/pins/commands';
 import {
   ALIVE_KEY,
@@ -30,6 +31,62 @@ import type { SavedWindow } from '../src/shared/sessions';
 import { encodeDoc, parseSyncDoc, SYNC_VERSION, type SyncDoc } from '../src/shared/sync';
 import type { TabInfo, WindowInfo } from '../src/shared/types';
 import { tab } from './helpers';
+
+const closeBrowser = vi.hoisted(() => {
+  const event = () => ({ addListener: vi.fn() });
+  const storage = () => ({
+    get: vi.fn(async (_key: unknown): Promise<Record<string, unknown>> => ({})),
+    set: vi.fn(async (_items: Record<string, unknown>) => {}),
+  });
+  return {
+    tabs: {
+      query: vi.fn(),
+      move: vi.fn(async () => {}),
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      onActivated: event(),
+      onMoved: event(),
+      onDetached: event(),
+      onAttached: event(),
+      onReplaced: event(),
+    },
+    windows: {
+      getAll: vi.fn(),
+      get: vi.fn(),
+      onCreated: event(),
+      onRemoved: event(),
+      onFocusChanged: event(),
+    },
+    tabGroups: {
+      query: vi.fn(async () => []),
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      onMoved: event(),
+    },
+    runtime: {
+      getManifest: () => ({ version: '1.0.0' }),
+      onStartup: event(),
+      onInstalled: event(),
+      onMessage: event(),
+      onConnect: event(),
+    },
+    alarms: {
+      get: vi.fn(async () => undefined),
+      create: vi.fn(async () => {}),
+      clear: vi.fn(async () => {}),
+      onAlarm: event(),
+    },
+    storage: { local: storage(), session: storage(), sync: storage(), onChanged: event() },
+    sessions: { getRecentlyClosed: vi.fn() },
+    action: { onClicked: event(), setBadgeText: vi.fn(async () => {}) },
+    sidePanel: { setPanelBehavior: vi.fn(async () => {}) },
+    contextMenus: { onClicked: event() },
+    commands: { onCommand: event() },
+  };
+});
+vi.mock('wxt/browser', () => ({ browser: closeBrowser }));
 
 /** In-memory chrome.storage area that records every write. */
 function area(init: Record<string, unknown> = {}) {
@@ -1149,6 +1206,174 @@ describe('PinManager window close', () => {
       seen: string[];
     };
   }
+
+  it.each(['held', 'incomplete'])(
+    'rejects close evidence after a %s browser read',
+    async (read) => {
+      vi.clearAllMocks();
+      const { tabs, windows, sessions, storage } = closeBrowser;
+      const source = { ...pinned(10, 1, 'https://pin.test/'), index: 0 };
+      const win = { id: 1, incognito: false, focused: true };
+      const saved = layout(1, [], { essentials: [item('ia', source.url, source.id)] });
+      windows.getAll.mockResolvedValue([win]);
+      windows.get.mockResolvedValue(win);
+      tabs.query.mockResolvedValue([source]);
+      sessions.getRecentlyClosed.mockResolvedValue([]);
+      storage.local.get.mockImplementation(async (key) =>
+        key === LAYOUTS_KEY
+          ? { [LAYOUTS_KEY]: stored([saved], [{ windowId: 1, layoutId: saved.id }]) }
+          : {},
+      );
+      storage.session.get.mockImplementation(async (key) =>
+        key === ALIVE_KEY ? { [ALIVE_KEY]: true } : {},
+      );
+      const closeRecord = () =>
+        storage.session.set.mock.calls
+          .flatMap(([data]) => (CLOSED_KEY in data ? [data[CLOSED_KEY]] : []))
+          .at(-1);
+      startBackground();
+      await settle();
+      expect(closeRecord()).toMatchObject({ contents: [{ windowId: 1 }] });
+
+      if (read === 'held') tabs.query.mockRejectedValue(new Error('Query failed'));
+      else tabs.query.mockResolvedValue([source, { ...source, id: undefined, index: 1 }]);
+      tabs.onUpdated.addListener.mock.lastCall?.[0](source.id, { pinned: true }, source);
+      await settle();
+      expect(tabs.query).toHaveBeenCalledWith({ windowId: 1 });
+
+      // The closed entry matches the last available tabs, but that read cannot prove ownership.
+      windows.getAll.mockResolvedValue([]);
+      sessions.getRecentlyClosed.mockResolvedValue([
+        {
+          lastModified: Math.floor(Date.now() / 1000),
+          window: { sessionId: 'closed-a', incognito: false, tabs: [source] },
+        },
+      ]);
+      for (const [listener] of windows.onRemoved.addListener.mock.calls) listener(1);
+      await settle();
+      expect(closeRecord()).toMatchObject({ seen: ['closed-a'], candidates: [] });
+    },
+  );
+
+  it.each(['pending resync', 'missing ordered tab'])(
+    'rejects a close snapshot with a %s even when cached evidence matches',
+    async (reason) => {
+      const t = closedWindows();
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      expect(closeEvidence(t).contents).toContainEqual(expect.objectContaining({ windowId: 1 }));
+      const pending = new ChangeSet();
+      if (reason === 'pending resync') pending.resync.add(1);
+      pins.onWindowClosing(1, (id) => {
+        if (reason === 'missing ordered tab') {
+          const snapshot = t.store.snapshot(id);
+          vi.spyOn(t.store, 'snapshot').mockReturnValueOnce({
+            ...snapshot,
+            order: [...snapshot.order, 99],
+          });
+        }
+        return t.store.closeSnapshot(id, pending);
+      });
+      t.close(pins, 1);
+      await settle();
+      expect(closeEvidence(t)).toMatchObject({ seen: ['closed-a'], candidates: [] });
+    },
+  );
+
+  it.each(['cached', 'fresh', 'unavailable'])('handles %s close evidence', async (source) => {
+    const t = closedWindows();
+    if (source !== 'cached') t.resync(1, []);
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(closeEvidence(t).contents.some((row) => row.windowId === 1)).toBe(source === 'cached');
+    if (source === 'fresh') {
+      // The store has tabs, but the pin manager has not received the flush yet.
+      t.resync(1, t.aTabs);
+      pins.onWindowClosing(1, (id) => t.store.closeSnapshot(id));
+    }
+    t.close(pins, 1);
+    await settle();
+    expect(pins.setups()).toContainEqual(expect.objectContaining({ id: t.a.id }));
+    expect(closeEvidence(t)).toMatchObject({
+      seen: ['closed-a'],
+      candidates:
+        source === 'unavailable'
+          ? []
+          : [expect.objectContaining({ layoutId: t.a.id, sessionId: 'closed-a' })],
+    });
+  });
+
+  it('binds a reopened setup from Recovery once', async () => {
+    const t = closedWindows();
+    const others = Array.from({ length: MAX_SETUPS }, (_, n) =>
+      layout(n + 3, [], { name: `Setup ${n + 3}` }),
+    );
+    t.local.data.set(
+      LAYOUTS_KEY,
+      stored(
+        [t.a, t.b, ...others],
+        [
+          { windowId: 1, layoutId: t.a.id },
+          { windowId: 2, layoutId: t.b.id },
+        ],
+      ),
+    );
+    let pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    t.close(pins, 1);
+    await settle();
+    expect(pins.setups()).toContainEqual(expect.objectContaining({ id: t.a.id, recovered: true }));
+    expect(t.local.data.get(RECOVERY_KEY)).toMatchObject({
+      layouts: [expect.objectContaining({ id: t.a.id })],
+    });
+
+    await t.reopen(pins, 'closed-a', 4);
+    pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(pins.layoutOf(4)).toMatchObject({ id: t.a.id, essentials: [{ id: 'ia', tabId: 40 }] });
+    expect(pins.setups().some(({ id }) => id === t.a.id)).toBe(false);
+    expect(disk(t).layouts.filter(({ id }) => id === t.a.id)).toHaveLength(1);
+    expect(disk(t).bindings.filter(({ layoutId }) => layoutId === t.a.id)).toEqual([
+      { windowId: 4, layoutId: t.a.id },
+    ]);
+    expect(t.local.data.get(RECOVERY_KEY)).toMatchObject({ layouts: [] });
+    expect(closeEvidence(t).candidates).toEqual([]);
+  });
+
+  it('retries a failed session write carrying a close candidate', async () => {
+    const t = closedWindows();
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const write = t.session.set;
+    const attempt = vi.spyOn(t.session, 'set').mockImplementation(async (data) => {
+      if (CLOSED_KEY in data) {
+        attempt.mockImplementation(write);
+        throw new Error('Session write failed');
+      }
+      await write(data);
+    });
+    t.close(pins, 1);
+    await vi.advanceTimersByTimeAsync(250);
+    const record = {
+      seen: ['closed-a'],
+      candidates: [expect.objectContaining({ layoutId: t.a.id, sessionId: 'closed-a' })],
+    };
+    expect(attempt).toHaveBeenCalledWith(
+      expect.objectContaining({ [CLOSED_KEY]: expect.objectContaining(record) }),
+    );
+    expect(closeEvidence(t).candidates).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(closeEvidence(t).candidates).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(closeEvidence(t)).toMatchObject(record);
+  });
 
   it.each([false, true])('uses live peer evidence on wake (duplicate: %s)', async (duplicate) => {
     const t = closedWindows(duplicate);

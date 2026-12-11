@@ -69,9 +69,11 @@ it('lets only a merge commit pass the push guard of the release workflow', () =>
     new URL('../.github/workflows/semantic-release.yml', import.meta.url),
     'utf8',
   ).replaceAll('\r\n', '\n');
-  const guard = workflow.match(
-    /- name: Require a merge commit on the release branch\n.*\n +run: \|\n((?: {10}.*\n)+)/,
-  )?.[1];
+  const [, condition, guard] =
+    workflow.match(
+      /- name: Require a merge commit on the release branch\n +if: (.*)\n +run: \|\n((?: {10}.*\n)+)/,
+    ) ?? [];
+  expect(condition).toBe("github.event_name == 'push'");
   expect(guard).toBeDefined();
   const { repo, git } = releasedRepo();
   const run = () => execFileSync('bash', ['-e', '-c', guard], { cwd: repo, stdio: 'pipe' });

@@ -99,9 +99,10 @@ export interface PinManagerDeps {
   closingWindow?: (tabId: number, windowId: number) => Promise<boolean>;
   /**
    * Whether the browser confirms the window is gone (#61). A window merely missing from
-   * the window list may still be restoring. Without this, a missing entry counts as gone.
+   * the window list may still be restoring. Null means the probe was inconclusive.
+   * Without this, a missing entry counts as gone.
    */
-  windowGone?: (windowId: number) => Promise<boolean>;
+  windowGone?: (windowId: number) => Promise<boolean | null>;
   /**
    * Whether the store's snapshot of the window came from a complete read: no tab was
    * dropped and the window is not held after a failed read. Without this, every snapshot
@@ -153,6 +154,7 @@ const APPLIED_KEY = 'layouts:applied';
 const DETACHED = -1000;
 const PERSIST_DELAY_MS = 250;
 const PERSIST_RETRY_MS = 10_000;
+const WINDOW_PROBE_RETRY_MS = 10_000;
 const LAST_USED_THROTTLE_MS = 60_000;
 /** How long Chrome gets to report a batch of moves before it is re-planned. */
 const SETTLE_TIMEOUT_MS = 1000;
@@ -596,13 +598,10 @@ export class PinManager {
       // and dropping every binding on that basis would duplicate all layouts.
       const live = new Set(this.deps.windows().map((w) => w.id));
       if (live.size > 0) {
-        for (const w of [...this.bindings.keys()]) {
+        for (const [w, layoutId] of [...this.bindings]) {
           // The close that woke us still needs its binding when its queued handler runs.
           if (live.has(w) || this.closed.has(w)) continue;
-          // Unconfirmed: the window keeps its layout and binding until it shows up or closes.
-          const gone = !this.deps.windowGone || (await this.deps.windowGone(w));
-          // The close can also arrive while the browser is being asked.
-          if (gone && !this.closed.has(w)) this.unbind(w);
+          await this.probeBoundClosure(w, layoutId);
         }
       }
       const moving = mv[MOVING_KEY];
@@ -677,6 +676,27 @@ export class PinManager {
       }
     }
     this.lastSetups = JSON.stringify(this.setups());
+  }
+
+  /** Retry a failed wake probe while the same window binding still needs confirmation. */
+  private async probeBoundClosure(windowId: number, layoutId: string): Promise<boolean> {
+    const stillBound = () => this.bindings.get(windowId) === layoutId && !this.closed.has(windowId);
+    if (!stillBound()) return false;
+    const gone = await (this.deps.windowGone?.(windowId).catch(() => null) ?? true);
+    // A real removal event can arrive while the browser is being asked.
+    if (!stillBound()) return false;
+    if (gone === true) {
+      this.unbind(windowId);
+      return true;
+    } else if (gone === null) {
+      setTimeout(() => {
+        void this.exclusive(async () => {
+          if (this.deps.windows().some((w) => w.id === windowId)) return;
+          if (await this.probeBoundClosure(windowId, layoutId)) this.publishSetups();
+        });
+      }, WINDOW_PROBE_RETRY_MS);
+    }
+    return false;
   }
 
   private restoreSessionLayouts(saved: LayoutStore): void {

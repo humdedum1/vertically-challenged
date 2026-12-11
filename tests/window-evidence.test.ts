@@ -220,6 +220,30 @@ it('settles a window only once the browser confirms it is gone', async () => {
   expect(api.alarms.create).not.toHaveBeenCalledWith(REPAIR_ALARM, expect.anything());
 });
 
+it('unbinds a pinned layout when read repair confirms its window is gone', async () => {
+  const pinned = { ...tab(301, 3, 0), pinned: true };
+  reads[3] = [pinned];
+  all = [...W1, pinned];
+  const bindings = () =>
+    api.storage.local.set.mock.calls
+      .map(([values]) => values[LAYOUTS_KEY] as LayoutStore | undefined)
+      .filter((value) => value !== undefined)
+      .at(-1)?.bindings;
+  const w = await boot();
+  expect(bindings()).toContainEqual({ windowId: 3, layoutId: expect.any(String) });
+
+  reads[3] = undefined;
+  api.windows.get.mockRejectedValue(new Error('Window temporarily unavailable'));
+  w.touchW3();
+  await advance();
+  expect(bindings()).toContainEqual({ windowId: 3, layoutId: expect.any(String) });
+
+  api.windows.get.mockRejectedValue(new Error('Invalid window ID: 3'));
+  emit(api.alarms.onAlarm, { name: REPAIR_ALARM });
+  await advance(2000);
+  expect(bindings()).toEqual([]);
+});
+
 it('does not let a delayed read undo a newer tab event', async () => {
   const w = await boot();
   expect(await w.ids(3)).toEqual([301]);

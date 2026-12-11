@@ -403,7 +403,7 @@ export async function runCommand(
 export async function closeTabs(
   tabIds: number[],
   selection?: { incognito: boolean; remove(tab: Browser.tabs.Tab): Promise<void> },
-): Promise<void> {
+): Promise<string | undefined> {
   const closing = new Set(tabIds);
   const getSelectedTab = (id: number) =>
     browser.tabs.get(id).catch((err: unknown) => {
@@ -437,14 +437,21 @@ export async function closeTabs(
     if (tabs.some((tab) => tab && tab.incognito !== selection.incognito)) {
       throw new Error("Can't close a selection across normal and incognito windows");
     }
+    let refused = false;
     // A separate remove call per tab keeps a later prompt from obscuring an earlier Stay.
     for (const id of closing) {
       const tab = await getSelectedTab(id);
       if (!tab || tab.incognito !== selection.incognito) continue;
       if (tab.active) await focusSurvivor(tab.windowId);
-      await selection.remove(tab);
+      try {
+        await selection.remove(tab);
+        // Firefox can fulfill the remove request even when the user chooses Stay.
+        if (await getSelectedTab(id)) refused = true;
+      } catch {
+        refused = true;
+      }
     }
-    return;
+    return refused ? 'Some tabs could not be closed.' : undefined;
   }
   const tabs = await Promise.all(tabIds.map((id) => browser.tabs.get(id)));
   for (const windowId of new Set(tabs.map((t) => t.windowId))) await focusSurvivor(windowId);

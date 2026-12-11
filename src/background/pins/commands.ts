@@ -62,7 +62,7 @@ export async function runPinCommand(
           ];
         }),
       );
-      await closeTabs(msg.tabIds, {
+      const notice = await closeTabs(msg.tabIds, {
         incognito,
         async remove(tab) {
           if (tab.id === undefined) return;
@@ -70,7 +70,7 @@ export async function runPinCommand(
           await pins.closePin(tab.id, tab.windowId, incognito, itemId);
         },
       });
-      return null;
+      return notice ?? null;
     }
     case 'pinRemove': {
       const it = itemOf(pins, msg.windowId, msg.itemId);

@@ -924,13 +924,18 @@ export class PinManager {
     onHeldCandidate?: (layoutId: string, windowId: number) => void,
   ): Map<number, Match> {
     const windows: MatchWindow[] = [];
+    const importWitnesses = new Map<number, MatchWindow>();
     const seenPins = new Set<number>();
     for (const { id } of this.plainImportWindows()) {
       const tabs = read(id);
       if (!tabs || tabs.some((t) => t.windowId !== id || t.incognito)) return new Map();
-      const pinned = tabs.filter((t) => t.pinned);
-      if (pinned.some((t) => !t.url || seenPins.has(t.id))) return new Map();
-      for (const t of pinned) seenPins.add(t.id);
+      const pinned: PinnedTabLite[] = [];
+      for (const t of tabs) {
+        if (!t.pinned) continue;
+        if (!t.url || seenPins.has(t.id)) return new Map();
+        seenPins.add(t.id);
+        pinned.push({ id: t.id, url: matchUrl(t), title: t.title });
+      }
       const previous = new Map<Replacement, PinnedTabLite>();
       const layout = this.boundLayout(id);
       if (layout) {
@@ -949,6 +954,12 @@ export class PinManager {
       const held = previous.size > 0 || this.isReplacing(id) || this.hasReplacingTabs(tabs);
       if (!tabs.length && (!onHeldCandidate || !previous.size)) return new Map();
       windows.push({ windowId: id, incognito: false, pinned, held });
+      // Count both pin snapshots as sightings in the same window.
+      importWitnesses.set(id, {
+        windowId: id,
+        incognito: false,
+        pinned: [...pinned, ...previous.values()],
+      });
       if (previous.size) {
         const otherPins = pinned.filter((t) => {
           const chain = this.replacements.get(t.id);
@@ -964,10 +975,7 @@ export class PinManager {
     }
     const witnesses = this.deps
       .windows()
-      .map(
-        ({ id, incognito }) =>
-          windows.find((w) => w.windowId === id) ?? this.restoreWindow(id, incognito),
-      );
+      .map(({ id, incognito }) => importWitnesses.get(id) ?? this.restoreWindow(id, incognito));
     return resolveLayouts(layouts, windows, witnesses, onHeldCandidate).matches;
   }
 
@@ -3060,7 +3068,10 @@ export class PinManager {
         // Waited its maximum: matched on its own, now (and again on a later change if not).
         late = this.matchOneLate(windowId, tabs);
         if (late) this.lateDone.add(windowId);
-        else if (this.contenders.add(windowId)) this.lateDirty = true;
+        else if (!this.contenders.has(windowId)) {
+          this.contenders.add(windowId);
+          this.lateDirty = true;
+        }
       }
       if (this.restartMatched.has(windowId)) late = this.pairDormant(windowId, tabs) || late;
     }

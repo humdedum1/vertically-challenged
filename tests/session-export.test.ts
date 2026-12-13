@@ -61,6 +61,49 @@ describe('session export', () => {
     expect(sessionToMarkdown(s)).toContain('- [https://c.example/](https://c.example/)');
   });
 
+  it('falls back to the URL when the tab title is omitted', () => {
+    const s = {
+      ...session,
+      windows: [{ groups: [], tabs: [{ url: 'https://c.example/', pinned: false, group: null }] }],
+    } as unknown as Session;
+    expect(sessionToMarkdown(s)).toContain('- [https://c.example/](https://c.example/)');
+  });
+
+  it('escapes strikethrough markers in exported text', () => {
+    const s = {
+      ...session,
+      name: '~~Trip~~',
+      windows: [
+        {
+          groups: [{ title: '~~Hotels~~', color: 'blue', collapsed: false }],
+          tabs: [{ url: 'https://a.example/~hotel', title: '~~Hotel~~', pinned: false, group: 0 }],
+        },
+      ],
+    } as unknown as Session;
+    const md = sessionToMarkdown(s);
+    expect(md).toContain('# \\~\\~Trip\\~\\~');
+    expect(md).toContain('### \\~\\~Hotels\\~\\~');
+    expect(md).toContain('- [\\~\\~Hotel\\~\\~](https://a.example/~hotel)');
+  });
+
+  it('keeps Markdown links intact when a title or URL ends in a backslash', () => {
+    const s = {
+      ...session,
+      windows: [
+        {
+          groups: [],
+          tabs: [
+            { url: 'https://a.example/', title: 'Hotel\\', pinned: false, group: null },
+            { url: 'https://b.example/path\\', title: '', pinned: false, group: null },
+          ],
+        },
+      ],
+    } as unknown as Session;
+    const md = sessionToMarkdown(s);
+    expect(md).toContain('- [Hotel\\\\](https://a.example/)');
+    expect(md).toContain('- [https://b.example/path\\\\](https://b.example/path%5C)');
+  });
+
   it('renders heading markers, emphasis, backticks and entities literally', () => {
     const s = {
       id: 's3',

@@ -99,6 +99,7 @@ let session: Record<string, unknown>;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  api.tabGroups.query.mockReset();
   api.storage.local.get.mockReset();
   reads = { 1: W1, 3: W3 };
   all = [...W1, ...W3];
@@ -175,22 +176,57 @@ it('keeps cached group headers when the group read rejects on a flush retry (#18
   expect(await latestGroups()).toEqual([cached]);
 
   const updated = { ...cached, title: 'Updated', color: 'red' as const };
-  api.tabGroups.query
-    .mockResolvedValueOnce([updated])
-    .mockRejectedValueOnce(new Error('Query failed'));
+  api.tabGroups.query.mockResolvedValueOnce([updated]).mockRejectedValue(new Error('Query failed'));
   const failure = vi.spyOn(TabStore.prototype, 'apply').mockImplementationOnce(() => {
     throw new Error('Apply failed');
   });
   const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     emit(api.tabGroups.onUpdated, updated);
-    await advance(100);
-    expect(api.tabGroups.query.mock.calls).toEqual([[{}], [{ windowId: 1 }], [{ windowId: 1 }]]);
+    await advance(5_000);
+    expect(api.tabGroups.query.mock.calls).toEqual([
+      [{}],
+      [{ windowId: 1 }],
+      [{ windowId: 1 }],
+      [{ windowId: 1 }],
+    ]);
     expect(await latestGroups()).toEqual([cached]);
   } finally {
     failure.mockRestore();
     logged.mockRestore();
   }
+});
+
+it('refreshes edited group headers after one rejected query without another event', async () => {
+  const cached = group(10, { title: 'Work', color: 'blue' });
+  reads[1] = W1.map((tab) => ({ ...tab, groupId: cached.id }));
+  all = [...reads[1], ...W3];
+  api.tabGroups.query.mockResolvedValueOnce([cached]);
+  const w = await boot();
+  await w.ids(1);
+
+  const updated = group(10, { title: 'Updated', color: 'red' });
+  api.tabGroups.query
+    .mockRejectedValueOnce(new Error('Query failed'))
+    .mockResolvedValueOnce([updated]);
+  emit(api.tabGroups.onUpdated, updated);
+  await advance(16);
+  expect(w.messages().filter((m) => m.type === 'patch' && m.patch.groups !== undefined)).toEqual(
+    [],
+  );
+  await w.ids(1);
+  expect(
+    w
+      .messages()
+      .filter((m) => m.type === 'snapshot' && m.windowId === 1)
+      .at(-1)?.groups,
+  ).toEqual([cached]);
+
+  await advance();
+  expect(api.tabGroups.query.mock.calls).toEqual([[{}], [{ windowId: 1 }], [{ windowId: 1 }]]);
+  expect(
+    w.messages().find((m) => m.type === 'patch' && m.patch.groups !== undefined)?.patch.groups,
+  ).toEqual([updated]);
 });
 
 it('keeps a window whose targeted read fails, and repairs only that window from a fallback', async () => {

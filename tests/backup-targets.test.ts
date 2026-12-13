@@ -457,16 +457,18 @@ describe('oxicloud', () => {
 
   // OxiCloud resolves `/webdav/<drive-root name>/x` to `<drive root>/x` (legacy bookmark tolerance),
   // so these folders would not be the folder the user entered.
-  it.each(['Personal', 'Personal/Backups', 'Personal /Backups'])(
-    'does not treat the personal-drive root name as a folder: %s',
-    async (folder) => {
-      const { f, calls } = fake(route);
-      contains.mockReset().mockResolvedValue(true);
-      vi.stubGlobal('fetch', f);
-      await expect(configuredTarget(folder).list?.()).rejects.toThrow(/personal drive/);
-      expect(calls.map((c) => c.method)).toEqual(['PROPFIND', 'PROPFIND']);
-    },
-  );
+  it.each([
+    ['Personal', /personal drive/],
+    ['Personal/Backups', /personal drive/],
+    ['Personal /Backups', /folder name has leading or trailing spaces/],
+    ['/ Personal/Backups', /folder name has leading or trailing spaces/],
+  ])('does not treat the personal-drive root name as a folder: %s', async (folder, message) => {
+    const { f, calls } = fake(route);
+    contains.mockReset().mockResolvedValue(true);
+    vi.stubGlobal('fetch', f);
+    await expect(configuredTarget(folder).list?.()).rejects.toThrow(message);
+    expect(calls.map((c) => c.method)).toEqual(['PROPFIND', 'PROPFIND']);
+  });
 
   it('ignores padding around the reported drive name', async () => {
     const { f } = fake((c) =>
@@ -935,6 +937,27 @@ describe('s3 redirects (#63)', () => {
     expect(signed(calls).every((c) => new URL(c.url).origin === 'https://s3.example.com')).toBe(
       true,
     );
+  });
+
+  it('names only the destination host of an unverified download redirect', async () => {
+    const { calls, f } = fake((c) =>
+      c.method === 'HEAD'
+        ? followedTo('https://user:pass@s3.example.com/final?token=secret')
+        : opaqueRedirect(),
+    );
+    await expect(s3Target(cfg, f, now).get?.('a.vcb')).rejects.toThrow(
+      /^S3 endpoint redirected to s3\.example\.com, but its new address couldn’t be checked, so the login was not sent\. Check the endpoint and region$/,
+    );
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD']);
+    expect(signed(calls)).toHaveLength(1);
+  });
+
+  it('reports a malformed redirect Location as an unchecked address', async () => {
+    const { calls, f } = fake(() => redirectTo('https://[invalid'));
+    await expect(s3Target(cfg, f, now).get?.('a.vcb')).rejects.toThrow(
+      /^S3 endpoint redirected the request and its new address couldn’t be checked, so the login was not sent\. Check the endpoint and region$/,
+    );
+    expect(calls).toHaveLength(1);
   });
 
   it.each([

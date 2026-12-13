@@ -242,12 +242,12 @@ html[data-skin="glass"] #app .row {
 
 /* Rows: soft fill and primary glow on hover, a 16% primary fill when selected. No blur filters. */
 html[data-skin="glass"] #app .row:hover {
-  background: color-mix(in srgb, var(--mOnSurface) 6%, transparent);
+  background-color: color-mix(in srgb, var(--mOnSurface) 6%, transparent);
   box-shadow: inset 0 0 10px color-mix(in srgb, var(--mPrimary) 14%, transparent);
 }
 
 html[data-skin="glass"] #app .row.selected {
-  background: color-mix(in srgb, var(--mPrimary) 16%, transparent);
+  background-color: color-mix(in srgb, var(--mPrimary) 16%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mPrimary) 45%, transparent);
 }
 

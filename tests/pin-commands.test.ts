@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CommandDeps } from '../src/background/commands';
+import { startBackground } from '../src/background/index';
 import { runPinCommand } from '../src/background/pins/commands';
 import { ALIVE_KEY, PinManager, type PinManagerDeps } from '../src/background/pins/pin-manager';
 import { ChangeSet, TabStore } from '../src/background/tab-store';
@@ -11,7 +12,7 @@ import {
   type PinItem,
   type WindowLayout,
 } from '../src/shared/layout';
-import type { PinMessage } from '../src/shared/protocol';
+import { PANEL_PORT_NAME, type PinMessage, type WorkerMessage } from '../src/shared/protocol';
 import type { TabInfo, WindowInfo } from '../src/shared/types';
 import { tab } from './helpers';
 
@@ -23,13 +24,64 @@ vi.mock('../src/shared/browser-urls', async (importOriginal) => ({
   },
 }));
 
-const browserTabs = vi.hoisted(() => ({
-  get: vi.fn(),
-  query: vi.fn(),
-  update: vi.fn(),
-  remove: vi.fn(),
-}));
-vi.mock('wxt/browser', () => ({ browser: { tabs: browserTabs } }));
+const browserApi = vi.hoisted(() => {
+  const event = () => ({ addListener: vi.fn() });
+  const area = () => ({
+    get: vi.fn(async (_key: unknown): Promise<Record<string, unknown>> => ({})),
+    set: vi.fn(async () => {}),
+    remove: vi.fn(async () => {}),
+  });
+  return {
+    tabs: {
+      get: vi.fn(),
+      query: vi.fn(),
+      update: vi.fn(),
+      remove: vi.fn(),
+      onReplaced: event(),
+      onAttached: event(),
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      onActivated: event(),
+      onMoved: event(),
+      onDetached: event(),
+    },
+    windows: {
+      getAll: vi.fn(),
+      onCreated: event(),
+      onRemoved: event(),
+      onFocusChanged: event(),
+    },
+    tabGroups: {
+      query: vi.fn(async () => []),
+      onCreated: event(),
+      onUpdated: event(),
+      onRemoved: event(),
+      onMoved: event(),
+    },
+    runtime: {
+      id: 'fixture-extension',
+      getManifest: () => ({ version: '1.0.0' }),
+      onStartup: event(),
+      onInstalled: event(),
+      onMessage: event(),
+      onConnect: event(),
+    },
+    alarms: {
+      get: vi.fn(async () => undefined),
+      clear: vi.fn(async () => {}),
+      create: vi.fn(async () => {}),
+      onAlarm: event(),
+    },
+    storage: { local: area(), session: area(), sync: area(), onChanged: event() },
+    action: { onClicked: event(), setBadgeText: vi.fn(async () => {}) },
+    sidePanel: { setPanelBehavior: vi.fn(async () => {}) },
+    contextMenus: { onClicked: event() },
+    commands: { onCommand: event() },
+  };
+});
+vi.mock('wxt/browser', () => ({ browser: browserApi }));
+const browserTabs = browserApi.tabs;
 
 const ID = (n: number) => `l${String(n).padStart(10, '0')}`;
 const IT = (c: string) => `i${c.repeat(10)}`;
@@ -603,6 +655,23 @@ describe('pinRemove', () => {
     expect(items(s.pins.layoutOf(1))).toEqual([[IT('c'), null]]);
   });
 
+  it.each(['rejected', 'silently refused'])(
+    'returns a notice when a selected Firefox tab close is %s',
+    async (outcome) => {
+      platform.firefox = true;
+      const s = two();
+      await s.flush();
+      const remove = vi.spyOn(s.deps.chrome.tabs, 'remove');
+      if (outcome === 'rejected') remove.mockRejectedValueOnce(new Error('Close rejected'));
+      else remove.mockResolvedValueOnce(undefined);
+
+      await expect(s.run({ type: 'pinCloseSelection', tabIds: [1, 2] })).resolves.toBe(
+        'Some tabs could not be closed.',
+      );
+      expect(s.order(1)).toEqual([1, 3]);
+    },
+  );
+
   it('keeps a selected pin closed independently after Stay during a later Firefox prompt', async () => {
     platform.firefox = true;
     const s = two();
@@ -624,6 +693,48 @@ describe('pinRemove', () => {
       [IT('c'), null],
     ]);
   });
+});
+
+it('forwards the Firefox selection close notice to the requesting panel port', async () => {
+  platform.firefox = true;
+  const selected = { ...pinned(1, 1, 'https://a.com/'), index: 0 };
+  const survivor = { ...tab(2, { windowId: 1, active: true }), index: 1 };
+  browserApi.windows.getAll.mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
+  browserApi.storage.session.get.mockResolvedValue({ [ALIVE_KEY]: true });
+  browserTabs.query.mockReset().mockResolvedValue([selected, survivor]);
+  browserTabs.get.mockReset().mockResolvedValue(selected);
+  browserTabs.remove.mockReset().mockResolvedValue(undefined); // Firefox fulfills the request after Stay.
+  startBackground();
+
+  const subscribePanel = async () => {
+    const port = {
+      name: PANEL_PORT_NAME,
+      sender: { id: browserApi.runtime.id },
+      postMessage: vi.fn<(message: WorkerMessage) => void>(),
+      onMessage: { addListener: vi.fn<(receive: (message: unknown) => Promise<void>) => void>() },
+      onDisconnect: { addListener: vi.fn() },
+    };
+    browserApi.runtime.onConnect.addListener.mock.lastCall?.[0](port);
+    const receive = port.onMessage.addListener.mock.lastCall?.[0];
+    if (!receive) throw new Error('Missing panel message listener');
+    await receive({ type: 'subscribe', windowId: 1 });
+    port.postMessage.mockClear();
+    return { port, receive };
+  };
+  const { port, receive } = await subscribePanel();
+  const { port: otherPort } = await subscribePanel();
+
+  await receive({ type: 'pinCloseSelection', tabIds: [selected.id] } satisfies PinMessage);
+
+  expect(browserTabs.remove).toHaveBeenCalledWith([selected.id]);
+  expect(port.postMessage).toHaveBeenCalledWith({
+    type: 'notice',
+    level: 'info',
+    text: 'Some tabs could not be closed.',
+  });
+  expect(otherPort.postMessage).not.toHaveBeenCalledWith(
+    expect.objectContaining({ type: 'notice' }),
+  );
 });
 
 describe('pinHome / pinSetHome', () => {

@@ -251,13 +251,13 @@ export function startBackground(): void {
     }
   }
 
-  async function queryGroups(windowId: number): Promise<GroupInfo[]> {
+  async function queryGroups(windowId: number): Promise<GroupInfo[] | undefined> {
     try {
       return (await browser.tabGroups.query({ windowId }))
         .map(toGroupInfo)
         .sort((a, b) => a.id - b.id);
     } catch {
-      return [];
+      return undefined;
     }
   }
 
@@ -359,7 +359,10 @@ export function startBackground(): void {
           if (result.completeOrder) completeOrders.add(w);
           if (result.complete) completeReads.add(w);
         }),
-        ...[...changes.groupWindows].map(async (w) => groups.set(w, await queryGroups(w))),
+        ...[...changes.groupWindows].map(async (w) => {
+          const result = await queryGroups(w);
+          if (result !== undefined) groups.set(w, result);
+        }),
       ]);
       // A failed read is not absence: only the browser's missing-window error is (#61).
       const failed = [...changes.resync].filter(

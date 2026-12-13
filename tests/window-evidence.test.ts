@@ -2,9 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
 import { ALIVE_KEY } from '../src/background/pins/pin-manager';
 import { fallbackRepairs, HELD_KEY, REPAIR_ALARM, windowGone } from '../src/background/read-repair';
+import { createSyncPublisher } from '../src/background/sync/publisher';
 import { TabStore } from '../src/background/tab-store';
 import { LAYOUTS_KEY, type LayoutStore } from '../src/shared/layout';
-import type { TabInfo } from '../src/shared/types';
+import type { GroupInfo, TabInfo } from '../src/shared/types';
+import { group } from './helpers';
 
 // Issue #61, case 2: a failed or partial read is not evidence that tabs or a window are gone.
 
@@ -40,7 +42,7 @@ const api = vi.hoisted(() => {
       onFocusChanged: event(),
     },
     tabGroups: {
-      query: vi.fn(async () => []),
+      query: vi.fn(async (_query: { windowId?: number }): Promise<GroupInfo[]> => []),
       onCreated: event(),
       onUpdated: event(),
       onRemoved: event(),
@@ -68,6 +70,7 @@ const api = vi.hoisted(() => {
   };
 });
 vi.mock('wxt/browser', () => ({ browser: api }));
+vi.mock('../src/background/sync/publisher', { spy: true });
 
 type Raw = TabInfo & { index: number };
 const tab = (id: number, windowId: number, index: number): Raw => ({
@@ -96,6 +99,7 @@ let session: Record<string, unknown>;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  api.storage.local.get.mockReset();
   reads = { 1: W1, 3: W3 };
   all = [...W1, ...W3];
   session = { [ALIVE_KEY]: true };
@@ -154,6 +158,40 @@ async function boot() {
   const touchW3 = () => emit(api.tabs.onAttached, 301, { newWindowId: 3, newPosition: 0 });
   return { ids, messages, touchW3, panel };
 }
+
+it('keeps cached group headers when the group read rejects on a flush retry (#185)', async () => {
+  const cached = group(10, { title: 'Work', color: 'blue' });
+  reads[1] = W1.map((tab) => ({ ...tab, groupId: cached.id }));
+  all = [...reads[1], ...W3];
+  api.tabGroups.query.mockResolvedValueOnce([cached]);
+  const w = await boot();
+  const latestGroups = async () => {
+    await w.ids(1);
+    return w
+      .messages()
+      .filter((m) => m.type === 'snapshot' && m.windowId === 1)
+      .at(-1)?.groups;
+  };
+  expect(await latestGroups()).toEqual([cached]);
+
+  const updated = { ...cached, title: 'Updated', color: 'red' as const };
+  api.tabGroups.query
+    .mockResolvedValueOnce([updated])
+    .mockRejectedValueOnce(new Error('Query failed'));
+  const failure = vi.spyOn(TabStore.prototype, 'apply').mockImplementationOnce(() => {
+    throw new Error('Apply failed');
+  });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    emit(api.tabGroups.onUpdated, updated);
+    await advance(100);
+    expect(api.tabGroups.query.mock.calls).toEqual([[{}], [{ windowId: 1 }], [{ windowId: 1 }]]);
+    expect(await latestGroups()).toEqual([cached]);
+  } finally {
+    failure.mockRestore();
+    logged.mockRestore();
+  }
+});
 
 it('keeps a window whose targeted read fails, and repairs only that window from a fallback', async () => {
   const w = await boot();
@@ -467,6 +505,28 @@ describe('restart matching sees every window the startup read found (#110)', () 
     api.windows.getAll.mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
     const bindings = await coldStart();
     expect(bindings).toContainEqual({ windowId: 1, layoutId: 'l0000000001' });
+  });
+
+  it('reports a listed window with a held empty snapshot to the sync publisher', async () => {
+    const layoutId = 'l0000000001';
+    all = [...W1];
+    reads[3] = undefined;
+    api.storage.local.get.mockImplementation(async (key) =>
+      key === LAYOUTS_KEY
+        ? { [LAYOUTS_KEY]: { ...structuredClone(work), bindings: [{ windowId: 3, layoutId }] } }
+        : {},
+    );
+
+    const w = await boot();
+    expect(await w.ids(3)).toEqual([]);
+    const held = vi.mocked(createSyncPublisher).mock.lastCall?.[0].held;
+    expect(await held?.()).toEqual(new Set([layoutId]));
+
+    reads[3] = W3;
+    emit(api.alarms.onAlarm, { name: REPAIR_ALARM });
+    await advance();
+    expect(await w.ids(3)).toEqual([301]);
+    expect(await held?.()).toEqual(new Set());
   });
 });
 

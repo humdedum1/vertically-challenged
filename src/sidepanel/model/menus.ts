@@ -24,7 +24,10 @@ export interface TabMenuContext {
   target: TabInfo;
   /** What actions apply to: the selection if the target is in it, else just the target. */
   tabs: TabInfo[];
+  /** Tabs in the target window. */
   allTabs: readonly TabInfo[];
+  /** Provides tab order for selections spanning other windows. */
+  tabsOfWindow?: (windowId: number) => readonly TabInfo[];
   essentialsCount: number;
   pinned: readonly PinNode[];
   groups: readonly GroupInfo[];
@@ -58,9 +61,6 @@ const SEP: MenuItem = { type: 'separator' };
 export function tabMenu(c: TabMenuContext): MenuItem[] {
   const ids = c.tabs.map((t) => t.id);
   const selected = new Set(ids);
-  const hasOtherWindow = c.tabs.some((tab) => tab.windowId !== c.target.windowId);
-  // Only the target window's strip is in this menu context. The worker checks the others.
-  const canMove = (edge: Edge) => hasOtherWindow || canMoveToEdge(c.allTabs, c.tabs, edge);
   const allPinned = c.tabs.every((t) => t.pinned);
   const allMuted = c.tabs.every((t) => t.muted);
   const anyGrouped = c.tabs.some((t) => t.groupId !== -1);
@@ -74,6 +74,12 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
   const anyIncognito = c.tabs.some((t) => t.incognito);
   const bookmarkable = c.tabs.filter((t) => !t.incognito && isBookmarkableUrl(t.url));
   const suspendable = c.tabs.filter((t) => !t.discarded).map((t) => t.id);
+  const canMoveSelectionToEdge = (edge: Edge) =>
+    [...new Set(c.tabs.map((tab) => tab.windowId))].some((windowId) => {
+      const windowTabs = windowId === c.target.windowId ? c.allTabs : c.tabsOfWindow?.(windowId);
+      // Without that window's strip, leave Move available: the worker checks each live strip.
+      return windowTabs === undefined || canMoveToEdge(windowTabs, c.tabs, edge);
+    });
   const host = hostOf(c.target.url);
   const listed = host !== null && c.whitelist.includes(host);
   const covered = host !== null && !listed && matchesHostPattern(c.target.url, c.whitelist);
@@ -221,13 +227,13 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
               {
                 type: 'item' as const,
                 label: 'Move to start',
-                disabled: !canMove('start'),
+                disabled: !canMoveSelectionToEdge('start'),
                 onselect: () => c.send({ type: 'moveToEdge', tabIds: ids, edge: 'start' }),
               },
               {
                 type: 'item' as const,
                 label: 'Move to end',
-                disabled: !canMove('end'),
+                disabled: !canMoveSelectionToEdge('end'),
                 onselect: () => c.send({ type: 'moveToEdge', tabIds: ids, edge: 'end' }),
               },
             ],

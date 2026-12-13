@@ -228,6 +228,47 @@ it('shows Firefox native tab actions and routes single-tab and multi-select comm
   ]);
 });
 
+it.each([
+  { first: 0, second: 0, start: true, end: false },
+  { first: 2, second: 2, start: false, end: true },
+  { first: 0, second: 2, start: false, end: false },
+  { first: 2, second: 0, start: false, end: false },
+] as const)(
+  'sets Firefox move-to-edge availability for tabs at $first and $second in separate windows',
+  ({ first, second, start, end }) => {
+    platform.firefox = true;
+    const firstWindow = [tab(1), tab(2), tab(3)] as const;
+    const secondWindow = [
+      tab(4, { windowId: 2 }),
+      tab(5, { windowId: 2 }),
+      tab(6, { windowId: 2 }),
+    ] as const;
+    const items = tabMenu({
+      target: firstWindow[first],
+      tabs: [firstWindow[first], secondWindow[second]],
+      allTabs: firstWindow,
+      tabsOfWindow: (windowId) => (windowId === 1 ? firstWindow : secondWindow),
+      essentialsCount: 0,
+      pinned: [],
+      groups: [],
+      windows: [],
+      homeWindowId: 1,
+      whitelist: [],
+      send: () => {},
+      onNewGroup: () => {},
+      onWhitelist: () => {},
+    });
+    const moveMenu = items.find((item) => item.type === 'submenu' && item.label === 'Move tab');
+    expect(moveMenu).toMatchObject({
+      type: 'submenu',
+      items: [
+        { type: 'item', label: 'Move to start', disabled: start },
+        { type: 'item', label: 'Move to end', disabled: end },
+      ],
+    });
+  },
+);
+
 it('disables bookmarking and reopening closed tabs in incognito on Firefox', () => {
   platform.firefox = true;
   const sent: PanelMessage[] = [];

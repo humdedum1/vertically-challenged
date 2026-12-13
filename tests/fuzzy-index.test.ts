@@ -215,7 +215,7 @@ describe('FuzzyIndex.search', () => {
     expect(ix.search('a', 10).map((h) => h.id)).toEqual([2, 1]);
   });
 
-  it('perf guard: 1,500 docs, two-token query under 5 ms on average', () => {
+  it('perf guard: 1,500 docs, two-token query under 5 ms in the median batch', () => {
     const words = [
       'react',
       'svelte',
@@ -236,11 +236,15 @@ describe('FuzzyIndex.search', () => {
       ),
     );
     const ix = index(docs);
-    ix.search('git pull');
-    const runs = 50;
-    const t0 = performance.now();
-    for (let i = 0; i < runs; i++) ix.search('git pull');
-    const avg = (performance.now() - t0) / runs;
-    expect(avg).toBeLessThan(5);
+    const searchesPerBatch = 10;
+    for (let i = 0; i < searchesPerBatch; i++) ix.search('git pull');
+
+    // Use the median of five batch averages to absorb occasional worker stalls.
+    const batchAverages = Array.from({ length: 5 }, () => {
+      const start = performance.now();
+      for (let i = 0; i < searchesPerBatch; i++) ix.search('git pull');
+      return (performance.now() - start) / searchesPerBatch;
+    }).sort((a, b) => a - b);
+    expect(batchAverages[2]).toBeLessThan(5);
   });
 });

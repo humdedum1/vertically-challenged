@@ -184,12 +184,17 @@ async function redirectTarget(
   fetcher: Fetch,
   signal?: AbortSignal | null,
 ): Promise<{ url: string; status: number; verified: boolean } | null> {
-  if (res.type !== 'opaqueredirect')
-    return {
-      url: new URL(res.headers.get('location') ?? '', from).href,
-      status: res.status,
-      verified: true,
-    };
+  if (res.type !== 'opaqueredirect') {
+    try {
+      return {
+        url: new URL(res.headers.get('location') ?? '', from).href,
+        status: res.status,
+        verified: true,
+      };
+    } catch {
+      return null;
+    }
+  }
   try {
     signal?.throwIfAborted();
     const probe = await fetcher(from, {
@@ -544,8 +549,12 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
     // names the drive (`/webdav/Personal/x` is `<drive root>/x`, not `<drive root>/Personal/x`), so
     // a folder named like the drive would write and list somewhere other than the folder entered.
     // It matches case-sensitively, so only padding is ignored here.
-    if (davPath(url, root)?.[1]?.trim() === driveName)
+    const folderName = davPath(url, root)?.[1];
+    if (folderName?.trim() === driveName) {
+      if (folderName !== driveName)
+        throw new Error('The first OxiCloud folder name has leading or trailing spaces.');
       throw new Error('Choose a folder inside the OxiCloud personal drive, below its root.');
+    }
   }
   let layout: Promise<void> | undefined;
   return webdavTarget({ ...c, url }, async (u, init) => {

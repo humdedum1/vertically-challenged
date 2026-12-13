@@ -5,13 +5,13 @@ const esc = (s: string): string =>
 /** Markdown link text: brackets and a leading character that could start markup. */
 const mdText = (s: string): string =>
   s
-    .replace(/[[\]\\<`*_&]/g, '\\$&')
+    .replace(/[[\]\\<`*_&~]/g, '\\$&')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^#|#$/g, '\\$&');
 /** A URL that can sit inside ( ) of a Markdown link. */
 const mdUrl = (u: string): string =>
-  u.replace(/[()\s]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+  u.replace(/[()\\\s]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
 
 /** Script-capable schemes would become clickable payloads in the exported file. */
 const exportable = (t: { url: string }): boolean => {
@@ -33,7 +33,8 @@ export function sessionToMarkdown(s: Session): string {
       sections.set(t.group, [...(sections.get(t.group) ?? []), t]);
     for (const [g, tabs] of sections) {
       if (g !== null) out.push(`### ${mdText(w.groups[g]?.title ?? '') || 'Group'}`, '');
-      for (const t of tabs) out.push(`- [${mdText(t.title) || mdText(t.url)}](${mdUrl(t.url)})`);
+      for (const t of tabs)
+        out.push(`- [${mdText(t.title ?? '') || mdText(t.url)}](${mdUrl(t.url)})`);
       out.push('');
     }
   });

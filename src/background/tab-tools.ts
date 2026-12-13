@@ -4,6 +4,7 @@ export interface ToolTab {
   index: number;
   url?: string;
   pendingUrl?: string;
+  cookieStoreId?: string;
   title?: string;
   pinned: boolean;
   active: boolean;
@@ -20,6 +21,13 @@ export function isMissingTabError(err: unknown): boolean {
 /** The URL without its #fragment, so in-page anchors of one page count as duplicates. */
 const pageOf = (t: ToolTab): string => (t.pendingUrl || t.url || '').replace(/#.*$/, '');
 
+/** A page is a duplicate only within the same Firefox container. */
+function duplicateKey(tab: ToolTab): string {
+  const page = pageOf(tab);
+  if (!page || isNewTabUrl(page) || page === 'about:blank') return '';
+  return JSON.stringify([tab.cookieStoreId ?? '', page]);
+}
+
 /**
  * Tabs to close so each page is open once. The kept copy is the active tab, else a pinned
  * one, else the leftmost; pinned tabs are never closed. Blank pages aren't duplicates.
@@ -35,25 +43,28 @@ export function duplicateTabIds(
     const allowedPages = new Set(
       tabs
         .filter((t) => t.id !== undefined && selected.has(t.id))
-        .map(pageOf)
-        .filter((page) => page && !isNewTabUrl(page) && page !== 'about:blank'),
+        .map(duplicateKey)
+        .filter(Boolean),
     );
     return tabs
       .filter(
         (t) =>
-          t.id !== undefined && !t.pinned && !selected.has(t.id) && allowedPages.has(pageOf(t)),
+          t.id !== undefined &&
+          !t.pinned &&
+          !selected.has(t.id) &&
+          allowedPages.has(duplicateKey(t)),
       )
       .map((t) => t.id as number);
   }
   const keep = new Map<string, ToolTab>();
   const rank = (t: ToolTab) => (t.active ? 0 : t.pinned ? 1 : 2);
   for (const t of [...tabs].sort((a, b) => rank(a) - rank(b) || a.index - b.index)) {
-    const page = pageOf(t);
-    if (page && !isNewTabUrl(page) && page !== 'about:blank' && !keep.has(page)) keep.set(page, t);
+    const key = duplicateKey(t);
+    if (key && !keep.has(key)) keep.set(key, t);
   }
   const kept = new Set(keep.values());
   return tabs
-    .filter((t) => t.id !== undefined && !t.pinned && !kept.has(t) && keep.has(pageOf(t)))
+    .filter((t) => t.id !== undefined && !t.pinned && !kept.has(t) && keep.has(duplicateKey(t)))
     .map((t) => t.id as number);
 }
 

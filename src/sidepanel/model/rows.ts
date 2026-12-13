@@ -397,6 +397,7 @@ export function buildPanelRows(
     }
     rows.push(...top);
 
+    // Managed pins follow saved layout order, including after native strip edge moves.
     rows.push(...pinnedTreeRows(layout.pinned, windowId, itemTabs, offset));
     let strays = 0;
     for (const t of w.tabs) {

@@ -60,6 +60,7 @@ const SEP: MenuItem = { type: 'separator' };
 
 export function tabMenu(c: TabMenuContext): MenuItem[] {
   const ids = c.tabs.map((t) => t.id);
+  const selected = new Set(ids);
   const allPinned = c.tabs.every((t) => t.pinned);
   const allMuted = c.tabs.every((t) => t.muted);
   const anyGrouped = c.tabs.some((t) => t.groupId !== -1);
@@ -76,7 +77,8 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
   const canMoveSelectionToEdge = (edge: Edge) =>
     [...new Set(c.tabs.map((tab) => tab.windowId))].some((windowId) => {
       const windowTabs = windowId === c.target.windowId ? c.allTabs : c.tabsOfWindow?.(windowId);
-      return windowTabs !== undefined && canMoveToEdge(windowTabs, c.tabs, edge);
+      // Without that window's strip, leave Move available: the worker checks each live strip.
+      return windowTabs === undefined || canMoveToEdge(windowTabs, c.tabs, edge);
     });
   const host = hostOf(c.target.url);
   const listed = host !== null && c.whitelist.includes(host);
@@ -291,7 +293,7 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
                 {
                   type: 'item' as const,
                   label: 'Select all tabs',
-                  disabled: c.allTabs.length <= 1 || c.tabs.length >= c.allTabs.length,
+                  disabled: c.allTabs.length <= 1 || c.allTabs.every((tab) => selected.has(tab.id)),
                   onselect: () => c.onSelectAll?.(),
                 },
               ]

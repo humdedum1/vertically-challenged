@@ -326,9 +326,14 @@ try {
     assert.equal(await sidebarOpen(), true);
   });
   await check('event page suspends when idle and wakes for the panel', async () => {
-    // Leaving the panel drops its port, so nothing keeps the background page alive.
+    // The shortcut check leaves a second panel in the sidebar. Close both panel
+    // documents so neither can reconnect and wake the event page during polling.
+    assert.equal(
+      await inChrome('w.SidebarController.hide(); return w.SidebarController.isOpen;'),
+      false,
+      'sidebar closed before waiting for idle',
+    );
     await driver.get('about:blank');
-    await inChrome('await new Promise((r) => setTimeout(r, 1)); return 1;');
     // Firefox restarts its idle timer on every event; a loaded CI machine can take a while.
     const end = Date.now() + 60000;
     let state = '';
@@ -1005,27 +1010,45 @@ try {
     );
 
   // The native prompt is Firefox chrome, so answer it without sending a WebExtension event.
-  const answerClosePrompt = async (leave) => {
+  const answerClosePrompt = async (tabId, leave) => {
+    const targetBrowser = `
+      const tab = w.gBrowser.tabs.find((tab) => ext.tabManager.getWrapper(tab)?.id === ${tabId});
+      const browser = tab?.linkedBrowser;
+    `;
     await waitFor(async () => {
       const result = await inChrome(`
-        for (const tab of w.gBrowser.tabs) {
-          if (!tab.linkedBrowser.currentURI.spec.endsWith('/pin-close-prompt')) continue;
-          const box = w.gBrowser.getTabDialogBox(tab.linkedBrowser);
-          const dialogs = [...box.getContentDialogManager()._dialogs, ...box.getTabDialogManager()._dialogs];
-          for (const dialog of dialogs) {
-            const prompt = dialog._frame.contentDocument.querySelector('dialog');
-            if (!prompt) continue;
-            prompt.${leave ? 'acceptDialog' : 'cancelDialog'}();
-            return true;
-          }
+        ${targetBrowser}
+        if (!browser) return false;
+        const box = w.gBrowser.getTabDialogBox(browser);
+        const dialogs = [...box.getContentDialogManager()._dialogs, ...box.getTabDialogManager()._dialogs];
+        for (const dialog of dialogs) {
+          // Firefox queues the dialog before its document and buttons are ready.
+          if (dialog._isClosing || dialog._overlay.style.visibility !== 'inherit') continue;
+          const prompt = dialog._frame.contentDocument?.querySelector('dialog');
+          if (!prompt) continue;
+          prompt.${leave ? 'acceptDialog' : 'cancelDialog'}();
+          return true;
         }
         return false;
       `);
       if (result?.error) throw new Error(result.error);
       return result === true;
-    }).catch((err) => {
+    }, 15000).catch((err) => {
       throw new Error(`Waiting for Firefox close prompt: ${err.message}`);
     });
+    if (!leave) {
+      // Answering Stay starts dismissal. Wait for Firefox to finish permitUnload
+      // before checking the retained pin or trying to close the same tab again.
+      await waitFor(async () => {
+        const pending = await inChrome(`
+          ${targetBrowser}
+          if (!browser) throw new Error('Tab disappeared after Stay');
+          return new Promise((resolve) => browser.getInPermitUnload(resolve));
+        `);
+        if (pending?.error) throw new Error(pending.error);
+        return pending === false;
+      });
+    }
   };
   const savedPins = () =>
     inPanel(async () => {
@@ -1044,8 +1067,8 @@ try {
     assert(Number.isInteger(id), `Creating ${fixture.url}: ${id?.error}`);
     fixture.tabId = id;
     await waitFor(async () => {
-      const status = await inPanel(async (id) => (await browser.tabs.get(id)).status, id);
-      return status === 'complete';
+      const tab = await inPanel((id) => browser.tabs.get(id), id);
+      return tab.url === fixture.url && tab.status === 'complete';
     });
     return waitFor(async () => (await savedPins()).find((pin) => pin.tabId === id)).catch((err) => {
       throw new Error(`Waiting for saved pin ${id}: ${err.message}`);
@@ -1070,13 +1093,10 @@ try {
       selected.length ? [target.id, ...selected.map(({ id }) => id)] : [],
     );
     assert.equal(clicked, true);
+    const label = selected.length ? `Close tabs (${selected.length + 1})` : 'Close tab';
     const action = await waitFor(() =>
       driver
-        .findElements(
-          By.xpath(
-            "//*[@role='menuitem' and (normalize-space(.)='Close tab' or starts-with(normalize-space(.), 'Close tabs ('))]",
-          ),
-        )
+        .findElements(By.xpath(`//*[@role='menuitem' and normalize-space(.)='${label}']`))
         .then((items) => items[0]),
     );
     await action.click();
@@ -1116,8 +1136,7 @@ try {
     try {
       const pin = await launchPin(fixture);
       await clickPinClose(pin);
-      await answerClosePrompt(false);
-      await driver.sleep(400);
+      await answerClosePrompt(pin.tabId, false);
       assert.equal(await tabOpen(pin.tabId), true);
       assert.deepEqual(
         (await savedPins()).find(({ id }) => id === pin.id),
@@ -1125,7 +1144,7 @@ try {
       );
 
       await clickPinClose(pin);
-      await answerClosePrompt(true);
+      await answerClosePrompt(pin.tabId, true);
       await waitFor(async () => !(await tabOpen(pin.tabId)));
       await waitFor(async () => !(await savedPins()).some(({ id }) => id === pin.id));
     } finally {
@@ -1141,8 +1160,7 @@ try {
         const stay = await launchPin(fixtures[0]);
         const leave = await launchPin(fixtures[1]);
         await clickPinClose(stay, [leave]);
-        await answerClosePrompt(false);
-        await driver.sleep(400);
+        await answerClosePrompt(stay.tabId, false);
         assert.equal(await tabOpen(stay.tabId), true);
         assert.deepEqual(
           (await savedPins()).find(({ id }) => id === stay.id),

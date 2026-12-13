@@ -578,6 +578,30 @@ export function startBackground(): void {
     setTimeout(() => browser.tabs.onUpdated.removeListener(onLoaded), 30_000);
   }
 
+  const pendingPrivateNewTabs = new Set<number>();
+  // Browser-opened blank tabs (Ctrl+T, + button) are swapped for the configured new-tab URL.
+  // Not pinned ones: those are a pin reopening on its own new-tab home, and a swap unpins it.
+  function redirectNewTab(id: number, tab: Browser.tabs.Tab): void {
+    void settingsNow()
+      .then(async ({ tabs }) => {
+        if (!tabs.newTabUrl) return;
+        // A tab Chrome opened keeps the address bar focused even after navigating, so
+        // open the URL in a tab of our own (page focused) and close Chrome's blank one.
+        const next = await browser.tabs.create({
+          windowId: tab.windowId,
+          index: tab.index,
+          url: tabs.newTabUrl,
+          active: tab.active,
+        });
+        if (next.id === undefined) return;
+        if (tab.groupId !== undefined && tab.groupId !== -1)
+          await browser.tabs.group({ groupId: tab.groupId, tabIds: [next.id] });
+        await browser.tabs.remove(id);
+        focusPageSearch(next.id);
+      })
+      .catch((err: unknown) => console.debug('[vc] new tab redirect failed', err));
+  }
+
   browser.tabs.onCreated.addListener((tab) => {
     const info = toTabInfo(tab);
     if (info) {
@@ -588,32 +612,26 @@ export function startBackground(): void {
     void placeChildTab(tab).catch((err: unknown) =>
       console.debug('[vc] child tab placement failed', err),
     );
-    // Browser-opened blank tabs (Ctrl+T, + button) are swapped for the configured new-tab URL.
-    // Not pinned ones: those are a pin reopening on its own new-tab home, and a swap unpins it.
     const id = tab.id;
-    if (id !== undefined && !tab.pinned && isNewTabUrl(tab.pendingUrl ?? tab.url))
-      void settingsNow()
-        .then(async ({ tabs }) => {
-          if (!tabs.newTabUrl) return;
-          // A tab Chrome opened keeps the address bar focused even after navigating, so
-          // open the URL in a tab of our own (page focused) and close Chrome's blank one.
-          const next = await browser.tabs.create({
-            windowId: tab.windowId,
-            index: tab.index,
-            url: tabs.newTabUrl,
-            active: tab.active,
-          });
-          if (next.id === undefined) return;
-          if (tab.groupId !== undefined && tab.groupId !== -1)
-            await browser.tabs.group({ groupId: tab.groupId, tabIds: [next.id] });
-          await browser.tabs.remove(id);
-          focusPageSearch(next.id);
-        })
-        .catch((err: unknown) => console.debug('[vc] new tab redirect failed', err));
+    if (id === undefined || tab.pinned) return;
+    const url = tab.pendingUrl ?? tab.url;
+    if (isNewTabUrl(url)) redirectNewTab(id, tab);
+    // Firefox can publish the private new-tab URL only after creating an about:blank tab.
+    else if (import.meta.env.FIREFOX && tab.incognito && url === 'about:blank')
+      pendingPrivateNewTabs.add(id);
   });
   // Tab rules (Settings): kept in memory, refreshed from the settings below.
   let tabRules: TabRule[] = [];
-  browser.tabs.onUpdated.addListener((_id, changeInfo, tab) => {
+  browser.tabs.onUpdated.addListener((id, changeInfo, tab) => {
+    if (
+      import.meta.env.FIREFOX &&
+      (changeInfo.url !== undefined || changeInfo.status === 'complete') &&
+      pendingPrivateNewTabs.delete(id) &&
+      tab.incognito &&
+      !tab.pinned &&
+      isNewTabUrl(changeInfo.url)
+    )
+      redirectNewTab(id, tab);
     const unlinked = !import.meta.env.FIREFOX && changeInfo.groupId === -1;
     // Chromium can unlink pins and groups from already detached tabs during removal.
     if (tab.index < 0 && (changeInfo.pinned === false || unlinked)) return;
@@ -645,6 +663,7 @@ export function startBackground(): void {
     batcher.schedule();
   });
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
+    if (import.meta.env.FIREFOX) pendingPrivateNewTabs.delete(tabId);
     if (isWindowClosing) pins.onWindowClosing(windowId, closeSnapshot);
     pins.onTabRemoved(tabId, windowId, isWindowClosing);
     pins.keepAdoptedPin(tabId, null);

@@ -155,8 +155,8 @@ const inPanel = (fn, ...args) =>
  * CSS transitions never advance. On Firefox 143+ a section's `::details-content` transition
  * (block-size 0 -> auto) then stays at its start: the opened section is as high as its summary
  * and its buttons lie outside the scroll area, which WebDriver reports as "could not be
- * scrolled into view". The panel's reduced-motion rule does not cover that pseudo-element, so
- * switch the transition off here. Firefox 140 has no `::details-content` and is unaffected.
+ * scrolled into view". Disable the transition here regardless of the panel's motion preference.
+ * Firefox 140 has no `::details-content` and is unaffected.
  */
 async function clickCentered(el) {
   await driver.executeScript(

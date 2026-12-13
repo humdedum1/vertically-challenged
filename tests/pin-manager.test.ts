@@ -2249,6 +2249,28 @@ describe('PinManager window close', () => {
       }
     });
 
+    it('includes the import in the first successful write while a persist retry is pending', async () => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const t = setup({ windows: { 1: [] }, session: { [ALIVE_KEY]: true } });
+      const pins = new PinManager(t.deps);
+      await pins.loaded;
+      await settle();
+      t.local.sets.length = 0;
+      const attempt = vi.spyOn(t.local, 'set').mockRejectedValueOnce(new Error('Disk full'));
+
+      await pins.mutate(1, (l) => ({ ...l, name: 'Pending edit' }));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(attempt).toHaveBeenCalledTimes(1);
+      expect(t.local.sets).toEqual([]);
+
+      const imported = layout(99, [item('new', 'https://new.test/')], { name: 'Imported' });
+      expect(await pins.restoreBackupLayouts([imported])).toBe(1);
+      const firstWrite = parseLayoutStore(t.local.sets[0]?.[LAYOUTS_KEY]);
+      expect(firstWrite.layouts.map((l) => l.name)).toEqual(
+        expect.arrayContaining(['Pending edit', 'Imported']),
+      );
+    });
+
     it('does not write Recovery when it could not be read', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       const t = atCap({ [RECOVERY_KEY]: stored([layout(300, [item('r', 'https://r.com/')])]) });

@@ -1,3 +1,14 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmdirSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createBatcher } from '../src/background/batcher';
@@ -2179,25 +2190,63 @@ describe('PinManager window close', () => {
     });
 
     it('rewrites Recovery when a backup restore lands during a persist retry', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const waiting = layout(300, [item('r', 'https://r.com/')], { lastUsed: 0, name: 'Waiting' });
       const t = atCap({ [RECOVERY_KEY]: stored([waiting]) });
-      const pins = new PinManager(t.deps);
-      await pins.loaded;
-      await settle();
-      expect(pins.setups().filter((s) => s.recovered)).toHaveLength(1);
+      const dir = mkdtempSync(join(tmpdir(), 'vc-pin-storage-'));
+      const path = join(dir, 'local.json');
+      const stagingPath = join(dir, 'pending.json');
+      const read = (): Record<string, unknown> => JSON.parse(readFileSync(path, 'utf8'));
+      t.deps.storage.local = {
+        async get(key) {
+          const data = read();
+          return key in data ? { [key]: data[key] } : {};
+        },
+        async set(items) {
+          writeFileSync(stagingPath, JSON.stringify({ ...read(), ...items }));
+          renameSync(stagingPath, path);
+        },
+      };
 
-      // Two deletions free room, but the write that would empty Recovery fails.
-      const failure = vi.spyOn(t.local, 'set').mockRejectedValue(new Error('Disk full'));
-      await pins.deleteSetup(ID(50));
-      await pins.deleteSetup(ID(49));
-      await settle();
-      expect(recovery(t).layouts.map((l) => l.id)).toEqual([waiting.id]);
-      failure.mockRestore();
+      writeFileSync(path, JSON.stringify(Object.fromEntries(t.local.data)));
+      try {
+        const pins = new PinManager(t.deps);
+        await pins.loaded;
+        await settle();
+        expect(pins.setups().filter((s) => s.recovered)).toHaveLength(1);
 
-      await pins.restoreBackupLayouts([layout(99, [item('new', 'https://new.test/')])]);
-      expect(recovery(t).layouts).toEqual([]);
-      expect(disk(t).layouts.map((l) => l.id)).toContain(waiting.id);
+        // Prevent the next write from staging a new snapshot, leaving both keys on disk.
+        const before = read();
+        mkdirSync(stagingPath);
+        try {
+          await pins.deleteSetup(ID(50));
+          await pins.deleteSetup(ID(49));
+          await vi.advanceTimersByTimeAsync(250);
+          expect(warning).toHaveBeenCalledWith(
+            '[vc] saving layouts failed',
+            LAYOUTS_KEY,
+            expect.objectContaining({ code: 'EISDIR' }),
+          );
+          expect(read()).toEqual(before);
+        } finally {
+          rmdirSync(stagingPath);
+        }
+
+        // Restore must repair Recovery before the scheduled retry can run.
+        const imported = layout(99, [item('new', 'https://new.test/')], { name: 'Imported' });
+        expect(await pins.restoreBackupLayouts([imported])).toBe(1);
+        const saved = read();
+        expect(saved[RECOVERY_KEY]).toEqual(stored([]));
+        expect(parseLayoutStore(saved[LAYOUTS_KEY]).layouts).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ id: waiting.id }),
+            expect.objectContaining({ name: imported.name }),
+          ]),
+        );
+      } finally {
+        unlinkSync(path);
+        rmdirSync(dir);
+      }
     });
 
     it('does not write Recovery when it could not be read', async () => {
@@ -2268,6 +2317,40 @@ function releasedParseLayoutStore(raw: unknown): LayoutStore {
 describe('PinManager persistence', () => {
   const session = (t: ReturnType<typeof setup>) =>
     t.session.data.get(INCOGNITO_LAYOUTS_KEY) as LayoutStore;
+
+  it('saves an early edit at the normal debounce when an in-flight retry fails', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const t = setup({ windows: { 1: [] }, session: { [ALIVE_KEY]: true } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    const finishRetry = Promise.withResolvers<void>();
+    const attempt = vi
+      .spyOn(t.local, 'set')
+      .mockRejectedValueOnce(new Error('Initial write failed'))
+      .mockImplementationOnce(async () => {
+        await finishRetry.promise;
+        throw new Error('Retry failed');
+      });
+
+    await pins.mutate(1, (l) => ({ ...l, name: 'Before retry' }));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(attempt).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(attempt).toHaveBeenCalledTimes(2);
+
+    await pins.mutate(1, (l) => ({ ...l, name: 'Latest edit' }));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(attempt).toHaveBeenCalledTimes(2);
+    expect(t.local.data.has(LAYOUTS_KEY)).toBe(false);
+
+    finishRetry.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(attempt).toHaveBeenCalledTimes(3);
+    expect(disk(t).layouts[0]?.name).toBe('Latest edit');
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(attempt).toHaveBeenCalledTimes(3);
+  });
 
   it('retries every ten seconds and still saves a new edit at the normal debounce', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});

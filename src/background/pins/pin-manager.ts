@@ -595,6 +595,20 @@ export class PinManager {
     this.restoreSessionLayouts(priv);
     // A consumed id whose detached session copy is gone has nothing left to suppress.
     for (const id of this.consumed) if (!this.sessionLayoutIds.has(id)) this.consumed.delete(id);
+    const pruned = [...this.consumed];
+    const prunedJson = JSON.stringify(pruned);
+    if (prunedJson !== this.lastConsumed) {
+      this.writes = this.writes.then(async () => {
+        try {
+          await this.deps.storage.local.set({ [APPLIED_KEY]: pruned });
+          this.lastConsumed = prunedJson;
+        } catch (err) {
+          // Keep the old baseline so the next local save or wake can retry the cleanup.
+          console.warn('[vc] pruning applied layouts failed', err);
+        }
+      });
+      await this.writes;
+    }
 
     if (alive) {
       // Windows closed while the worker was gone. An empty list means the query failed,

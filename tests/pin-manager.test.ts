@@ -4617,12 +4617,29 @@ describe('layout backups', () => {
   });
 });
 
-it('prunes consumed setup ids on load and writes them with a backup restore', async () => {
+it('persists pruned consumed setup ids on load without rewriting layouts', async () => {
+  const kept = layout(1, [item('kept', 'https://kept.test/')]);
+  const t = setup({
+    windows: {},
+    local: { 'layouts:applied': ['gone', kept.id] },
+    session: {
+      [ALIVE_KEY]: true,
+      [INCOGNITO_LAYOUTS_KEY]: stored([kept], [{ windowId: -1000, layoutId: kept.id }]),
+    },
+  });
+  const pins = new PinManager(t.deps);
+  await pins.loaded;
+  expect(t.local.sets).toEqual([{ 'layouts:applied': [kept.id] }]);
+  expect(pins.setups()).toEqual([]);
+});
+
+it('writes pruned consumed setup ids with a backup restore if the load write failed', async () => {
   const t = setup({
     windows: {},
     local: { 'layouts:applied': ['gone'] },
     session: { [ALIVE_KEY]: true },
   });
+  vi.spyOn(t.local, 'set').mockRejectedValueOnce(new Error('Disk busy'));
   const pins = new PinManager(t.deps);
   await pins.loaded;
   await settle();

@@ -1,4 +1,9 @@
-import { canMoveToEdge, isBookmarkableUrl, type SortKey } from '../../background/tab-tools';
+import {
+  canMoveToEdge,
+  type Edge,
+  isBookmarkableUrl,
+  type SortKey,
+} from '../../background/tab-tools';
 import { FIREFOX, isNewTabUrl } from '../../shared/browser-urls';
 import { hostOf, matchesHostPattern } from '../../shared/host-pattern';
 import {
@@ -19,7 +24,10 @@ export interface TabMenuContext {
   target: TabInfo;
   /** What actions apply to: the selection if the target is in it, else just the target. */
   tabs: TabInfo[];
+  /** Tabs in the target window. */
   allTabs: readonly TabInfo[];
+  /** Provides tab order for selections spanning other windows. */
+  tabsOfWindow?: (windowId: number) => readonly TabInfo[];
   essentialsCount: number;
   pinned: readonly PinNode[];
   groups: readonly GroupInfo[];
@@ -65,6 +73,11 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
   const anyIncognito = c.tabs.some((t) => t.incognito);
   const bookmarkable = c.tabs.filter((t) => !t.incognito && isBookmarkableUrl(t.url));
   const suspendable = c.tabs.filter((t) => !t.discarded).map((t) => t.id);
+  const canMoveSelectionToEdge = (edge: Edge) =>
+    [...new Set(c.tabs.map((tab) => tab.windowId))].some((windowId) => {
+      const windowTabs = windowId === c.target.windowId ? c.allTabs : c.tabsOfWindow?.(windowId);
+      return windowTabs !== undefined && canMoveToEdge(windowTabs, c.tabs, edge);
+    });
   const host = hostOf(c.target.url);
   const listed = host !== null && c.whitelist.includes(host);
   const covered = host !== null && !listed && matchesHostPattern(c.target.url, c.whitelist);
@@ -212,13 +225,13 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
               {
                 type: 'item' as const,
                 label: 'Move to start',
-                disabled: !canMoveToEdge(c.allTabs, c.tabs, 'start'),
+                disabled: !canMoveSelectionToEdge('start'),
                 onselect: () => c.send({ type: 'moveToEdge', tabIds: ids, edge: 'start' }),
               },
               {
                 type: 'item' as const,
                 label: 'Move to end',
-                disabled: !canMoveToEdge(c.allTabs, c.tabs, 'end'),
+                disabled: !canMoveSelectionToEdge('end'),
                 onselect: () => c.send({ type: 'moveToEdge', tabIds: ids, edge: 'end' }),
               },
             ],

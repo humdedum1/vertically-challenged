@@ -5,7 +5,8 @@ import { fallbackRepairs, HELD_KEY, REPAIR_ALARM, windowGone } from '../src/back
 import { createSyncPublisher } from '../src/background/sync/publisher';
 import { TabStore } from '../src/background/tab-store';
 import { LAYOUTS_KEY, type LayoutStore } from '../src/shared/layout';
-import type { TabInfo } from '../src/shared/types';
+import type { GroupInfo, TabInfo } from '../src/shared/types';
+import { group } from './helpers';
 
 // Issue #61, case 2: a failed or partial read is not evidence that tabs or a window are gone.
 
@@ -41,7 +42,7 @@ const api = vi.hoisted(() => {
       onFocusChanged: event(),
     },
     tabGroups: {
-      query: vi.fn(async () => []),
+      query: vi.fn(async (_query: { windowId?: number }): Promise<GroupInfo[]> => []),
       onCreated: event(),
       onUpdated: event(),
       onRemoved: event(),
@@ -157,6 +158,40 @@ async function boot() {
   const touchW3 = () => emit(api.tabs.onAttached, 301, { newWindowId: 3, newPosition: 0 });
   return { ids, messages, touchW3, panel };
 }
+
+it('keeps cached group headers when the group read rejects on a flush retry (#185)', async () => {
+  const cached = group(10, { title: 'Work', color: 'blue' });
+  reads[1] = W1.map((tab) => ({ ...tab, groupId: cached.id }));
+  all = [...reads[1], ...W3];
+  api.tabGroups.query.mockResolvedValueOnce([cached]);
+  const w = await boot();
+  const latestGroups = async () => {
+    await w.ids(1);
+    return w
+      .messages()
+      .filter((m) => m.type === 'snapshot' && m.windowId === 1)
+      .at(-1)?.groups;
+  };
+  expect(await latestGroups()).toEqual([cached]);
+
+  const updated = { ...cached, title: 'Updated', color: 'red' as const };
+  api.tabGroups.query
+    .mockResolvedValueOnce([updated])
+    .mockRejectedValueOnce(new Error('Query failed'));
+  const failure = vi.spyOn(TabStore.prototype, 'apply').mockImplementationOnce(() => {
+    throw new Error('Apply failed');
+  });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    emit(api.tabGroups.onUpdated, updated);
+    await advance(100);
+    expect(api.tabGroups.query.mock.calls).toEqual([[{}], [{ windowId: 1 }], [{ windowId: 1 }]]);
+    expect(await latestGroups()).toEqual([cached]);
+  } finally {
+    failure.mockRestore();
+    logged.mockRestore();
+  }
+});
 
 it('keeps a window whose targeted read fails, and repairs only that window from a fallback', async () => {
   const w = await boot();

@@ -5,7 +5,7 @@ const esc = (s: string): string =>
 /** Markdown link text: brackets and a leading character that could start markup. */
 const mdText = (s: string): string =>
   s
-    .replace(/[[\]\\<`*_&]/g, '\\$&')
+    .replace(/[[\]\\<`*_&~]/g, '\\$&')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^#|#$/g, '\\$&');
@@ -17,7 +17,7 @@ const mdUrl = (u: string): string => {
     if (parsed.protocol === 'http:' || parsed.protocol === 'https:') u = parsed.href;
   }
   return u.replace(
-    /[()\s]/g,
+    /[()\\\s]/g,
     (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`,
   );
 };
@@ -42,7 +42,8 @@ export function sessionToMarkdown(s: Session): string {
       sections.set(t.group, [...(sections.get(t.group) ?? []), t]);
     for (const [g, tabs] of sections) {
       if (g !== null) out.push(`### ${mdText(w.groups[g]?.title ?? '') || 'Group'}`, '');
-      for (const t of tabs) out.push(`- [${mdText(t.title) || mdText(t.url)}](${mdUrl(t.url)})`);
+      for (const t of tabs)
+        out.push(`- [${mdText(t.title ?? '') || mdText(t.url)}](${mdUrl(t.url)})`);
       out.push('');
     }
   });

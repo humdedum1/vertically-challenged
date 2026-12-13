@@ -4613,6 +4613,88 @@ describe('PinManager at capacity while a window is unsettled (#61)', () => {
     expect(pins.setups().map((s) => s.id)).toEqual([ID(100)]);
   });
 
+  it('keeps the binding and stops probing when a retry finds the window open', async () => {
+    const t = setup({
+      windows: { 1: [tab(1)] },
+      local: { [LAYOUTS_KEY]: stored([mine()], [{ windowId: 7, layoutId: ID(100) }]) },
+      session: { [ALIVE_KEY]: true },
+    });
+    const probe = vi
+      .fn<(windowId: number) => Promise<boolean | null>>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(false);
+    t.deps.windowGone = probe;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+
+    expect(probe.mock.calls).toEqual([[7]]);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(probe.mock.calls).toEqual([[7], [7]]);
+    expect(pins.heldWorkspaces().has(ID(100))).toBe(true);
+    expect(pins.setups()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the binding and skips the retry when the window is listed again', async () => {
+    const t = setup({
+      windows: { 1: [tab(1)] },
+      local: { [LAYOUTS_KEY]: stored([mine()], [{ windowId: 7, layoutId: ID(100) }]) },
+      session: { [ALIVE_KEY]: true },
+    });
+    const probe = vi
+      .fn<(windowId: number) => Promise<boolean | null>>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue(true);
+    t.deps.windowGone = probe;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+
+    expect(probe.mock.calls).toEqual([[7]]);
+    expect(vi.getTimerCount()).toBe(1);
+    t.setWindows([...t.deps.windows(), { id: 7, incognito: false, focused: false }]);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(probe.mock.calls).toEqual([[7]]);
+    expect(pins.layoutOf(7).id).toBe(ID(100));
+    expect(pins.setups()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('unbinds once when a removal event arrives during a retry probe', async () => {
+    const t = setup({
+      windows: { 1: [tab(1)] },
+      local: { [LAYOUTS_KEY]: stored([mine()], [{ windowId: 7, layoutId: ID(100) }]) },
+      session: { [ALIVE_KEY]: true },
+    });
+    const pending = Promise.withResolvers<boolean | null>();
+    const probe = vi
+      .fn<(windowId: number) => Promise<boolean | null>>()
+      .mockResolvedValueOnce(null)
+      .mockReturnValueOnce(pending.promise);
+    t.deps.windowGone = probe;
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(probe.mock.calls).toEqual([[7], [7]]);
+    expect(pins.heldWorkspaces().has(ID(100))).toBe(true);
+    pins.onWindowRemoved(7);
+    pending.resolve(null);
+    await settle();
+
+    expect(pins.heldWorkspaces().has(ID(100))).toBe(false);
+    expect(pins.setups().map((s) => s.id)).toEqual([ID(100)]);
+    expect(t.sent.filter(({ msg }) => msg.type === 'setups')).toEqual([
+      { windowId: null, msg: { type: 'setups', setups: pins.setups() } },
+    ]);
+    expect((t.local.data.get(LAYOUTS_KEY) as LayoutStore).bindings).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each(['inconclusive responses', 'rejections'])(
     'stops probing after six attempts and keeps the binding after %s',
     async (outcome) => {

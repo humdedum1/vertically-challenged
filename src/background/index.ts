@@ -391,7 +391,7 @@ export function startBackground(): void {
       );
       const due = failed.filter((w) => !gone.has(w) && repair.fallbackDue(w));
       if (due.length > 0) {
-        const raw = await browser.tabs.query({}).catch(() => []);
+        const raw = await browser.tabs.query({ windowType: 'normal' }).catch(() => []);
         const rows = raw.sort((a, b) => a.index - b.index).map(toTabInfo);
         const known = new Map(due.map((w) => [w, store.snapshot(w).tabs]));
         fallback = fallbackRepairs(

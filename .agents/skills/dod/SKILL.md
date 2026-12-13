@@ -32,4 +32,6 @@ Run every applicable check and report exact commands + exit codes (evidence befo
 
 ## 3. Memory & Review
 - Append non-obvious gotchas to `docs/memory/lessons.md`.
-- Pick a fresh alternate-family reviewer via `orca-quota-pick --role review --author <your-agent>` alongside CodeRabbit; diffs touching `REVIEW_STRICT_PATHS` (`wxt.config.ts`, `src/settings/{schema,migrate}.ts`, `src/shared/sync.ts`, `src/backup/snapshot.ts`) need owner approval or a second review. Land into `dev` via `~/.local/bin/land <N>`.
+- Use `review-dispatch` with the full PR head and base SHAs. Require one independent passing Review Attestation on the exact PR head. Prefer a different Model Family when available.
+- Require two distinct passing Review Slots on that head for strict paths. Check `REVIEW_STRICT_PATHS` in `docs/agents/gates.env` and include the manifest, configuration, and permission globs (`*manifest*`, `wxt.config.*`, `*permissions*`) and persisted-data paths (`src/settings/schema.ts`, `src/settings/migrate.ts`, `src/shared/sync.ts`, `src/backup/snapshot.ts`).
+- Land into `dev` via `~/.local/bin/land <N>` after the required gates and reviews pass.

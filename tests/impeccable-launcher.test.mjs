@@ -7,6 +7,12 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, test } from 'vitest';
 
+// Manual Windows check (PowerShell, from the repo root, with Node.js 22+):
+//   Test-Path "$env:SystemRoot\System32\curl.exe"
+//   npm ci
+//   npx vitest run tests/impeccable-launcher.test.mjs --reporter=verbose
+// Require True from Test-Path and passing "impeccable.cmd download diagnostics with curl"
+// cases. Only the untrusted-certificate case may skip when OpenSSL is unavailable.
 const windows = process.platform === 'win32';
 const platform = windows ? 'windows' : process.platform;
 const arch = !windows && process.arch === 'arm64' ? 'arm64' : 'x64';

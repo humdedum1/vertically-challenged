@@ -268,6 +268,17 @@ describe('targets send nothing after the deadline aborts them', () => {
     expect(await requests(2, respond, redirected)).toEqual(['PROPFIND /B/', 'HEAD /B/']);
   });
 
+  it('redirect: a late cross-origin probe reports the deadline before checking the destination', async () => {
+    const respond = (_: string, init: RequestInit) =>
+      init.method === 'HEAD'
+        ? Object.defineProperties(new Response(null, { status: 401 }), {
+            redirected: { value: true },
+            url: { value: 'https://other.invalid/B/' },
+          })
+        : opaque();
+    expect(await requests(2, respond, redirected)).toEqual(['PROPFIND /B/', 'HEAD /B/']);
+  });
+
   it('redirect: no replay after the probe', async () => {
     const stop = new AbortController();
     const seen: (string | undefined)[] = [];

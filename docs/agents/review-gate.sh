@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -eu
 
+# Disposable review checkouts may not have dependencies for tests, check, or lint.
+if [[ ! -x node_modules/.bin/vitest || ! -x node_modules/.bin/svelte-check || ! -x node_modules/.bin/biome ]]; then
+  npm ci
+fi
+
 reports=$(mktemp -d)
 trap 'find "$reports" -delete' EXIT
 

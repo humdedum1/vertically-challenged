@@ -9,9 +9,18 @@ const mdText = (s: string): string =>
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^#|#$/g, '\\$&');
-/** A URL that can sit inside ( ) of a Markdown link. */
-const mdUrl = (u: string): string =>
-  u.replace(/[()\s]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+/** A validated URL that can sit inside ( ) of a Markdown link. */
+const mdUrl = (u: string): string => {
+  // The URL parser treats HTTP(S) backslashes before the query and fragment as slashes.
+  if (/^[^?#]*\\/.test(u)) {
+    const parsed = new URL(u);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') u = parsed.href;
+  }
+  return u.replace(
+    /[()\s]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`,
+  );
+};
 
 /** Script-capable schemes would become clickable payloads in the exported file. */
 const exportable = (t: { url: string }): boolean => {

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
 import { ALIVE_KEY } from '../src/background/pins/pin-manager';
 import { fallbackRepairs, HELD_KEY, REPAIR_ALARM, windowGone } from '../src/background/read-repair';
+import { createSyncPublisher } from '../src/background/sync/publisher';
 import { TabStore } from '../src/background/tab-store';
 import { LAYOUTS_KEY, type LayoutStore } from '../src/shared/layout';
 import type { TabInfo } from '../src/shared/types';
@@ -68,6 +69,7 @@ const api = vi.hoisted(() => {
   };
 });
 vi.mock('wxt/browser', () => ({ browser: api }));
+vi.mock('../src/background/sync/publisher', { spy: true });
 
 type Raw = TabInfo & { index: number };
 const tab = (id: number, windowId: number, index: number): Raw => ({
@@ -96,6 +98,7 @@ let session: Record<string, unknown>;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  api.storage.local.get.mockReset();
   reads = { 1: W1, 3: W3 };
   all = [...W1, ...W3];
   session = { [ALIVE_KEY]: true };
@@ -467,6 +470,28 @@ describe('restart matching sees every window the startup read found (#110)', () 
     api.windows.getAll.mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
     const bindings = await coldStart();
     expect(bindings).toContainEqual({ windowId: 1, layoutId: 'l0000000001' });
+  });
+
+  it('reports a listed window with a held empty snapshot to the sync publisher', async () => {
+    const layoutId = 'l0000000001';
+    all = [...W1];
+    reads[3] = undefined;
+    api.storage.local.get.mockImplementation(async (key) =>
+      key === LAYOUTS_KEY
+        ? { [LAYOUTS_KEY]: { ...structuredClone(work), bindings: [{ windowId: 3, layoutId }] } }
+        : {},
+    );
+
+    const w = await boot();
+    expect(await w.ids(3)).toEqual([]);
+    const held = vi.mocked(createSyncPublisher).mock.lastCall?.[0].held;
+    expect(await held?.()).toEqual(new Set([layoutId]));
+
+    reads[3] = W3;
+    emit(api.alarms.onAlarm, { name: REPAIR_ALARM });
+    await advance();
+    expect(await w.ids(3)).toEqual([301]);
+    expect(await held?.()).toEqual(new Set());
   });
 });
 

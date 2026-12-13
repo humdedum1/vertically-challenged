@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
+import { assert, describe, expect, it } from 'vitest';
 import { sessionToBookmarksHtml, sessionToMarkdown } from '../src/shared/session-export';
-import type { Session } from '../src/shared/sessions';
+import { parseSessions, type Session } from '../src/shared/sessions';
 
 const session = {
   id: 's1',
@@ -101,7 +101,21 @@ describe('session export', () => {
     } as unknown as Session;
     const md = sessionToMarkdown(s);
     expect(md).toContain('- [Hotel\\\\](https://a.example/)');
-    expect(md).toContain('- [https://b.example/path\\\\](https://b.example/path%5C)');
+    expect(md).toContain('- [https://b.example/path\\\\](https://b.example/path/)');
+  });
+
+  it.each([
+    ['https://a.example/path\\', 'https://a.example/path/'],
+    ['http://a.example/a\\(b)%5C', 'http://a.example/a/%28b%29%5C'],
+  ])('normalizes imported path backslashes in %j', (url, destination) => {
+    const [imported] = parseSessions([
+      {
+        ...session,
+        windows: [{ groups: [], tabs: [{ url, title: 'Saved tab', pinned: false, group: null }] }],
+      },
+    ]);
+    assert(imported, 'The session should import successfully');
+    expect(sessionToMarkdown(imported)).toContain(`- [Saved tab](${destination})`);
   });
 
   it('renders heading markers, emphasis, backticks and entities literally', () => {

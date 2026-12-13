@@ -333,6 +333,8 @@ export function startBackground(): void {
     if (querying === 'all') querying = new Set();
   });
 
+  // Each window gets one group-query retry per group change.
+  const groupRetries = new Set<number>();
   const flushTabs = async () => {
     await ready;
     const changes = pending;
@@ -361,7 +363,18 @@ export function startBackground(): void {
         }),
         ...[...changes.groupWindows].map(async (w) => {
           const result = await queryGroups(w);
-          if (result !== undefined) groups.set(w, result);
+          if (result !== undefined) {
+            groups.set(w, result);
+            groupRetries.delete(w);
+          } else if (
+            !groupRetries.has(w) &&
+            !pending.groupWindows.has(w) &&
+            !pins.isWindowClosing(w)
+          ) {
+            groupRetries.add(w);
+            pending.groupWindows.add(w);
+            batcher.schedule();
+          }
         }),
       ]);
       // A failed read is not absence: only the browser's missing-window error is (#61).
@@ -709,6 +722,7 @@ export function startBackground(): void {
     'closeGroup',
   ]);
   const markGroups = (g: { windowId: number }) => {
+    groupRetries.delete(g.windowId);
     pending.groupWindows.add(g.windowId);
     batcher.schedule();
   };
@@ -851,6 +865,7 @@ export function startBackground(): void {
   browser.windows.onRemoved.addListener((id) => {
     // Reads the close evidence before the window's read state is forgotten.
     pins.onWindowRemoved(id, closeSnapshot);
+    groupRetries.delete(id);
     uncertainOrder.delete(id);
     incompleteReads.delete(id);
     startupWindows.delete(id);

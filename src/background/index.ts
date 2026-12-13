@@ -350,6 +350,7 @@ export function startBackground(): void {
     const resynced = new Map<number, TabInfo[]>();
     const groups = new Map<number, GroupInfo[]>();
     const gone = new Set<number>();
+    const outsideFallback = new Set<number>();
     let fallback = new Map<number, TabInfo[]>();
     querying = new Set(changes.resync);
     try {
@@ -383,13 +384,17 @@ export function startBackground(): void {
       );
       await Promise.all(
         failed.map((w) =>
-          browser.windows.get(w).then(
-            () => {},
+          browser.windows.get(w, { windowTypes: ['normal', 'popup', 'app'] }).then(
+            (window) => {
+              if (window?.type === 'popup' || window?.type === 'app') outsideFallback.add(w);
+            },
             (err: unknown) => void (windowGone(err, w) && gone.add(w)),
           ),
         ),
       );
-      const due = failed.filter((w) => !gone.has(w) && repair.fallbackDue(w));
+      const due = failed.filter(
+        (w) => !gone.has(w) && !outsideFallback.has(w) && repair.fallbackDue(w),
+      );
       if (due.length > 0) {
         const raw = await browser.tabs.query({ windowType: 'normal' }).catch(() => []);
         const rows = raw.sort((a, b) => a.index - b.index).map(toTabInfo);
@@ -422,6 +427,11 @@ export function startBackground(): void {
       const replacing = pins.isReplacing(w);
       const fresh = tabs !== undefined && current(w);
       uncertainOrder.add(w);
+      // The normal-window fallback cannot recover a failed popup or app read.
+      if (outsideFallback.has(w)) {
+        repair.settle(w);
+        continue;
+      }
       if (!completeOrders.has(w) && !gone.has(w)) {
         // Held: explicit events still apply, a fallback repairs only this window.
         const repaired = fallback.get(w);

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
 import { ALIVE_KEY } from '../src/background/pins/pin-manager';
+import { HELD_KEY, REPAIR_ALARM } from '../src/background/read-repair';
 import type { WorkerMessage } from '../src/shared/protocol';
 
 const api = vi.hoisted(() => {
@@ -122,23 +123,57 @@ it('reads normal windows at startup and ignores pinned tabs in popup and app win
   }
 });
 
-it('queries only normal windows when startup retries fall back to a global tab read', async () => {
+it('repairs normal windows through the fallback and drops failed popup and app reads', async () => {
   vi.useFakeTimers();
-  const window = { id: 1, type: 'normal', incognito: false, focused: true };
-  api.windows.getAll.mockResolvedValue([window]);
-  api.windows.get.mockResolvedValue(window);
+  const normal = { id: 1, type: 'normal', incognito: false, focused: true };
+  const popup = { id: 2, type: 'popup', incognito: false, focused: false };
+  const app = { id: 3, type: 'app', incognito: false, focused: false };
+  api.windows.getAll.mockResolvedValue([normal]);
+  api.windows.get.mockImplementation(async (id: number) =>
+    [normal, popup, app].find((window) => window.id === id),
+  );
+  const normalTab = {
+    id: 10,
+    windowId: normal.id,
+    url: 'https://site.test/',
+    index: 0,
+    active: true,
+    pinned: false,
+    incognito: false,
+    discarded: false,
+  };
+  let startup = true;
   api.tabs.query.mockImplementation(async ({ windowId }: { windowId?: number }) => {
-    if (windowId === window.id) throw new Error('Targeted read temporarily unavailable');
+    if (windowId !== undefined) throw new Error('Targeted read temporarily unavailable');
+    if (!startup) return [normalTab];
+    startup = false;
     return [];
   });
 
   startBackground();
+  const moveTab = api.tabs.onMoved.addListener.mock.calls[0]?.[0];
+  for (const { id } of [popup, app]) {
+    moveTab(id * 10, { windowId: id, fromIndex: 0, toIndex: 1 });
+  }
   await vi.advanceTimersByTimeAsync(5000);
 
-  expect(api.tabs.query.mock.calls.map(([query]) => query)).toEqual([
+  const queries = api.tabs.query.mock.calls.map(([query]) => query);
+  expect(queries.filter((query) => query.windowId === undefined)).toEqual([
     { windowType: 'normal' },
-    { windowId: window.id },
-    { windowId: window.id },
+    { windowType: 'normal' },
+  ]);
+  const savedHolds = api.storage.session.set.mock.calls
+    .map(([values]) => values[HELD_KEY])
+    .filter((value) => value !== undefined);
+  expect(savedHolds.at(-1)).toEqual({
+    [normal.id]: [expect.objectContaining({ id: normalTab.id })],
+  });
+
+  api.tabs.query.mockClear();
+  api.alarms.onAlarm.addListener.mock.calls[0]?.[0]({ name: REPAIR_ALARM });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(api.tabs.query.mock.calls.map(([query]) => query)).toEqual([
+    { windowId: normal.id },
     { windowType: 'normal' },
   ]);
 });

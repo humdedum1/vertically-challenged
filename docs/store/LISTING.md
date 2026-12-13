@@ -57,17 +57,16 @@ The Web Store assigns its own extension ID and signs the package itself, so it d
 
 ## Automatic uploads from releases
 
-The release workflow can upload each new version to the store. It stays off until you set these in the GitHub repository settings (Settings → Secrets and variables → Actions):
+The release workflow publishes an existing Chrome Web Store item only on a new release. The first submission and store listing are still managed in the Chrome Web Store dashboard. Keep `CWS_EXTENSION_ID`, `CWS_PUBLISHER_ID`, and `CWS_AUTO_PUBLISH` as repository variables. With `CWS_AUTO_PUBLISH=true` the workflow requests standard review; otherwise it uploads a draft only.
 
-| Kind | Name | Value |
-| --- | --- | --- |
-| Variable | `CWS_EXTENSION_ID` | The item's ID from the developer dashboard |
-| Variable | `CWS_PUBLISHER_ID` | Your publisher ID (dashboard → Account) |
-| Variable | `CWS_AUTO_PUBLISH` | `true` to also submit each upload for review; leave unset to upload as a draft |
-| Secret | `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET` | An OAuth client of type Desktop app, in a Google Cloud project with the Chrome Web Store API enabled |
-| Secret | `CWS_REFRESH_TOKEN` | A refresh token for that client with the `https://www.googleapis.com/auth/chromewebstore` scope |
+### Federated publishing
 
-Set the secrets with `gh secret set <NAME>`, so the values never appear in a terminal log. The first submission has to be done by hand in the dashboard (the listing fields live there).
+1. Set up a dedicated Google Workload Identity Federation pool/provider and service account. Trust only GitHub-hosted runs of this repository’s `release.yml` on `main`, for `push` and `workflow_dispatch`. Grant the mapped repository ID `roles/iam.workloadIdentityUser` on that account. No service account key is required.
+2. Link the account email under Chrome Web Store Developer Dashboard → Account. This grants publisher-wide access, not only access to one item. Do not replace an existing account without coordinating with its users.
+3. Add repository variables `CWS_SERVICE_ACCOUNT` (email) and `CWS_WIF_PROVIDER` (`projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER`). Leave `CWS_KEYLESS` unset while testing.
+4. On `main`, run **Release** manually with **cws-check** checked and **dry-run** enabled. Only the check job should run. It requests a short-lived read-only token and calls `fetchStatus` for the configured item. Verify the check job ran successfully, not skipped.
+5. Only after that succeeds, set `CWS_KEYLESS=true`. This selects a separate release job, which downloads the matching Chrome ZIP, verifies the checksum and manifest version, obtains a ten-minute token, uploads and checks processing before optionally submitting. It never retries via legacy OAuth on failure.
+6. Until cutover, the legacy path uses existing `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, `CWS_REFRESH_TOKEN`. Unset `CWS_KEYLESS` for future legacy releases only if those credentials still work. Before retrying a failed release check the store dashboard first; an upload may have succeeded already. Remove the legacy job and retire unused OAuth credentials after the first verified federated release.
 
 ## Short description
 

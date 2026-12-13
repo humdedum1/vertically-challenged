@@ -8,6 +8,10 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
+      cws-check:
+        description: Only test keyless Chrome access (read-only; no release or upload)
+        type: boolean
+        default: false
       dry-run:
         description: Dry run (compute version and notes, publish nothing)
         type: boolean
@@ -26,6 +30,7 @@ concurrency:
 
 jobs:
   release:
+    if: github.event_name != 'workflow_dispatch' || !inputs.cws-check
     permissions:
       contents: write
     uses: ./.github/workflows/semantic-release.yml
@@ -71,6 +76,8 @@ jobs:
 
   package-chrome:
     name: Attach Chrome ZIP
+    outputs:
+      digest: ${{ steps.chrome.outputs.digest }}
     needs: release
     if: needs.release.outputs.released == 'true'
     runs-on: ubuntu-latest
@@ -88,16 +95,20 @@ jobs:
       # The unsigned zip the Chrome Web Store dashboard takes.
       - run: npm run zip
       - name: Upload Chrome ZIP to the release
+        id: chrome
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.release.outputs.tag }}
           RELEASE_VERSION: ${{ needs.release.outputs.version }}
-        run: gh release upload "$RELEASE_TAG" ".output/vertically-challenged-${RELEASE_VERSION}-chrome.zip" --clobber
+        run: |
+          file=".output/vertically-challenged-${RELEASE_VERSION}-chrome.zip"
+          echo "digest=$(sha256sum "$file" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          gh release upload "$RELEASE_TAG" "$file" --clobber
 
   package-firefox:
     name: Attach Firefox ZIPs
     needs: release
-    if: needs.release.outputs.released == 'true' || inputs.firefox-tag != ''
+    if: ${{ !inputs.cws-check && (needs.release.outputs.released == 'true' || inputs.firefox-tag != '') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -137,11 +148,91 @@ jobs:
           shopt -s nullglob
           gh release upload "$RELEASE_TAG" .output/*-firefox.zip .output/*-sources.zip .output/signed/*.xpi --clobber
 
+  check-cws-access:
+    name: Verify keyless Chrome Web Store access
+    if: github.event_name == 'workflow_dispatch' && inputs.cws-check && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/release
+      - name: Google federation (no key file)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        id: google
+        with:
+          workload_identity_provider: ${{ vars.CWS_WIF_PROVIDER }}
+          service_account: ${{ vars.CWS_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          export_environment_variables: false
+          token_format: access_token
+          access_token_lifetime: 600s
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore.readonly
+      - name: Check store access only
+        env:
+          EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
+          PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+          CWS_ACCESS: ${{ steps.google.outputs.access_token }}
+        run: python3 -I .github/release/cws.py check
+
+  publish-keyless:
+    name: Chrome Web Store (federated)
+    needs: [release, package-chrome]
+    if: >-
+      github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      needs.release.outputs.released == 'true' && vars.CWS_EXTENSION_ID != '' && vars.CWS_KEYLESS == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/release
+      - name: Download the exact GitHub release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          CHROME_SHA256: ${{ needs.package-chrome.outputs.digest }}
+        run: |
+          file="vertically-challenged-${RELEASE_VERSION}-chrome.zip"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$file"
+          python3 -I .github/release/cws.py verify "$file" "$RELEASE_VERSION" "$CHROME_SHA256"
+      - name: Google federation (no key file)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
+        id: google
+        with:
+          workload_identity_provider: ${{ vars.CWS_WIF_PROVIDER }}
+          service_account: ${{ vars.CWS_SERVICE_ACCOUNT }}
+          create_credentials_file: false
+          export_environment_variables: false
+          token_format: access_token
+          access_token_lifetime: 600s
+          access_token_scopes: https://www.googleapis.com/auth/chromewebstore
+      - name: Upload verified build and optionally submit for review
+        env:
+          EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
+          PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
+          CWS_ACCESS: ${{ steps.google.outputs.access_token }}
+          AUTO_PUBLISH: ${{ vars.CWS_AUTO_PUBLISH }}
+          RELEASE_VERSION: ${{ needs.release.outputs.version }}
+          CHROME_SHA256: ${{ needs.package-chrome.outputs.digest }}
+        run: python3 -I .github/release/cws.py release
+
   publish-chrome-web-store:
-    name: Upload to the Chrome Web Store
+    name: Chrome Web Store (legacy OAuth until verified cutover)
     needs: release
     # Stays off until the store item exists and CWS_EXTENSION_ID is set (see docs/store/LISTING.md).
-    if: needs.release.outputs.released == 'true' && vars.CWS_EXTENSION_ID != ''
+    if: needs.release.outputs.released == 'true' && vars.CWS_EXTENSION_ID != '' && vars.CWS_KEYLESS != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read

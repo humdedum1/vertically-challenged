@@ -457,16 +457,18 @@ describe('oxicloud', () => {
 
   // OxiCloud resolves `/webdav/<drive-root name>/x` to `<drive root>/x` (legacy bookmark tolerance),
   // so these folders would not be the folder the user entered.
-  it.each(['Personal', 'Personal/Backups', 'Personal /Backups'])(
-    'does not treat the personal-drive root name as a folder: %s',
-    async (folder) => {
-      const { f, calls } = fake(route);
-      contains.mockReset().mockResolvedValue(true);
-      vi.stubGlobal('fetch', f);
-      await expect(configuredTarget(folder).list?.()).rejects.toThrow(/personal drive/);
-      expect(calls.map((c) => c.method)).toEqual(['PROPFIND', 'PROPFIND']);
-    },
-  );
+  it.each([
+    ['Personal', /personal drive/],
+    ['Personal/Backups', /personal drive/],
+    ['Personal /Backups', /folder name has leading or trailing spaces/],
+    ['/ Personal/Backups', /folder name has leading or trailing spaces/],
+  ])('does not treat the personal-drive root name as a folder: %s', async (folder, message) => {
+    const { f, calls } = fake(route);
+    contains.mockReset().mockResolvedValue(true);
+    vi.stubGlobal('fetch', f);
+    await expect(configuredTarget(folder).list?.()).rejects.toThrow(message);
+    expect(calls.map((c) => c.method)).toEqual(['PROPFIND', 'PROPFIND']);
+  });
 
   it('ignores padding around the reported drive name', async () => {
     const { f } = fake((c) =>

@@ -1,4 +1,9 @@
-import { canMoveToEdge, isBookmarkableUrl, type SortKey } from '../../background/tab-tools';
+import {
+  canMoveToEdge,
+  type Edge,
+  isBookmarkableUrl,
+  type SortKey,
+} from '../../background/tab-tools';
 import { FIREFOX, isNewTabUrl } from '../../shared/browser-urls';
 import { hostOf, matchesHostPattern } from '../../shared/host-pattern';
 import {
@@ -52,6 +57,10 @@ const SEP: MenuItem = { type: 'separator' };
 
 export function tabMenu(c: TabMenuContext): MenuItem[] {
   const ids = c.tabs.map((t) => t.id);
+  const selected = new Set(ids);
+  const hasOtherWindow = c.tabs.some((tab) => tab.windowId !== c.target.windowId);
+  // Only the target window's strip is in this menu context. The worker checks the others.
+  const canMove = (edge: Edge) => hasOtherWindow || canMoveToEdge(c.allTabs, c.tabs, edge);
   const allPinned = c.tabs.every((t) => t.pinned);
   const allMuted = c.tabs.every((t) => t.muted);
   const anyGrouped = c.tabs.some((t) => t.groupId !== -1);
@@ -212,13 +221,13 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
               {
                 type: 'item' as const,
                 label: 'Move to start',
-                disabled: !canMoveToEdge(c.allTabs, c.tabs, 'start'),
+                disabled: !canMove('start'),
                 onselect: () => c.send({ type: 'moveToEdge', tabIds: ids, edge: 'start' }),
               },
               {
                 type: 'item' as const,
                 label: 'Move to end',
-                disabled: !canMoveToEdge(c.allTabs, c.tabs, 'end'),
+                disabled: !canMove('end'),
                 onselect: () => c.send({ type: 'moveToEdge', tabIds: ids, edge: 'end' }),
               },
             ],
@@ -278,7 +287,7 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
                 {
                   type: 'item' as const,
                   label: 'Select all tabs',
-                  disabled: c.allTabs.length <= 1 || c.tabs.length >= c.allTabs.length,
+                  disabled: c.allTabs.length <= 1 || c.allTabs.every((tab) => selected.has(tab.id)),
                   onselect: () => c.onSelectAll?.(),
                 },
               ]

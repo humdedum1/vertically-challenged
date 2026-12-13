@@ -2,6 +2,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { type CommandDeps, runCommand } from '../src/background/commands';
 import { type PanelMessage, parsePanelMessage } from '../src/shared/protocol';
 import { groupMenu, tabMenu } from '../src/sidepanel/model/menus';
+import { buildPanelRows } from '../src/sidepanel/model/rows';
 import { group, tab } from './helpers';
 
 const api = vi.hoisted(() => ({
@@ -310,16 +311,19 @@ it('runs bookmarkTabs, moveToEdge, and reopenClosedTab while blocking incognito 
     [2, { index: 0 }],
   ]);
 
+  platform.firefox = true;
   api.windows.get.mockResolvedValueOnce({ id: 1, incognito: true });
   await runCommand({ type: 'reopenClosedTab', windowId: 1 }, {} as CommandDeps);
   expect(api.sessions.getRecentlyClosed).not.toHaveBeenCalled();
 
   api.windows.get.mockResolvedValueOnce({ id: 1, incognito: false });
   api.sessions.getRecentlyClosed.mockResolvedValueOnce([
-    { tab: { sessionId: 'priv', incognito: true } },
-    { tab: { sessionId: 'norm', incognito: false } },
+    { tab: { sessionId: 'priv', incognito: true, windowId: 1 } },
+    { tab: { sessionId: 'other', incognito: false, windowId: 2 } },
+    { tab: { sessionId: 'unknown', incognito: false } },
+    { tab: { sessionId: 'norm', incognito: false, windowId: 1 } },
   ]);
-  api.sessions.restore.mockResolvedValueOnce({ tab: { id: 10, incognito: false } });
+  api.sessions.restore.mockResolvedValueOnce({ tab: { id: 10, incognito: false, windowId: 1 } });
   await runCommand({ type: 'reopenClosedTab', windowId: 1 }, {} as CommandDeps);
   expect(api.sessions.restore).toHaveBeenCalledWith('norm');
 
@@ -338,4 +342,108 @@ it('runs bookmarkTabs, moveToEdge, and reopenClosedTab while blocking incognito 
   );
   expect(dupNotice).toBe('Closed 1 duplicate tab');
   expect(api.tabs.remove).toHaveBeenCalledWith([11]);
+});
+
+it('enables Firefox actions when some selected tabs are in a different window', () => {
+  platform.firefox = true;
+  const local = [tab(1), tab(2)] as const;
+  const remote = tab(3, { windowId: 2 });
+  const selectAll = vi.fn();
+  const send = vi.fn();
+  const menu = tabMenu({
+    target: local[0],
+    tabs: [local[0], remote],
+    allTabs: local,
+    groups: [],
+    windows: [],
+    homeWindowId: 1,
+    whitelist: [],
+    essentialsCount: 0,
+    pinned: [],
+    send,
+    onNewGroup: () => {},
+    onWhitelist: () => {},
+    onSelectAll: selectAll,
+  });
+  const select = menu.find((entry) => entry.type === 'item' && entry.label === 'Select all tabs');
+  expect(select).toMatchObject({ type: 'item', disabled: false });
+  if (select?.type === 'item') select.onselect();
+  expect(selectAll).toHaveBeenCalledOnce();
+
+  const move = menu.find((entry) => entry.type === 'submenu' && entry.label === 'Move tab');
+  const start = move?.type === 'submenu' ? move.items[0] : undefined;
+  expect(start).toMatchObject({ type: 'item', label: 'Move to start', disabled: false });
+  if (start?.type === 'item') start.onselect();
+  expect(send).toHaveBeenCalledWith({ type: 'moveToEdge', tabIds: [1, 3], edge: 'start' });
+});
+
+it('does not reopen a session from another or unknown window', async () => {
+  platform.firefox = true;
+  api.windows.get.mockResolvedValue({ id: 1, incognito: false });
+  api.sessions.getRecentlyClosed.mockResolvedValue([
+    { tab: { sessionId: 'other', windowId: 2, incognito: false } },
+    { tab: { sessionId: 'unknown', incognito: false } },
+  ]);
+  const result = await runCommand({ type: 'reopenClosedTab', windowId: 1 }, {} as CommandDeps);
+  expect(result).toBe('No recently closed tab in this window');
+  expect(api.sessions.restore).not.toHaveBeenCalled();
+});
+
+it('moves a layout-managed pin in the native strip while preserving the panel layout order', async () => {
+  const first = { ...tab(1, { pinned: true }), index: 0 };
+  const second = { ...tab(2, { pinned: true }), index: 1 };
+  const tabs = [first, second];
+  const layout = {
+    id: 'laaaaaaaaaa',
+    name: null,
+    collapsed: [],
+    incognito: false,
+    lastUsed: 0,
+    essentials: [],
+    pinned: tabs.map((t) => ({
+      kind: 'item' as const,
+      id: `i${t.id}`,
+      tabId: t.id,
+      homeUrl: t.url,
+      lastUrl: t.url,
+      title: t.title,
+    })),
+  };
+  const panelOrder = () =>
+    buildPanelRows(
+      [{ info: { id: 1, incognito: false, focused: true }, tabs, groups: [], layout }],
+      1,
+      { tilesPerRow: 4 },
+    )
+      .filter((row) => row.kind === 'pin')
+      .map((row) => row.tab?.id);
+  const before = panelOrder();
+  expect(before).toEqual([1, 2]);
+  api.tabs.get.mockResolvedValue(second);
+  api.tabs.query.mockResolvedValue(tabs);
+  api.tabs.move.mockImplementation(async (id: number, { index }: { index: number }) => {
+    expect(id).toBe(second.id);
+    tabs.splice(index, 0, ...tabs.splice(1, 1));
+    tabs.forEach((t, i) => {
+      t.index = i;
+    });
+  });
+
+  await runCommand({ type: 'moveToEdge', tabIds: [2], edge: 'start' }, {} as CommandDeps);
+  expect(tabs.map((t) => t.id)).toEqual([2, 1]);
+  expect(panelOrder()).toEqual(before);
+});
+
+it('leaves duplicates alone when the selected tab leaves before its window is queried', async () => {
+  const selected = tab(1, { url: 'https://a.test' });
+  api.tabs.get.mockResolvedValue(selected);
+  api.tabs.query.mockImplementation(async () => {
+    selected.windowId = 2;
+    return [tab(2, { url: selected.url }), tab(3, { url: selected.url })];
+  });
+
+  const result = await runCommand({ type: 'closeTabDuplicates', tabIds: [1] }, {} as CommandDeps);
+  expect(result).toBe('No duplicate tabs');
+  expect(api.tabs.query).toHaveBeenCalledExactlyOnceWith({ windowId: 1 });
+  expect(api.tabs.remove).not.toHaveBeenCalled();
 });

@@ -1,5 +1,5 @@
 import { type Browser, browser } from 'wxt/browser';
-import { EXTENSION_SCHEME } from '../shared/browser-urls';
+import { EXTENSION_SCHEME, FIREFOX } from '../shared/browser-urls';
 import type { MoveTarget, PanelMessage, PinMessage } from '../shared/protocol';
 import { saveSummary } from '../shared/sessions';
 import type { GroupColor, GroupInfo, TabInfo } from '../shared/types';
@@ -175,6 +175,7 @@ export async function runCommand(
       }
       for (const [windowId, selectedIds] of byWindow) {
         const tabs = await browser.tabs.query({ windowId });
+        // This moves tabs within the native strip. Managed pins keep their saved layout order.
         for (const m of edgeMoveSteps(tabs, selectedIds, msg.edge)) {
           await browser.tabs.move(m.id, { index: m.index });
         }
@@ -182,11 +183,15 @@ export async function runCommand(
       return;
     }
     case 'reopenClosedTab': {
+      // Firefox restores a closed tab by session ID into its original window.
+      if (!FIREFOX) return;
       const win = await browser.windows.get(msg.windowId);
       if (win.incognito) return;
       const recent = await browser.sessions.getRecentlyClosed();
-      const entry = recent.find((e) => e.tab?.sessionId && !e.tab.incognito);
-      if (!entry?.tab?.sessionId) return 'No recently closed tab';
+      const entry = recent.find(
+        ({ tab }) => tab?.sessionId && tab.windowId === msg.windowId && !tab.incognito,
+      );
+      if (!entry?.tab?.sessionId) return 'No recently closed tab in this window';
       const restored = await browser.sessions.restore(entry.tab.sessionId);
       await rejectPrivateSessionRestore(restored);
       return;

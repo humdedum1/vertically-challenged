@@ -124,3 +124,15 @@ it('plans edge moves within pinned and unpinned sections while preserving order'
   expect(applyEdge(edgeMoveSteps(tabs, [1], 'start'))).toEqual([1, 0, 2, 3, 4]);
   expect(applyEdge(edgeMoveSteps(tabs, [0], 'end'))).toEqual([1, 0, 2, 3, 4]);
 });
+
+it('deduplicates fragments only within the same Firefox container', () => {
+  const tabs = [
+    t(1, 'https://a.test/#one', { cookieStoreId: 'firefox-container-1' }),
+    t(2, 'https://a.test/#two', { cookieStoreId: 'firefox-container-1' }),
+    t(3, 'https://a.test/#one', { cookieStoreId: 'firefox-container-2' }),
+    t(4, 'https://a.test/#one', { cookieStoreId: 'firefox-default' }),
+  ];
+  expect(duplicateTabIds(tabs)).toEqual([2]);
+  expect(duplicateTabIds(tabs, [2])).toEqual([1]);
+  expect(duplicateTabIds(tabs, [3])).toEqual([]);
+});

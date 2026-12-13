@@ -255,6 +255,91 @@ try {
     'full restore keeps session appearance and group data',
     JSON.stringify(found),
   );
+
+  const setups = Array.from({ length: 50 }, (_, i) => ({
+    ...source,
+    id: `l${String(i + 1).padStart(10, '0')}`,
+    name: `Setup ${i + 1}`,
+    lastUsed: i + 1,
+    pinned: [],
+  }));
+  const recoveredSetup = { ...setups[0], id: 'l0000000051', name: 'Waiting', lastUsed: 0 };
+  await page.evaluate(
+    async ({ setups, recoveredSetup }) => {
+      await chrome.storage.session.remove('layouts:incognito');
+      await chrome.storage.local.set({
+        layouts: { v: 1, layouts: setups, bindings: [] },
+        'layouts:recovery': { v: 1, layouts: [recoveredSetup], bindings: [] },
+      });
+    },
+    { setups, recoveredSetup },
+  );
+
+  const cdp = await ctx.newCDPSession(page);
+  await cdp.send('ServiceWorker.enable');
+  await cdp.send('ServiceWorker.stopAllWorkers');
+  await page.evaluate(() => chrome.runtime.sendMessage({ type: 'backupLayouts' }));
+  const worker = ctx.serviceWorkers()[0] ?? (await ctx.waitForEvent('serviceworker'));
+  await worker.evaluate(() => {
+    const local = chrome.storage.local;
+    const set = local.set;
+    let reportFailure;
+    globalThis.failedRecoveryWrite = new Promise((resolve) => {
+      reportFailure = resolve;
+    });
+    // Fail only the pending Recovery update. All other writes go to Chromium storage.
+    local.set = async function (items) {
+      if (items['layouts:recovery']?.layouts.length === 0) {
+        local.set = set;
+        reportFailure(true);
+        throw new Error('Injected Recovery write failure');
+      }
+      return set.call(this, items);
+    };
+  });
+  await page.evaluate(
+    async (setupIds) => {
+      const win = await chrome.windows.getCurrent();
+      const port = chrome.runtime.connect({ name: 'vc-panel' });
+      globalThis.__retryPort = port;
+      port.postMessage({ type: 'subscribe', windowId: win.id });
+      for (const setupId of setupIds) port.postMessage({ type: 'setupDelete', setupId });
+    },
+    setups.slice(-2).map(({ id }) => id),
+  );
+  const failed = await worker.evaluate(() =>
+    Promise.race([
+      globalThis.failedRecoveryWrite,
+      new Promise((resolve) => setTimeout(() => resolve(false), 5_000)),
+    ]),
+  );
+  if (!failed) throw new Error('Recovery write did not reach the failure seam');
+  const readLayouts = () =>
+    page.evaluate(() => chrome.storage.local.get(['layouts', 'layouts:recovery']));
+  const beforeRetry = await readLayouts();
+  check(
+    beforeRetry['layouts:recovery'].layouts.some(({ id }) => id === recoveredSetup.id),
+    'failed persist leaves the Recovery entry in Chromium storage',
+  );
+  const result = await page.evaluate(
+    (layout) =>
+      chrome.runtime.sendMessage({
+        type: 'restoreBackupLayouts',
+        layouts: [layout],
+      }),
+    { ...source, name: 'Restored during retry' },
+  );
+  const afterRestore = await readLayouts();
+  check(
+    isDeepStrictEqual(result, { ok: true, count: 1 }),
+    'restore completes during pending retry',
+  );
+  check(
+    afterRestore['layouts:recovery'].layouts.length === 0 &&
+      afterRestore.layouts.layouts.some(({ id }) => id === recoveredSetup.id) &&
+      afterRestore.layouts.layouts.some(({ name }) => name === 'Restored during retry'),
+    'restore immediately moves Recovery into the saved layouts and persists the import',
+  );
 } finally {
   srv.close();
   await close();

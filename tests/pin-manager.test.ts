@@ -2301,6 +2301,33 @@ describe('PinManager persistence', () => {
     expect(disk(t).layouts[0]?.name).toBe('After recovery');
   });
 
+  it('keeps an early persist scheduled when an in-flight retry fails', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const t = setup({ windows: { 1: [] }, session: { [ALIVE_KEY]: true } });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    const retry = Promise.withResolvers<void>();
+    const attempt = vi
+      .spyOn(t.local, 'set')
+      .mockRejectedValueOnce(new Error('Disk full'))
+      .mockReturnValueOnce(retry.promise);
+
+    await pins.mutate(1, (l) => ({ ...l, name: 'First' }));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(attempt).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(attempt).toHaveBeenCalledTimes(2);
+
+    // The edit schedules a new debounce while the retry still owns the write queue.
+    await pins.mutate(1, (l) => ({ ...l, name: 'Latest' }));
+    retry.reject(new Error('Disk still full'));
+    await vi.advanceTimersByTimeAsync(249);
+    expect(attempt).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(attempt).toHaveBeenCalledTimes(3);
+    expect(disk(t).layouts[0]?.name).toBe('Latest');
+  });
+
   it('saves and recovers private layouts while the first local snapshot is failing', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const windows = { 1: [], 2: [pinned(20, 2, 'https://private.test/', { incognito: true })] };

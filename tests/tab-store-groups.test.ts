@@ -44,6 +44,21 @@ describe('ChangeSet.requeue', () => {
     );
     expect(patches[0]?.groups).toEqual([latest]);
   });
+
+  it('preserves cached group metadata when a retry has no group read for the window', () => {
+    const store = new TabStore();
+    const cached = group(10, { title: 'Work', color: 'blue' });
+    const tabs = [tab(1, { groupId: 10 })];
+    load(store, 1, tabs, [cached]);
+    const dropped = new ChangeSet();
+    dropped.groupWindows.add(1);
+    const pending = new ChangeSet();
+    dropped.requeue(pending, (id) => store.get(id));
+
+    const patches = store.apply(pending, new Map([[1, tabs]]), new Map());
+    expect(patches.every((patch) => patch.groups === undefined)).toBe(true);
+    expect(store.snapshot(1).groups).toEqual([cached]);
+  });
 });
 
 describe('TabStore groups', () => {

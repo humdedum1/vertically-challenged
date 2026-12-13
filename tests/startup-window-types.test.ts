@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
 import { ALIVE_KEY } from '../src/background/pins/pin-manager';
 import type { WorkerMessage } from '../src/shared/protocol';
@@ -26,6 +26,7 @@ const api = vi.hoisted(() => {
       onDetached: event(),
     },
     windows: {
+      get: vi.fn(),
       getAll: vi.fn(),
       update: vi.fn(async () => {}),
       onCreated: event(),
@@ -62,6 +63,15 @@ const api = vi.hoisted(() => {
 });
 vi.mock('wxt/browser', () => ({ browser: api }));
 
+beforeEach(() => {
+  vi.clearAllMocks();
+  api.storage.session.get.mockResolvedValue({ [ALIVE_KEY]: true });
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 it('reads normal windows at startup and ignores pinned tabs in popup and app windows', async () => {
   const windows = [
     { id: 1, type: 'normal', incognito: false, focused: true },
@@ -85,7 +95,6 @@ it('reads normal windows at startup and ignores pinned tabs in popup and app win
         discarded: false,
       })),
   );
-  api.storage.session.get.mockResolvedValue({ [ALIVE_KEY]: true });
   startBackground();
 
   const port = {
@@ -111,4 +120,25 @@ it('reads normal windows at startup and ignores pinned tabs in popup and app win
       expect.objectContaining({ type: 'snapshot', windowId, tabs: [] }),
     );
   }
+});
+
+it('queries only normal windows when startup retries fall back to a global tab read', async () => {
+  vi.useFakeTimers();
+  const window = { id: 1, type: 'normal', incognito: false, focused: true };
+  api.windows.getAll.mockResolvedValue([window]);
+  api.windows.get.mockResolvedValue(window);
+  api.tabs.query.mockImplementation(async ({ windowId }: { windowId?: number }) => {
+    if (windowId === window.id) throw new Error('Targeted read temporarily unavailable');
+    return [];
+  });
+
+  startBackground();
+  await vi.advanceTimersByTimeAsync(5000);
+
+  expect(api.tabs.query.mock.calls.map(([query]) => query)).toEqual([
+    { windowType: 'normal' },
+    { windowId: window.id },
+    { windowId: window.id },
+    { windowType: 'normal' },
+  ]);
 });

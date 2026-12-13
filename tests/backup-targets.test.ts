@@ -937,6 +937,27 @@ describe('s3 redirects (#63)', () => {
     );
   });
 
+  it('names only the destination host of an unverified download redirect', async () => {
+    const { calls, f } = fake((c) =>
+      c.method === 'HEAD'
+        ? followedTo('https://user:pass@s3.example.com/final?token=secret')
+        : opaqueRedirect(),
+    );
+    await expect(s3Target(cfg, f, now).get?.('a.vcb')).rejects.toThrow(
+      /^S3 endpoint redirected to s3\.example\.com, but its new address couldn’t be checked, so the login was not sent\. Check the endpoint and region$/,
+    );
+    expect(calls.map((c) => c.method)).toEqual(['GET', 'HEAD']);
+    expect(signed(calls)).toHaveLength(1);
+  });
+
+  it('reports a malformed redirect Location as an unchecked address', async () => {
+    const { calls, f } = fake(() => redirectTo('https://[invalid'));
+    await expect(s3Target(cfg, f, now).get?.('a.vcb')).rejects.toThrow(
+      /^S3 endpoint redirected the request and its new address couldn’t be checked, so the login was not sent\. Check the endpoint and region$/,
+    );
+    expect(calls).toHaveLength(1);
+  });
+
   it.each([
     [
       'visible',

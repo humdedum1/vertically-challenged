@@ -184,12 +184,17 @@ async function redirectTarget(
   fetcher: Fetch,
   signal?: AbortSignal | null,
 ): Promise<{ url: string; status: number; verified: boolean } | null> {
-  if (res.type !== 'opaqueredirect')
-    return {
-      url: new URL(res.headers.get('location') ?? '', from).href,
-      status: res.status,
-      verified: true,
-    };
+  if (res.type !== 'opaqueredirect') {
+    try {
+      return {
+        url: new URL(res.headers.get('location') ?? '', from).href,
+        status: res.status,
+        verified: true,
+      };
+    } catch {
+      return null;
+    }
+  }
   try {
     signal?.throwIfAborted();
     const probe = await fetcher(from, {

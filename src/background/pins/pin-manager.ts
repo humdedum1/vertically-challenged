@@ -2957,18 +2957,20 @@ export class PinManager {
    * (dormant) pins only the window had. Refuses with 'full' if the result would exceed
    * MAX_ITEMS, or false if the token is stale or the tie is no longer on offer (see tieToken).
    * The store can be a flush behind the browser: tab events still queued for the window
-   * are flushed first, and binding is refused while some remain, so a native unpin the
-   * store has not seen can't pair a saved item with a tab that is no longer pinned (#132).
+   * are flushed first. A 'pending' result leaves the setup unbound without a toast.
+   * A native unpin the store has not seen can't pair a saved item with a tab that is
+   * no longer pinned (#132).
    */
   async associateSetup(
     setupId: string,
     windowId: number,
     token: string,
-  ): Promise<boolean | 'full'> {
+  ): Promise<boolean | 'full' | 'pending'> {
     if (this.deps.tabsPending?.(windowId)) await this.deps.drainTabs?.(windowId);
     return this.exclusive(() => {
+      if (this.deps.tabsPending?.(windowId)) return 'pending';
       const s = this.setupLayout(setupId);
-      if (!s || this.deps.tabsPending?.(windowId) || this.tieToken(setupId, windowId) !== token) {
+      if (!s || this.tieToken(setupId, windowId) !== token) {
         // The panel's choice is stale: send it the current ones.
         this.lastSetups = '';
         this.publishSetups();

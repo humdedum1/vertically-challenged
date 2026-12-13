@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { parse } from 'svelte/compiler';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createFocusReveal, type FocusReveal } from '../src/sidepanel/model/focus-reveal';
 
@@ -135,17 +137,52 @@ describe('focus reveal', () => {
     vi.advanceTimersByTime(1000);
     expect(reveal).not.toHaveBeenCalled();
   });
-  it('handlers are plain functions, so TabList can pass them to <svelte:window> unbound', () => {
-    const { windowFocus, treeFocus, pointerDown, pointerUp, pointerCancel, dispose } = fr;
-    windowFocus();
-    treeFocus();
-    pointerDown();
-    pointerUp();
-    pointerCancel();
-    dispose();
-    vi.advanceTimersByTime(1000);
-    expect(reveal).not.toHaveBeenCalled();
+
+  it('TabList passes the focus and capture-phase pointer handlers to the window', () => {
+    const source = readFileSync(
+      new URL('../src/sidepanel/components/TabList.svelte', import.meta.url),
+      'utf8',
+    );
+    const { fragment } = parse(source, { modern: true });
+    const window = fragment.nodes.find((node) => node.type === 'SvelteWindow');
+    const handlers = window?.attributes.flatMap((attribute) =>
+      attribute.type === 'Attribute' &&
+      attribute.value !== true &&
+      !Array.isArray(attribute.value) &&
+      attribute.value.type === 'ExpressionTag'
+        ? [[attribute.name, source.slice(attribute.value.start, attribute.value.end)]]
+        : [],
+    );
+
+    expect(handlers).toEqual(
+      expect.arrayContaining([
+        ['onfocus', '{focusReveal.windowFocus}'],
+        ['onpointerdowncapture', '{focusReveal.pointerDown}'],
+        ['onpointerupcapture', '{focusReveal.pointerUp}'],
+        ['onpointercancelcapture', '{focusReveal.pointerCancel}'],
+      ]),
+    );
   });
+
+  it.each(['pointerUp', 'pointerCancel'] as const)(
+    'window handlers work unbound through %s',
+    (end) => {
+      const { windowFocus, pointerDown, [end]: release } = fr;
+      windowFocus();
+      fr.treeFocus();
+      expect(reveal).not.toHaveBeenCalled();
+
+      pointerDown();
+      vi.advanceTimersByTime(1000);
+      expect(reveal).not.toHaveBeenCalled();
+
+      fr.treeFocus();
+      expect(reveal).not.toHaveBeenCalled();
+      release();
+      fr.treeFocus();
+      expect(reveal).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('a click that follows a lost pointerup still ends in a normal state: the next focus reveals', () => {
     fr.pointerDown(); // pointerup never arrives

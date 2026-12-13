@@ -706,18 +706,23 @@ it('forwards the Firefox selection close notice to the requesting panel port', a
   browserTabs.remove.mockReset().mockResolvedValue(undefined); // Firefox fulfills the request after Stay.
   startBackground();
 
-  const port = {
-    name: PANEL_PORT_NAME,
-    sender: { id: browserApi.runtime.id },
-    postMessage: vi.fn<(message: WorkerMessage) => void>(),
-    onMessage: { addListener: vi.fn<(receive: (message: unknown) => Promise<void>) => void>() },
-    onDisconnect: { addListener: vi.fn() },
+  const subscribePanel = async () => {
+    const port = {
+      name: PANEL_PORT_NAME,
+      sender: { id: browserApi.runtime.id },
+      postMessage: vi.fn<(message: WorkerMessage) => void>(),
+      onMessage: { addListener: vi.fn<(receive: (message: unknown) => Promise<void>) => void>() },
+      onDisconnect: { addListener: vi.fn() },
+    };
+    browserApi.runtime.onConnect.addListener.mock.lastCall?.[0](port);
+    const receive = port.onMessage.addListener.mock.lastCall?.[0];
+    if (!receive) throw new Error('Missing panel message listener');
+    await receive({ type: 'subscribe', windowId: 1 });
+    port.postMessage.mockClear();
+    return { port, receive };
   };
-  browserApi.runtime.onConnect.addListener.mock.lastCall?.[0](port);
-  const receive = port.onMessage.addListener.mock.lastCall?.[0];
-  if (!receive) throw new Error('Missing panel message listener');
-  await receive({ type: 'subscribe', windowId: 1 });
-  port.postMessage.mockClear();
+  const { port, receive } = await subscribePanel();
+  const { port: otherPort } = await subscribePanel();
 
   await receive({ type: 'pinCloseSelection', tabIds: [selected.id] } satisfies PinMessage);
 
@@ -727,6 +732,9 @@ it('forwards the Firefox selection close notice to the requesting panel port', a
     level: 'info',
     text: 'Some tabs could not be closed.',
   });
+  expect(otherPort.postMessage).not.toHaveBeenCalledWith(
+    expect.objectContaining({ type: 'notice' }),
+  );
 });
 
 describe('pinHome / pinSetHome', () => {

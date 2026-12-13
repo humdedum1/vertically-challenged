@@ -5204,10 +5204,53 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     const { t, pins, saved, token } = await tied();
     t.deps.tabsPending = (w) => w === 7;
     t.deps.drainTabs = async () => {};
-    expect(await pins.associateSetup(saved.id, 7, token(7) as string)).toBe(false);
+    expect(
+      await runPinCommand(
+        { type: 'setupAssociate', setupId: saved.id, windowId: 7, token: token(7) as string },
+        pins,
+        {} as CommandDeps,
+        false,
+      ),
+    ).toBeNull();
     await expectKept(t, pins, saved);
     // Other windows' queued changes don't hold this one up.
     expect(await pins.associateSetup(saved.id, 8, token(8) as string)).toBe(true);
+  });
+
+  it('refuses a restore requested before the setup loads while tab changes stay queued', async () => {
+    const saved = work();
+    const t = setup({
+      windows: {
+        7: [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')],
+        8: [pinned(20, 8, 'https://a.com/'), pinned(21, 8, 'https://b.com/')],
+      },
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+    });
+    const release = t.local.hold();
+    let pending = true;
+    t.deps.tabsPending = (w) => w === 7 && pending;
+    t.deps.drainTabs = vi.fn(async () => {});
+    const pins = new PinManager(t.deps);
+    expect(pins.hasSetup(saved.id)).toBe(false);
+    const restore = runPinCommand(
+      { type: 'setupAssociate', setupId: saved.id, windowId: 7, token: '0000000000000000' },
+      pins,
+      {} as CommandDeps,
+      false,
+    );
+    release();
+    expect(await restore).toBeNull();
+    expect(t.deps.drainTabs).toHaveBeenCalledWith(7);
+    await expectKept(t, pins, saved);
+
+    pending = false;
+    const option = pins
+      .setups()
+      .find((s) => s.id === saved.id)
+      ?.restore?.find((r) => r.windowId === 7);
+    expect(option).toBeDefined();
+    expect(await pins.associateSetup(saved.id, 7, option?.token as string)).toBe(true);
+    expect(pins.layoutOf(7).id).toBe(saved.id);
   });
 
   it('binds a busy window whose queued updates leave its pins alone (#145)', async () => {

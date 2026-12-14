@@ -5,7 +5,9 @@ import { fallbackRepairs, HELD_KEY, REPAIR_ALARM, windowGone } from '../src/back
 import { createSyncPublisher } from '../src/background/sync/publisher';
 import { TabStore } from '../src/background/tab-store';
 import { LAYOUTS_KEY, type LayoutStore } from '../src/shared/layout';
+import type { PanelMessage, WorkerMessage } from '../src/shared/protocol';
 import type { GroupInfo, TabInfo } from '../src/shared/types';
+import { TabState } from '../src/sidepanel/tab-state.svelte';
 import { group } from './helpers';
 
 // Issue #61, case 2: a failed or partial read is not evidence that tabs or a window are gone.
@@ -49,6 +51,7 @@ const api = vi.hoisted(() => {
       onMoved: event(),
     },
     runtime: {
+      connect: vi.fn(),
       id: 'fixture-extension',
       getManifest: () => ({ version: '1.0.0' }),
       onStartup: event(),
@@ -623,6 +626,89 @@ describe('restart matching sees every window the startup read found (#110)', () 
     expect(await w.ids(3)).toEqual([301]);
     expect(await held?.()).toEqual(new Set());
   });
+});
+
+describe('Match this window announcements (#310)', () => {
+  const tie = { windowId: 1, token: 'original' };
+  const setup = {
+    id: 'work',
+    name: 'Work',
+    essentials: [],
+    itemCount: 1,
+    folderCount: 0,
+    lastUsed: 1,
+    restore: [tie],
+  };
+
+  async function panel() {
+    // Vitest runs without the Svelte compiler. Only the state values matter here.
+    const identity = (value: unknown) => value;
+    vi.stubGlobal('$state', Object.assign(identity, { raw: identity }));
+    const state = new TabState({ surface: 'window', windowId: tie.windowId });
+    const send = vi.fn<(message: PanelMessage) => void>();
+    const onMessage = { addListener: vi.fn() };
+    api.runtime.connect.mockReturnValueOnce({
+      postMessage: send,
+      onMessage,
+      onDisconnect: { addListener: vi.fn() },
+    });
+    api.windows.get.mockResolvedValueOnce({ id: tie.windowId, incognito: false });
+    await state.start();
+    const receive = (message: WorkerMessage) => emit(onMessage, message);
+    const match = () => {
+      const status = state.matchSetup(setup, tie);
+      const request = send.mock.lastCall?.[0];
+      if (request?.type !== 'setupAssociate' || request.requestId === undefined) {
+        throw new Error('Expected a numbered match request');
+      }
+      return { status, requestId: request.requestId };
+    };
+    return { match, receive };
+  }
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('ignores the older pending reply both before and after the current reply', async () => {
+    const { match, receive } = await panel();
+    const older = match();
+    const { status, requestId } = match();
+    const stale = { type: 'setupMatchPending', requestId: older.requestId, text: 'Old' } as const;
+    receive(stale);
+    expect(status.text).toBe('Matching “Work” to this window…');
+    receive({ type: 'setupMatchPending', requestId, text: 'Current' });
+    receive(stale);
+    expect(status.text).toBe('Current');
+  });
+
+  it.each<[string, WorkerMessage]>([
+    ['success', { type: 'setups', setups: [] }],
+    [
+      'changed tie',
+      { type: 'setups', setups: [{ ...setup, restore: [{ ...tie, token: 'new' }] }] },
+    ],
+    ['full', { type: 'notice', level: 'info', text: 'A window holds at most 500 pinned tabs' }],
+    [
+      'changed setup',
+      {
+        type: 'notice',
+        level: 'info',
+        text: 'The window or setup changed. Choose a setup again in Window setups.',
+      },
+    ],
+  ])(
+    'clears only the matching announcement on %s and rejects a late reply',
+    async (_, terminal) => {
+      const { match, receive } = await panel();
+      const { status, requestId } = match();
+      receive({ type: 'setups', setups: [setup] });
+      receive({ type: 'notice', level: 'info', text: 'Unrelated' });
+      expect(status.text).toBe('Matching “Work” to this window…');
+      receive(terminal);
+      expect(status.text).toBe('');
+      receive({ type: 'setupMatchPending', requestId, text: 'Late' });
+      expect(status.text).toBe('');
+    },
+  );
 });
 
 describe('Match this window flushes queued tab events in the real wiring (#132, #145)', () => {

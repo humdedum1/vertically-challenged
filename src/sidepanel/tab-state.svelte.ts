@@ -6,6 +6,7 @@ import {
   type SetupSummary,
   type WorkerMessage,
 } from '../shared/protocol';
+import { PINS_FULL, SETUP_CHANGED } from '../shared/setup-notices';
 import type { SurfaceInfo } from '../shared/surface';
 import type { GroupInfo, TabInfo, WindowInfo, WindowPatch } from '../shared/types';
 import { api } from './api';
@@ -54,17 +55,31 @@ export class TabState {
   incognito = $state<boolean | null>(null);
 
   private matchRequestId = 0;
-  pendingMatchStatus = $state<string | null>(null);
+  private match: {
+    setupId: string;
+    windowId: number;
+    token: string;
+    status: { text: string };
+  } | null = null;
 
-  matchSetup(setupId: string, tie: { windowId: number; token: string }): void {
-    this.pendingMatchStatus = null;
+  matchSetup(setup: SetupSummary, tie: { windowId: number; token: string }): { text: string } {
+    // Only this action owns the announcement. A later session action replaces it in the panel.
+    const status = $state({ text: `Matching “${setup.name}” to this window…` });
+    this.match = { setupId: setup.id, ...tie, status };
     this.send({
       type: 'setupAssociate',
-      setupId,
+      setupId: setup.id,
       windowId: tie.windowId,
       token: tie.token,
       requestId: ++this.matchRequestId,
     });
+    return status;
+  }
+
+  private clearMatch(): void {
+    if (!this.match) return;
+    this.match.status.text = '';
+    this.match = null;
   }
 
   onFocusSearch: (() => void) | null = null;
@@ -241,16 +256,27 @@ export class TabState {
         this.layouts = new Map(this.layouts).set(msg.windowId, msg.layout);
         if (this.layoutWait.delete(msg.windowId) && this.layoutWait.size === 0) this.flush();
         return;
-      case 'setups':
+      case 'setups': {
         this.setups = msg.setups;
+        const match = this.match;
+        if (match) {
+          const setup = msg.setups.find((s) => s.id === match.setupId);
+          if (
+            !setup?.restore?.some((r) => r.windowId === match.windowId && r.token === match.token)
+          ) {
+            this.clearMatch();
+          }
+        }
         return;
+      }
       case 'setupMatchPending':
-        if (msg.requestId === this.matchRequestId) this.pendingMatchStatus = msg.text;
+        if (this.match && msg.requestId === this.matchRequestId) this.match.status.text = msg.text;
         return;
       case 'focusSearch':
         this.onFocusSearch?.();
         return;
       case 'notice':
+        if (msg.text === PINS_FULL || msg.text === SETUP_CHANGED) this.clearMatch();
         this.onNotice?.({ level: msg.level, text: msg.text });
         return;
     }

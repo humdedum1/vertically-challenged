@@ -107,7 +107,10 @@ describe('session export', () => {
   it.each([
     ['https://a.example/path\\', 'https://a.example/path/'],
     ['http://a.example/a\\(b)%5C', 'http://a.example/a/%28b%29%5C'],
-  ])('normalizes imported path backslashes in %j', (url, destination) => {
+    ['https://a.example/?q=\\', 'https://a.example/?q=%5C'],
+    ['http://a.example/#f\\', 'http://a.example/#f%5C'],
+    ['https://a.example/a\\b?q=\\(', 'https://a.example/a/b?q=%5C%28'],
+  ])('handles backslashes in imported Markdown link destinations for %j', (url, destination) => {
     const [imported] = parseSessions([
       {
         ...session,

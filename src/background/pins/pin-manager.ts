@@ -371,7 +371,7 @@ interface CoherentRead {
 
 interface DeferredRestore {
   bindings: Map<number, string | undefined>;
-  layout: WindowLayout;
+  pending: readonly WindowLayout[];
   layouts: readonly WindowLayout[];
   holds: ReadonlySet<number>;
   batch?: object;
@@ -929,30 +929,31 @@ export class PinManager {
         l.pinned.some((n) => n.kind === 'folder'),
     );
     if (!structured.length) return;
-    const heldLayouts = new Map<string, Set<number>>();
+    const holds = new Set<number>();
+    const windows = this.plainImportWindows();
     // As in the retry, a snapshot missing a tab can't prove the window lacks a tie (#64).
-    const matches = this.matchImported(
-      structured,
-      (w) =>
-        this.deps.storeComplete?.(w) === false ? undefined : this.deps.store.snapshot(w).tabs,
-      (layoutId, w) => {
-        const holds = heldLayouts.get(layoutId);
-        if (holds) holds.add(w);
-        else heldLayouts.set(layoutId, new Set([w]));
-      },
-    );
-    if (heldLayouts.size) {
-      const bindings = new Map(
-        this.plainImportWindows().map(({ id }) => [id, this.bindings.get(id)]),
-      );
+    const incomplete = windows.some(({ id }) => this.deps.storeComplete?.(id) === false);
+    // A listed window with no snapshot at import has no evidence to retry against.
+    if (incomplete && windows.some(({ id }) => !this.deps.store.order(id).length)) return;
+    const matches = incomplete
+      ? new Map<number, Match>()
+      : this.matchImported(
+          structured,
+          (w) => this.deps.store.snapshot(w).tabs,
+          (_, w) => holds.add(w),
+        );
+    if (incomplete || holds.size) {
+      const bindings = new Map(windows.map(({ id }) => [id, this.bindings.get(id)]));
       // A held layout can also block an unheld one it ties with elsewhere, so every
       // unmatched layout of this import waits for the holds and retries with them.
-      const allHolds = new Set([...heldLayouts.values()].flatMap((h) => [...h]));
       const matched = new Set([...matches.values()].map((m) => m.layoutId));
-      for (const layout of structured) {
-        const holds = heldLayouts.get(layout.id) ?? (matched.has(layout.id) ? undefined : allHolds);
-        if (holds) this.deferredRestores.add({ bindings, layout, layouts: structured, holds });
+      const pending = structured.filter((l) => !matched.has(l.id));
+      if (incomplete) {
+        // Without a full snapshot we can't tell which replacements are rivals.
+        for (const { id } of windows) if (this.windowHasReplacement(id)) holds.add(id);
       }
+      this.deferredRestores.add({ bindings, pending, layouts: structured, holds });
+      if (incomplete) this.scheduleRestoreRetries();
     }
     for (const [windowId, m] of matches)
       if (this.looksClash(windowId, m)) matches.delete(windowId);
@@ -1049,11 +1050,13 @@ export class PinManager {
         !windows.some(
           ({ id }) => retry.bindings.has(id) && this.bindings.get(id) === retry.bindings.get(id),
         ) ||
-        this.setupLayout(retry.layout.id) !== retry.layout
+        !retry.pending.some((l) => this.setupLayout(l.id) === l)
       ) {
         this.deferredRestores.delete(retry);
         continue;
       }
+      // Read repair schedules its own retries with backoff. Don't spin on an index gap.
+      if (windows.some(({ id }) => this.deps.windowReadHeld?.(id))) continue;
       for (const { id } of windows) {
         const batch = this.deps.requestResync?.(id, true);
         if (batch) retry.batch = batch;
@@ -1065,25 +1068,33 @@ export class PinManager {
   private retryRestored(
     batch: object | undefined,
     read: (windowId: number) => readonly TabInfo[] | undefined,
+    ordered: (windowId: number) => boolean,
   ): number[] {
     if (!batch) return [];
-    const byImport = new Map<readonly WindowLayout[], Map<number, Match>>();
     const matches: [number, Match][] = [];
     for (const retry of this.deferredRestores) {
       if (retry.batch !== batch) continue;
-      this.deferredRestores.delete(retry);
-      const { bindings, layout, layouts } = retry;
-      if (this.setupLayout(layout.id) !== layout) continue;
-      let fresh = byImport.get(layouts);
-      if (!fresh) {
-        fresh = this.matchImported(
-          layouts.flatMap((l) => this.setupLayout(l.id) ?? []),
-          read,
-        );
-        byImport.set(layouts, fresh);
+      const { bindings, pending, layouts } = retry;
+      let gap = false;
+      const fresh = this.matchImported(
+        layouts.flatMap((l) => this.setupLayout(l.id) ?? []),
+        (w) => {
+          const tabs = read(w);
+          if (!tabs || ordered(w)) return tabs;
+          gap = true;
+          return undefined;
+        },
+      );
+      if (gap) {
+        delete retry.batch;
+        continue;
       }
+      this.deferredRestores.delete(retry);
+      const eligible = new Set(
+        pending.filter((l) => this.setupLayout(l.id) === l).map((l) => l.id),
+      );
       for (const [w, m] of fresh) {
-        if (m.layoutId === layout.id && bindings.has(w) && this.bindings.get(w) === bindings.get(w))
+        if (eligible.has(m.layoutId) && bindings.has(w) && this.bindings.get(w) === bindings.get(w))
           matches.push([w, m]);
       }
     }
@@ -1671,8 +1682,10 @@ export class PinManager {
       const matched = await this.matchReopenedWindows(ids);
       const verified = this.verifyReplacements(reads, current);
       // A read that dropped a tab can't prove the window lacks a tie; the setup stays manual.
-      const rebound = this.retryRestored(readBatch, (w) =>
-        current(w) && complete(w) ? reads.get(w) : undefined,
+      const rebound = this.retryRestored(
+        readBatch,
+        (w) => (current(w) && complete(w) ? reads.get(w) : undefined),
+        ordered,
       );
       if (verified.size || reads.size) this.scheduleRestoreRetries();
       const read = readBatch && {

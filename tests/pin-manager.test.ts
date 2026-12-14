@@ -4357,6 +4357,119 @@ describe('layout backups', () => {
     );
   });
 
+  it('keeps both tied imports pending when the first of two replacement holds releases', async () => {
+    const shared = 'https://shared.test/';
+    const peer = pinned(10, 1, shared);
+    const own = [
+      pinned(20, 2, shared),
+      pinned(22, 2, 'https://c.test/'),
+      pinned(23, 2, 'https://d.test/'),
+    ];
+    const t = setup({ windows: { 1: [peer], 2: own } });
+    const batch = {};
+    const requestResync = vi.fn(() => batch);
+    const pins = new PinManager({ ...t.deps, requestResync });
+    await pins.loaded;
+    await settle();
+    const first = pins.onReplaced(11, 10);
+    const second = pins.onReplaced(21, 20);
+    // Both imports tie in window 1. Only the longer import qualifies in window 2.
+    const short = layout(8, [], { name: 'Short', essentials: [item('one', shared)] });
+    const long = layout(9, [], {
+      name: 'Long',
+      essentials: own.map((t, k) => item(`long${k}`, t.url)),
+    });
+    expect(await pins.restoreBackupLayouts([short, long])).toBe(2);
+    const a = pinned(11, 1, shared);
+    first.lookup(a);
+    t.resync(1, [a]);
+    await pins.afterFlush([1], new Map([[1, [a]]]));
+    expect(pins.isReplacing(1)).toBe(false);
+    expect(pins.isReplacing(2)).toBe(true);
+    expect(requestResync).not.toHaveBeenCalled();
+    expect(pins.setups()).toHaveLength(2);
+
+    const b = pinned(21, 2, shared);
+    const after = [b, ...own.slice(1)];
+    second.lookup(b);
+    t.resync(2, after);
+    await pins.afterFlush([2], new Map([[2, after]]));
+    expect(requestResync).toHaveBeenCalledWith(1, true);
+    await pins.afterFlush(
+      [1, 2],
+      new Map([
+        [1, [a]],
+        [2, after],
+      ]),
+      new Set(),
+      () => true,
+      batch,
+    );
+    expect(pins.layoutOf(1)).toMatchObject({ name: short.name, essentials: [{ tabId: 11 }] });
+    expect(pins.layoutOf(2)).toMatchObject({ name: long.name });
+    expect(pins.setups()).toHaveLength(0);
+  });
+
+  it.each(['index gap on retry', 'incomplete initial snapshot'])(
+    'binds only after a complete read of the peer (%s)',
+    async (scenario) => {
+      const url = 'https://pin.test/';
+      const source = pinned(10, 1, url);
+      const peer = pinned(20, 2, 'https://other.test/');
+      const t = setup({ windows: { 1: [source], 2: [peer] } });
+      let incomplete = scenario === 'incomplete initial snapshot';
+      let repairing = false;
+      let batch = {};
+      const requestResync = vi.fn(() => batch);
+      const pins = new PinManager({
+        ...t.deps,
+        requestResync,
+        storeComplete: (w) => w !== 2 || !incomplete,
+        windowReadHeld: (w) => w === 2 && repairing,
+      });
+      await pins.loaded;
+      await settle();
+      const replacement = incomplete ? undefined : pins.onReplaced(11, 10);
+      const backup = layout(9, [], { name: 'Imported', essentials: [item('one', url)] });
+      expect(await pins.restoreBackupLayouts([backup])).toBe(1);
+      expect(pins.setups()).toHaveLength(1);
+      const live = replacement ? pinned(11, 1, url) : source;
+      if (replacement) {
+        replacement.lookup(live);
+        t.resync(1, [live]);
+        await pins.afterFlush([1], new Map([[1, [live]]]));
+      }
+      expect(requestResync).toHaveBeenCalledWith(1, true);
+      expect(requestResync).toHaveBeenCalledWith(2, true);
+      const reads = new Map([
+        [1, [live]],
+        [2, [peer]],
+      ]);
+      const complete = () => true;
+      if (scenario === 'index gap on retry') {
+        // Every returned tab converted, but the peer's raw indices skipped a tab.
+        repairing = true;
+        const gapped = batch;
+        batch = {};
+        requestResync.mockClear();
+        await pins.afterFlush([1, 2], reads, new Set(), complete, gapped, complete, (w) => w !== 2);
+        expect(pins.setups()).toHaveLength(1);
+        expect(requestResync).not.toHaveBeenCalled();
+        repairing = false;
+        await pins.afterFlush([2], new Map([[2, [peer]]]));
+        expect(requestResync).toHaveBeenCalledWith(1, true);
+        expect(requestResync).toHaveBeenCalledWith(2, true);
+      }
+      incomplete = false;
+      await pins.afterFlush([1, 2], reads, new Set(), complete, batch);
+      expect(pins.layoutOf(1)).toMatchObject({
+        name: backup.name,
+        essentials: [{ tabId: live.id }],
+      });
+      expect(pins.setups()).toHaveLength(0);
+    },
+  );
+
   it.each(['no edit', 'setup renamed', 'peer window named'] as const)(
     'binds an import a held peer import blocked once the hold releases (%s)',
     async (edit) => {

@@ -719,11 +719,23 @@ describe('Match this window announcements (#310)', () => {
     expect(status.text).toBe('Current');
   });
 
+  it('announces only the current pending reply after a tie token changes', async () => {
+    const { match, receive } = await panel();
+    const older = match();
+    const { status, requestId } = match();
+    receive({ type: 'setups', setups: [{ ...setup, restore: [{ ...tie, token: 'new' }] }] });
+    receive({ type: 'setupMatchPending', requestId: older.requestId, text: 'Old' });
+    expect(status.text).not.toBe('Old');
+    const text = 'No setup was matched to this window. Try again when the tabs stop changing.';
+    receive({ type: 'setupMatchPending', requestId, text });
+    expect(status.text).toBe(text);
+  });
+
   it.each<[string, WorkerMessage]>([
     ['success', { type: 'setups', setups: [] }],
     [
-      'changed tie',
-      { type: 'setups', setups: [{ ...setup, restore: [{ ...tie, token: 'new' }] }] },
+      'removed window restore',
+      { type: 'setups', setups: [{ ...setup, restore: [{ ...tie, windowId: 2 }] }] },
     ],
     ['full', { type: 'notice', level: 'info', text: 'A window holds at most 500 pinned tabs' }],
     [

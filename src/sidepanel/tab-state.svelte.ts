@@ -58,14 +58,13 @@ export class TabState {
   private match: {
     setupId: string;
     windowId: number;
-    token: string;
     status: { text: string };
   } | null = null;
 
   matchSetup(setup: SetupSummary, tie: { windowId: number; token: string }): { text: string } {
     // Only this action owns the announcement. A later session action replaces it in the panel.
     const status = $state({ text: `Matching “${setup.name}” to this window…` });
-    this.match = { setupId: setup.id, ...tie, status };
+    this.match = { setupId: setup.id, windowId: tie.windowId, status };
     this.send({
       type: 'setupAssociate',
       setupId: setup.id,
@@ -261,11 +260,8 @@ export class TabState {
         const match = this.match;
         if (match) {
           const setup = msg.setups.find((s) => s.id === match.setupId);
-          if (
-            !setup?.restore?.some((r) => r.windowId === match.windowId && r.token === match.token)
-          ) {
-            this.clearMatch();
-          }
+          // Pin changes can refresh the token before this request's pending reply arrives.
+          if (!setup?.restore?.some((r) => r.windowId === match.windowId)) this.clearMatch();
         }
         return;
       }

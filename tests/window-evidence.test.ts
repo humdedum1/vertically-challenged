@@ -163,6 +163,45 @@ async function boot() {
   return { ids, messages, touchW3, panel };
 }
 
+describe('tab resync for an unlisted window (#358)', () => {
+  beforeEach(async () => {
+    await boot();
+    reads[4] = [tab(401, 4, 0)];
+    api.windows.get.mockClear().mockRejectedValueOnce(new Error('Window lookup failed'));
+    api.windows.getAll.mockClear();
+  });
+
+  const attach = async () => {
+    emit(api.tabs.onAttached, 401, { newWindowId: 4, newPosition: 0 });
+    await advance(1000);
+  };
+
+  it.each(['rejects', 'omits the window'])('resyncs on retry when getAll %s', async (failure) => {
+    if (failure === 'rejects') api.windows.getAll.mockRejectedValueOnce(new Error('List failed'));
+    api.windows.get.mockResolvedValueOnce({ id: 4, type: 'normal' });
+    await attach();
+    expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 4 });
+    expect(api.windows.get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['gone', 'popup'])('stops when the retry reports %s', async (result) => {
+    if (result === 'gone') api.windows.get.mockRejectedValueOnce(new Error('Invalid window ID: 4'));
+    else api.windows.get.mockResolvedValueOnce({ id: 4, type: 'popup' });
+    await attach();
+    expect(api.windows.get).toHaveBeenCalledTimes(2);
+    expect(api.windows.getAll).toHaveBeenCalledTimes(1);
+    expect(api.tabs.query).not.toHaveBeenCalledWith({ windowId: 4 });
+  });
+
+  it('stops after one inconclusive retry', async () => {
+    api.windows.get.mockRejectedValue(new Error('Still unavailable'));
+    await attach();
+    expect(api.windows.get).toHaveBeenCalledTimes(2);
+    expect(api.windows.getAll).toHaveBeenCalledTimes(2);
+    expect(api.tabs.query).not.toHaveBeenCalledWith({ windowId: 4 });
+  });
+});
+
 it('keeps cached group headers when the group read rejects on a flush retry (#185)', async () => {
   const cached = group(10, { title: 'Work', color: 'blue' });
   reads[1] = W1.map((tab) => ({ ...tab, groupId: cached.id }));

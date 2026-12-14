@@ -261,7 +261,9 @@ it.each(['popup', 'app'])('skips resync reads for tab events in a %s window', as
 
 it('does not queue an unlisted popup when the window lookup fails', async () => {
   const { emit } = await reviewFixture();
-  api.windows.get.mockRejectedValueOnce(new Error('Window temporarily unavailable'));
+  api.windows.get
+    .mockRejectedValueOnce(new Error('Window temporarily unavailable'))
+    .mockResolvedValueOnce({ id: 8, type: 'popup' });
   api.tabs.query.mockClear();
   emit(api.tabs.onAttached, 80, { newWindowId: 8, newPosition: 0 });
   await advance();

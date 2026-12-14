@@ -116,7 +116,10 @@ describe('fuzz: parsers never throw and keep their invariants', () => {
     // Random objects hardly ever hold a server, so each string is tried as one.
     for (const server of STRINGS) {
       const got = parseConfig({ oxicloud: { server } }).oxicloud.server;
-      expect(got).toBe(server === 'https://example.com/a' ? 'https://example.com' : '');
+      if (server === 'https://example.com/a') {
+        expect(new URL(got).origin).toBe('https://example.com');
+        expect(got).toBe(server);
+      } else expect(got).toBe('');
     }
   });
 

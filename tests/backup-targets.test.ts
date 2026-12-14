@@ -82,6 +82,30 @@ describe('webdav', () => {
     expect(calls[0]?.headers.Authorization).toBe(`Basic ${btoa('me:pw')}`);
   });
 
+  it('accepts a valid PROPFIND body at 1 MiB', async () => {
+    const xml = await multistatus(davEntry('/dav/Backups/', folderType)).text();
+    const target = webdavTarget(cfg, fake(() => davXml(xml.padEnd(1024 * 1024))).f);
+    await expect(target.list?.()).resolves.toEqual([]);
+  });
+
+  it.each(['declared', 'streamed'])('rejects a %s PROPFIND body over 1 MiB', async (mode) => {
+    const limit = 1024 * 1024;
+    const res =
+      mode === 'declared'
+        ? davXml('small', { 'Content-Length': String(limit + 1) })
+        : davXml(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new Uint8Array(limit));
+                controller.enqueue(new Uint8Array([0]));
+                controller.close();
+              },
+            }),
+          );
+    const target = webdavTarget(cfg, fake(() => res).f);
+    await expect(target.list?.()).rejects.toThrow('WebDAV listing exceeds 1 MiB');
+  });
+
   it('lists file names from a PROPFIND response and reports HTTP errors without secrets', async () => {
     const t = webdavTarget(
       cfg,
@@ -381,6 +405,15 @@ describe('oxicloud', () => {
     );
   });
 
+  it.each(['/team/files/', '/team/files', '/team/files/files/folder'])(
+    'keeps a mount named files when normalizing %s',
+    (path) => {
+      expect(oxicloudUrl({ ...cfg, server: cfg.server + path })).toBe(
+        'https://oxi.example/team/files/webdav/Backups',
+      );
+    },
+  );
+
   it('keeps URL punctuation in a folder name', () => {
     expect(oxicloudUrl({ ...cfg, folder: 'a?b#c' })).toBe('https://oxi.example/webdav/a%3Fb%23c');
   });
@@ -390,8 +423,8 @@ describe('oxicloud', () => {
     (folder) => expect(() => oxicloudUrl({ ...cfg, folder })).toThrow(/personal drive/),
   );
 
-  const configuredTarget = (folder = cfg.folder) =>
-    makeTarget(parseConfig({ target: 'oxicloud', oxicloud: { ...cfg, folder } }), () => {
+  const configuredTarget = (folder = cfg.folder, server = cfg.server) =>
+    makeTarget(parseConfig({ target: 'oxicloud', oxicloud: { ...cfg, folder, server } }), () => {
       throw new Error('Unexpected Downloads target');
     });
   const route = (c: Call) => {
@@ -425,6 +458,45 @@ describe('oxicloud', () => {
     ]);
     expect(calls.every((c) => c.credentials === 'omit')).toBe(true);
     expect(contains).toHaveBeenCalledWith({ origins: ['https://oxi.example/*'] });
+  });
+
+  it('keeps the server sub-path for layout checks, uploads, listings and reads', async () => {
+    const name = 'vc-backup-20260101-000000.vcb';
+    const base = '/team/My%20Cloud/webdav';
+    const { f, calls } = fake(({ method, url }) => {
+      if (method === 'GET') return new Response(new Uint8Array([7]));
+      if (method === 'PUT') return new Response(null, { status: 201 });
+      if (url.endsWith('/@drive/'))
+        return multistatus(
+          davEntry(`${base}/%40drive/`, `${folderType}<d:getetag>"root"</d:getetag>`),
+        );
+      if (url.endsWith('/webdav/'))
+        return multistatus(
+          davEntry(`${base}/`, `${folderType}<d:displayname>Personal</d:displayname>`),
+        );
+      return multistatus(
+        davEntry(`${base}/Backups/`, folderType),
+        davEntry(`${base}/Backups/${name}`, fileType),
+      );
+    });
+    contains.mockReset().mockResolvedValue(true);
+    vi.stubGlobal('fetch', f);
+    const server = 'https://oxi.example/team/My%20Cloud/';
+    const target = configuredTarget('Backups', server);
+    await target.put(name, new Uint8Array([7]));
+    expect(await target.list?.()).toEqual([name]);
+    expect(await target.get?.(name)).toEqual(new Uint8Array([7]));
+    expect(calls.map(({ method, url }) => [method, url])).toEqual([
+      ['PROPFIND', `${server}webdav/@drive/`],
+      ['PROPFIND', `${server}webdav/`],
+      ['PUT', `${server}webdav/Backups/${name}`],
+      ['PROPFIND', `${server}webdav/Backups`],
+      ['GET', `${server}webdav/Backups/${name}`],
+    ]);
+    expect(contains).toHaveBeenCalledWith({ origins: ['https://oxi.example/*'] });
+    await expect(
+      configuredTarget('Personal/Backups', server).put(name, new Uint8Array()),
+    ).rejects.toThrow(/below its root/);
   });
 
   it('lists backups for restore and never deletes', async () => {

@@ -14,13 +14,13 @@ it('disables the Settings section transition when reduced motion is preferred', 
       node.name === 'media' &&
       /^\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)$/.test(node.prelude),
   );
+  const detailsSelector =
+    /^:global\(:root:not\(\s*\[data-motion="full"\]\s*\)\)\s+details::details-content$/;
   const disablesDetailsTransition = reducedMotion?.block?.children.some(
     (node) =>
       node.type === 'Rule' &&
-      node.prelude.children.some(
-        (selector) =>
-          source.slice(selector.start, selector.end).replace(/\s+/g, ' ') ===
-          ':global(:root:not([data-motion="full"])) details::details-content',
+      node.prelude.children.some((selector) =>
+        detailsSelector.test(source.slice(selector.start, selector.end)),
       ) &&
       node.block.children.some(
         (declaration) =>

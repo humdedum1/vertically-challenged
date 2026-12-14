@@ -229,6 +229,65 @@ it('refreshes edited group headers after one rejected query without another even
   ).toEqual([updated]);
 });
 
+describe('group query retries', () => {
+  const updated = group(10, { windowId: 1 });
+  const query = api.tabGroups.query;
+
+  beforeEach(async () => {
+    await boot();
+    query.mockClear().mockRejectedValue(new Error('Query failed'));
+  });
+
+  it('grants one more retry when a new group event follows two failures', async () => {
+    emit(api.tabGroups.onUpdated, updated);
+    await advance();
+    expect(query).toHaveBeenCalledTimes(2);
+
+    emit(api.tabGroups.onUpdated, updated);
+    await advance();
+    expect(query).toHaveBeenCalledTimes(4);
+  });
+
+  it('restores the retry after a successful read even without a new group event', async () => {
+    emit(api.tabGroups.onUpdated, updated);
+    await advance(16);
+    expect(query).toHaveBeenCalledTimes(1);
+
+    // The retry succeeds, but a failed apply requeues the same change without a group event.
+    query.mockResolvedValueOnce([updated]);
+    const failure = vi.spyOn(TabStore.prototype, 'apply').mockImplementationOnce(() => {
+      throw new Error('Apply failed');
+    });
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await advance();
+      // Original failure, successful retry, requeued read and its own retry.
+      expect(query).toHaveBeenCalledTimes(4);
+    } finally {
+      failure.mockRestore();
+      logged.mockRestore();
+    }
+  });
+
+  it('skips the retry for a closing window', async () => {
+    emit(api.tabs.onRemoved, 101, { windowId: 1, isWindowClosing: true });
+    emit(api.tabGroups.onUpdated, updated);
+    await advance();
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves the retry for a group event arriving during a rejected read', async () => {
+    query.mockImplementationOnce(async () => {
+      emit(api.tabGroups.onUpdated, updated);
+      throw new Error('Query failed');
+    });
+    emit(api.tabGroups.onUpdated, updated);
+    await advance();
+    // The pending event gets its own read and retry.
+    expect(query).toHaveBeenCalledTimes(3);
+  });
+});
+
 it('keeps a window whose targeted read fails, and repairs only that window from a fallback', async () => {
   const w = await boot();
   // boot() already read every tab once; only reads after it count as retries.

@@ -108,6 +108,8 @@ describe('session export', () => {
     ['https://a.example/path\\', 'https://a.example/path/'],
     ['http://a.example/a\\(b)%5C', 'http://a.example/a/%28b%29%5C'],
     ['https://a.example/?q=\\', 'https://a.example/?q=%5C'],
+    // Parsing a query-only backslash would also insert a slash after the host.
+    ['https://a.example?q=\\', 'https://a.example?q=%5C'],
     ['http://a.example/#f\\', 'http://a.example/#f%5C'],
     ['https://a.example/a\\b?q=\\(', 'https://a.example/a/b?q=%5C%28'],
   ])('handles backslashes in imported Markdown link destinations for %j', (url, destination) => {

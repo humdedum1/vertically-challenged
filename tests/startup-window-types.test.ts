@@ -230,6 +230,27 @@ it('starts repair without waiting when either lookup confirms a normal window', 
   expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 5 });
 });
 
+it('releases the window after one 50 ms wait when both lookups fail', async () => {
+  vi.useFakeTimers();
+  api.tabs.query.mockResolvedValue([]);
+  api.windows.getAll.mockResolvedValue([]);
+  api.windows.get.mockRejectedValue(new Error('Window still opening'));
+
+  startBackground();
+  const moveTab = api.tabs.onMoved.addListener.mock.calls[0]?.[0];
+  moveTab(40, { windowId: 4, fromIndex: 0, toIndex: 1 });
+  await vi.advanceTimersByTimeAsync(49);
+  expect(api.windows.get).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(api.windows.get).toHaveBeenCalledTimes(2);
+
+  // A move for the same window is ignored while its previous check is pending.
+  api.windows.get.mockResolvedValue({ id: 4, type: 'normal' });
+  moveTab(40, { windowId: 4, fromIndex: 1, toIndex: 0 });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(api.windows.get).toHaveBeenCalledTimes(3);
+});
+
 it('stops after two inconclusive lookups and skips retries for closed windows', async () => {
   vi.useFakeTimers();
   api.tabs.query.mockResolvedValue([]);

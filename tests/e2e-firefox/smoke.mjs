@@ -1170,6 +1170,24 @@ try {
     }
   });
 
+  // Close the sibling first here. A later close can reconcile the saved title
+  // from the live tab and hide a title change caused by Stay.
+  await check('selected close: Stay preserves the last selected pin', async () => {
+    const fixtures = [pinCloseFixture('plain'), pinCloseFixture('prompt')];
+    try {
+      const leave = await launchPin(fixtures[0]);
+      const stay = await launchPin(fixtures[1]);
+      await clickPinClose(leave, [stay]);
+      await waitFor(async () => !(await tabOpen(leave.tabId)));
+      await waitFor(async () => !(await savedPins()).some(({ id }) => id === leave.id));
+      await answerClosePrompt(stay.tabId, false);
+      await assertPinRetained(stay);
+      assert.equal(await tabOpen(stay.tabId), true);
+    } finally {
+      await cleanPinClose(fixtures);
+    }
+  });
+
   await check(
     'selected close: Stay keeps its pin and the next confirmed tab loses its pin',
     async () => {

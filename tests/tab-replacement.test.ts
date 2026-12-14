@@ -1588,6 +1588,7 @@ it.each([
   'late tied peer',
   'failed peer read',
   'incomplete peer read',
+  'departing peer',
   'complete peer read',
   'incomplete peer at import',
   'unread peer',
@@ -1598,6 +1599,7 @@ it.each([
     'late tied peer',
     'failed peer read',
     'incomplete peer read',
+    'departing peer',
     'complete peer read',
     'incomplete peer at import',
   ].includes(scenario)
@@ -1723,6 +1725,20 @@ it.each([
       ),
       peerSource,
     ]);
+  if (scenario === 'departing peer') {
+    // Start a second replacement after import. Its removed tab still appears
+    // in the browser's read when the first replacement expires.
+    api.tabs.get.mockReturnValueOnce(new Promise(() => {}));
+    w.replace(71, 70);
+    await advance();
+    api.tabs.query.mockClear();
+    await advance(4250);
+    w.emit(api.tabs.onAttached, 71, { newWindowId: 2 });
+    await advance(100);
+    expect(w.layout().id).toBe(existing.id);
+    expect(api.tabs.query.mock.calls.filter(([q]) => q.windowId === 1)).toHaveLength(1);
+    windows.set(2, [...otherPins, peerTail]);
+  }
   let retryRead = false;
   if (
     ['binding changed', 'invalidated read', 'failed read', 'failed peer read'].includes(scenario)
@@ -1736,22 +1752,43 @@ it.each([
         expect(second).toEqual({ ok: true, count: 1 });
       } else if (scenario === 'invalidated read') {
         w.emit(api.tabs.onAttached, 51, { newWindowId: 1 });
+        // This superseded snapshot would rule out the match.
+        return pins.map((t) => ({ ...t, url: 'https://stale.test/' }));
       } else {
         throw new Error('Window read failed');
       }
       return read(query);
     });
   }
-  await advance(5600);
+  // The original replacement has expired, but the first repair timer has not fired.
+  await advance(4900);
   if (['binding changed', 'invalidated read', 'failed read', 'failed peer read'].includes(scenario))
     expect(retryRead).toBe(true);
+  if (['failed read', 'failed peer read', 'incomplete peer read'].includes(scenario)) {
+    expect(w.layout().id).toBe(existing.id);
+    if (scenario === 'incomplete peer read') windows.set(2, [...otherPins, peerSource]);
+    await advance(1200);
+    expect(w.currentLayout().id).toBe(saved.id);
+  }
   w.emit(api.tabs.onAttached, 51, { newWindowId: 1 });
   await advance(500);
   const final = persisted();
   const binding = final.bindings.find((b) => b.windowId === 1)?.layoutId;
   const binds = w.messages().filter((m) => m.type === 'layout' && m.layout.id === saved.id);
   const imported = final.layouts.find((l) => l.id === saved.id);
-  if (['release', 'quiet', 'private peer', 'complete peer read'].includes(scenario)) {
+  if (
+    [
+      'release',
+      'quiet',
+      'private peer',
+      'complete peer read',
+      'invalidated read',
+      'failed read',
+      'failed peer read',
+      'incomplete peer read',
+      'departing peer',
+    ].includes(scenario)
+  ) {
     expect(binding).toBe(saved.id);
     expect(binds).toHaveLength(1);
     for (const layout of [w.currentLayout(), imported])

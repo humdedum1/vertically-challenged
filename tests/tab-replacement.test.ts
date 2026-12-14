@@ -915,6 +915,69 @@ it.each(['fast lookup', 'pending lookup with another flush', 'overlapping native
   },
 );
 
+it('keeps a panel reorder over a native drag when only placement confirmation is pending', async () => {
+  const extra = { ...tab(60, 3), pinned: false, url: 'https://new.test/pin' };
+  const plain = { ...tab(61, 4), pinned: false, url: 'https://plain.test/' };
+  let strip = [tab(10), tab(11, 1), tab(12, 2), extra, plain];
+  const w = await reviewFixture({ bootTabs: strip });
+  const order = (layout: WindowLayout) => flattenItems(layout).map((row) => row.tabId);
+  const move = (id: number, index: number) => {
+    const { next, event } = moveTab(strip, id, index);
+    strip = next;
+    w.emit(api.tabs.onMoved, id, event);
+  };
+  api.tabs.move.mockImplementation(async (id, { index }) => move(id, index));
+
+  // An unrelated unpinned swap creates the hold needed to queue a placement.
+  const swapped = { ...plain, id: 71 };
+  const lookup = Promise.withResolvers<typeof swapped>();
+  api.tabs.get.mockReturnValueOnce(lookup.promise);
+  w.replace(71, 61);
+  strip = [tab(10), tab(11, 1), tab(12, 2), extra, swapped];
+  api.tabs.query.mockResolvedValue(strip);
+  await advance();
+  await w.send({
+    type: 'pinTabs',
+    windowId: 1,
+    tabIds: [60],
+    dest: { zone: 'pinned', folderId: null, index: 0 },
+  });
+  const pinned = { ...extra, pinned: true };
+  strip = [tab(10), tab(11, 1), tab(12, 2), pinned, swapped];
+  api.tabs.query.mockResolvedValue(strip);
+  w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
+  await advance();
+
+  // Let the unpinned replacement expire before either reorder. Keep only the placement read open.
+  const confirmation = Promise.withResolvers<typeof strip>();
+  api.tabs.query.mockClear().mockResolvedValueOnce(strip).mockReturnValueOnce(confirmation.promise);
+  lookup.resolve(swapped);
+  await advance(6000);
+  expect(api.tabs.query).toHaveBeenCalledTimes(2);
+  expect(order(w.layout())).toEqual([60, 10, 11, 12]);
+
+  await w.send({
+    type: 'pinMove',
+    windowId: 1,
+    toWindowId: 1,
+    nodeId: itemId(12),
+    dest: { zone: 'pinned', folderId, index: 0 },
+  });
+  const intended = [60, 12, 10, 11];
+  expect(order(w.layout())).toEqual(intended);
+  move(11, 0);
+  await advance();
+  expect(strip.map((t) => t.id)).toEqual([11, 10, 12, 60, 71]);
+  expect(order(w.layout())).toEqual(intended);
+  expect(api.tabs.move).not.toHaveBeenCalled();
+
+  confirmation.resolve(strip);
+  await advance(6000);
+  expect(order(w.layout())).toEqual(intended);
+  expect(order(savedLayout())).toEqual(intended);
+  expect(strip.map((t) => t.id)).toEqual([...intended, 71]);
+});
+
 it.each(['first read', 'retry', 'exhaustion', 'later panel edit'] as const)(
   'keeps an accepted panel reorder while another pin waits for a placement read (%s)',
   async (scenario) => {

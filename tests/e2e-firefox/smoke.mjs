@@ -1496,7 +1496,8 @@ try {
     'a new tab in a private window is redirected to the configured new-tab URL',
     async () => {
       await driver.get(PANEL);
-      const target = 'about:blank#custom-new-tab';
+      // Require a completed navigation away from Firefox's initial about:blank.
+      const target = `http://127.0.0.1:${port}/?new-tab`;
       const original = await inPanel(
         async () => (await browser.storage.sync.get('settings')).settings ?? null,
       );
@@ -1520,7 +1521,10 @@ try {
             inPanel(
               async (w, url, expected) => {
                 const tabs = await browser.tabs.query({ windowId: w });
-                return tabs.length === expected && tabs.every((t) => t.incognito && t.url === url);
+                return (
+                  tabs.length === expected &&
+                  tabs.every((t) => t.incognito && t.url === url && t.status === 'complete')
+                );
               },
               win,
               target,

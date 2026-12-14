@@ -1,6 +1,6 @@
 // PR #47 review round 8 (item 73): legacy statuses after upgrade, WebDAV listings dev could read,
 // and a folder address whose fragment or query would let a PUT replace another file.
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   backupHealth,
   CONFIG_KEY,
@@ -12,7 +12,7 @@ import {
 import { encode } from '../src/backup/codec';
 import { backupName } from '../src/backup/retention';
 import { buildFullBackup } from '../src/backup/snapshot';
-import { oxicloudUrl, webdavTarget } from '../src/backup/targets';
+import { oxicloudTarget, oxicloudUrl, webdavTarget } from '../src/backup/targets';
 import { DEFAULT_SETTINGS } from '../src/settings/schema';
 
 const date = (day: number) => new Date(Date.UTC(2026, 0, day));
@@ -28,8 +28,8 @@ const payload = (customCss: string) => ({
   sessions: [],
   customCss,
 });
-const row = (href: string, type: string) =>
-  `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype>${type}</d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
+const row = (href: string, type: string, props = '') =>
+  `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype>${type}</d:resourcetype>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`;
 const folderRow = row(`${path}/`, '<d:collection/>');
 const listing = (contents: string, extra = '') =>
   new Response(`<d:multistatus xmlns:d="DAV:" ${extra}>${contents}</d:multistatus>`, {
@@ -209,6 +209,27 @@ it.each([
   expect(methods).toEqual([]);
   expect([...files.keys()]).toEqual([`${path}/archive.vcb`]);
   expect(files.get(`${path}/archive.vcb`)).toEqual(old);
+});
+
+it('asks for a different folder on the first OxiCloud upload with a padded drive root', async ({
+  onTestFinished,
+}) => {
+  const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('unexpected request'));
+  onTestFinished(() => request.mockRestore());
+  request
+    .mockResolvedValueOnce(
+      listing(row('/webdav/@drive/', '<d:collection/>', '<d:getetag>"root"</d:getetag>')),
+    )
+    .mockResolvedValueOnce(
+      listing(row('/webdav/', '<d:collection/>', '<d:displayname>Personal</d:displayname>')),
+    );
+  const target = oxicloudTarget(
+    { server: 'https://oxi.invalid', user: 'u', password: 'p', folder: 'Personal /Backups' },
+    async () => true,
+  );
+  await expect(target.put(name, new Uint8Array())).rejects.toThrow(
+    /matches the personal drive root.*choose a different folder name/i,
+  );
 });
 
 it('an OxiCloud folder with # or ? keeps it inside the path', () => {

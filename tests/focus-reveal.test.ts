@@ -130,10 +130,11 @@ describe('focus reveal', () => {
     f.dispose();
   });
 
-  it('dispose drops a pending reveal', () => {
+  it('dispose drops a pending reveal when called unbound', () => {
+    const { dispose } = fr;
     fr.windowFocus();
     fr.treeFocus();
-    fr.dispose();
+    dispose();
     vi.advanceTimersByTime(1000);
     expect(reveal).not.toHaveBeenCalled();
   });

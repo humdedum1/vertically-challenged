@@ -27,7 +27,7 @@ export interface TabMenuContext {
   /** Tabs in the target window. */
   allTabs: readonly TabInfo[];
   /** Provides tab order for selections spanning other windows. */
-  tabsOfWindow?: (windowId: number) => readonly TabInfo[];
+  windowViewById?: ReadonlyMap<number, { tabs: readonly TabInfo[] }>;
   essentialsCount: number;
   pinned: readonly PinNode[];
   groups: readonly GroupInfo[];
@@ -76,7 +76,8 @@ export function tabMenu(c: TabMenuContext): MenuItem[] {
   const suspendable = c.tabs.filter((t) => !t.discarded).map((t) => t.id);
   const canMoveSelectionToEdge = (edge: Edge) =>
     [...new Set(c.tabs.map((tab) => tab.windowId))].some((windowId) => {
-      const windowTabs = windowId === c.target.windowId ? c.allTabs : c.tabsOfWindow?.(windowId);
+      const windowTabs =
+        windowId === c.target.windowId ? c.allTabs : c.windowViewById?.get(windowId)?.tabs;
       // Without that window's strip, leave Move available: the worker checks each live strip.
       return windowTabs === undefined || canMoveToEdge(windowTabs, c.tabs, edge);
     });

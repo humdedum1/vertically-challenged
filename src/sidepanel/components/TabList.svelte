@@ -755,7 +755,7 @@ function tabMenuFor(tab: TabInfo): MenuItem[] {
     essentialsCount: layoutOf(winId)?.essentials.length ?? 0,
     pinned: layoutOf(winId)?.pinned ?? [],
     allTabs: tabsOfWindow(winId),
-    tabsOfWindow,
+    windowViewById,
     groups: allGroups.filter((g) => g.windowId === winId),
     send,
     windows: tabState.windowList,

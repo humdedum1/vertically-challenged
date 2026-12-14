@@ -233,6 +233,8 @@ it.each([
   { first: 2, second: 2, start: false, end: true },
   { first: 0, second: 2, start: false, end: false },
   { first: 2, second: 0, start: false, end: false },
+  { first: 0, second: 'unknown', start: false, end: false },
+  { first: 2, second: 'unknown', start: false, end: false },
 ] as const)(
   'sets Firefox move-to-edge availability for tabs at $first and $second in separate windows',
   ({ first, second, start, end }) => {
@@ -243,11 +245,13 @@ it.each([
       tab(5, { windowId: 2 }),
       tab(6, { windowId: 2 }),
     ] as const;
+    const windowViewById = new Map([[1, { tabs: firstWindow }]]);
+    if (second !== 'unknown') windowViewById.set(2, { tabs: secondWindow });
     const items = tabMenu({
       target: firstWindow[first],
-      tabs: [firstWindow[first], secondWindow[second]],
+      tabs: [firstWindow[first], secondWindow[second === 'unknown' ? 0 : second]],
       allTabs: firstWindow,
-      tabsOfWindow: (windowId) => (windowId === 1 ? firstWindow : secondWindow),
+      windowViewById,
       essentialsCount: 0,
       pinned: [],
       groups: [],

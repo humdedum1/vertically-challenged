@@ -611,14 +611,15 @@ export class PinManager {
     }
 
     if (alive) {
+      this.resumeLate(lt[LATE_KEY]);
       // Windows closed while the worker was gone. An empty list means the query failed,
       // and dropping every binding on that basis would duplicate all layouts.
       const live = new Set(this.deps.windows().map((w) => w.id));
       if (live.size > 0) {
-        for (const [w, layoutId] of [...this.bindings]) {
+        for (const w of new Set([...this.bindings.keys(), ...this.ties.keys()])) {
           // The close that woke us still needs its binding when its queued handler runs.
           if (live.has(w) || this.closed.has(w)) continue;
-          await this.probeBoundClosure(w, layoutId);
+          await this.probeWakeClosure(w, this.bindings.get(w));
         }
       }
       const moving = mv[MOVING_KEY];
@@ -627,7 +628,6 @@ export class PinManager {
           if (typeof w === 'number' && this.bindings.has(w)) this.resume.add(w);
       }
       this.lastMoving = JSON.stringify(Array.isArray(moving) ? moving : []);
-      this.resumeLate(lt[LATE_KEY]);
       this.resumeClosed(cw[CLOSED_KEY]);
     } else {
       // Updates clear storage.session too; live tab IDs can still identify their windows.
@@ -695,25 +695,33 @@ export class PinManager {
     this.lastSetups = JSON.stringify(this.setups());
   }
 
-  /** Retry a failed wake probe while the same window binding still needs confirmation. */
-  private async probeBoundClosure(
+  /** Retry a failed wake probe while the same binding or unbound tie still needs confirmation. */
+  private async probeWakeClosure(
     windowId: number,
-    layoutId: string,
+    layoutId: string | undefined,
     attempt = 1,
   ): Promise<boolean> {
-    const stillBound = () => this.bindings.get(windowId) === layoutId && !this.closed.has(windowId);
-    if (!stillBound()) return false;
+    const stillPending = () =>
+      this.bindings.get(windowId) === layoutId &&
+      (layoutId !== undefined || this.ties.has(windowId)) &&
+      !this.closed.has(windowId);
+    if (!stillPending()) return false;
     const gone = await (this.deps.windowGone?.(windowId).catch(() => null) ?? true);
     // A real removal event can arrive while the browser is being asked.
-    if (!stillBound()) return false;
+    if (!stillPending()) return false;
     if (gone === true) {
       this.unbind(windowId);
+      this.restartMatched.delete(windowId);
+      if (this.ties.delete(windowId)) {
+        this.lateDirty = true;
+        this.markDirty(true);
+      }
       return true;
     } else if (gone === null && attempt < WINDOW_PROBE_MAX_ATTEMPTS) {
       setTimeout(() => {
         void this.exclusive(async () => {
           if (this.deps.windows().some((w) => w.id === windowId)) return;
-          if (await this.probeBoundClosure(windowId, layoutId, attempt + 1)) this.publishSetups();
+          if (await this.probeWakeClosure(windowId, layoutId, attempt + 1)) this.publishSetups();
         });
       }, WINDOW_PROBE_RETRY_MS);
     }
@@ -3007,9 +3015,12 @@ export class PinManager {
       if (flattenItems(s).length + dormant.length > MAX_ITEMS) return 'full';
       this.bindMatch(windowId, { layoutId: s.id, bind });
       // After the grace period no late tab is paired with its dormant items any more.
-      if (!this.inLateRestore()) this.restartMatched.delete(windowId);
+      // The current tabs already had their chance to pair with the setup. Adopt extras
+      // without claiming the window's closed pins, then allow genuinely late arrivals.
+      this.restartMatched.delete(windowId);
       for (const item of dormant) this.appendPinned(windowId, item);
       const changed = this.pass([windowId], 0, windowId);
+      if (this.inLateRestore()) this.restartMatched.add(windowId);
       changed.add(windowId);
       this.publish(changed);
       this.publishSetups();

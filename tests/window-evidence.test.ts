@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startBackground } from '../src/background/index';
-import { ALIVE_KEY } from '../src/background/pins/pin-manager';
+import { ALIVE_KEY, PinManager } from '../src/background/pins/pin-manager';
 import { fallbackRepairs, HELD_KEY, REPAIR_ALARM, windowGone } from '../src/background/read-repair';
 import { createSyncPublisher } from '../src/background/sync/publisher';
 import { TabStore } from '../src/background/tab-store';
@@ -713,6 +713,31 @@ describe('Match this window flushes queued tab events in the real wiring (#132, 
     await advance(2000);
     await done;
   }
+
+  it('reports a pending match to the requesting panel without a toast or automatic retry', async () => {
+    const w = await tiedStart();
+    const match = vi.spyOn(PinManager.prototype, 'associateSetup').mockResolvedValue('pending');
+    try {
+      const done = emit(w.panel.onMessage, {
+        type: 'setupAssociate',
+        setupId: SETUP,
+        windowId: 1,
+        token: w.token(1),
+        requestId: 42,
+      });
+      await advance(2000);
+      await done;
+      expect(match).toHaveBeenCalledTimes(1);
+      expect(w.messages()).toContainEqual({
+        type: 'setupMatchPending',
+        requestId: 42,
+        text: 'Tabs are still changing. Try again once they settle.',
+      });
+      expect(w.notices()).toEqual([]);
+    } finally {
+      match.mockRestore();
+    }
+  });
 
   it('flushes a native unpin still queued before it binds the setup', async () => {
     const w = await tiedStart();

@@ -134,7 +134,7 @@ export type PanelMessage =
   | { type: 'setupOpen'; setupId: string }
   | { type: 'setupApply'; setupId: string; windowId: number }
   /** "Match this window": `token` names the tie the panel showed (SetupSummary.restore). */
-  | { type: 'setupAssociate'; setupId: string; windowId: number; token: string }
+  | { type: 'setupAssociate'; setupId: string; windowId: number; token: string; requestId?: number }
   | { type: 'setupRename'; setupId: string; name: string }
   | { type: 'setupDelete'; setupId: string }
   /**
@@ -237,6 +237,7 @@ export const isPinMessage = (m: PanelMessage): m is PinMessage => PIN_TYPES.has(
 /** Service worker → panel. */
 export type WorkerMessage =
   | { type: 'pong' }
+  | { type: 'setupMatchPending'; requestId: number; text: string }
   | {
       type: 'snapshot';
       windowId: number;
@@ -439,7 +440,13 @@ function parsePinMessage(m: Record<string, unknown>): PinMessage | null {
         isId(m.windowId) &&
         typeof m.token === 'string' &&
         /^[0-9a-f]{16}$/.test(m.token)
-        ? { type: 'setupAssociate', setupId: m.setupId, windowId: m.windowId, token: m.token }
+        ? {
+            type: 'setupAssociate',
+            setupId: m.setupId,
+            windowId: m.windowId,
+            token: m.token,
+            ...(isId(m.requestId) ? { requestId: m.requestId } : {}),
+          }
         : null;
     case 'setupRename':
       return isNodeId(m.setupId) && isLayoutName(m.name)

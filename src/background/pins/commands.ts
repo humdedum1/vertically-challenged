@@ -15,7 +15,7 @@ import {
   type PinNode,
   type WindowLayout,
 } from '../../shared/layout';
-import type { PinMessage } from '../../shared/protocol';
+import type { PinMessage, WorkerMessage } from '../../shared/protocol';
 import type { TabInfo } from '../../shared/types';
 import { type CommandDeps, closeTabs } from '../commands';
 import { canDiscardManually } from '../suspend/eligibility';
@@ -32,13 +32,13 @@ const SETUP_MATCH =
 const SETUP_MATCH_PENDING =
   'This setup belongs to this window. Wait for its pinned tabs to load, then try again.';
 
-/** Returns the toast text, or null when there is nothing to tell the user. */
+/** Returns toast text, a panel-only match status, or null for no feedback. */
 export async function runPinCommand(
   msg: PinMessage,
   pins: PinManager,
   deps: CommandDeps,
   incognito: boolean | null = null,
-): Promise<string | null> {
+): Promise<string | Extract<WorkerMessage, { type: 'setupMatchPending' }> | null> {
   await pins.loaded;
   switch (msg.type) {
     case 'pinTabs':
@@ -207,6 +207,14 @@ export async function runPinCommand(
       // The manager refuses an incognito window too; this names why.
       if (incognito !== false) return SETUP_INCOGNITO;
       const result = await pins.associateSetup(msg.setupId, msg.windowId, msg.token);
+      if (result === 'pending') {
+        if (msg.requestId === undefined) return null;
+        return {
+          type: 'setupMatchPending',
+          requestId: msg.requestId,
+          text: 'Tabs are still changing. Try again once they settle.',
+        };
+      }
       return result === 'full' ? FULL : result ? null : SETUP_CHANGED;
     }
     case 'setupRename':

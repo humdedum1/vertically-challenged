@@ -33,5 +33,5 @@ Run every applicable check and report exact commands + exit codes (evidence befo
 ## 3. Memory & Review
 - Append non-obvious gotchas to `docs/memory/lessons.md`.
 - Use `review-dispatch` with the full PR head and base SHAs. Require one independent passing Review Attestation on the exact PR head. Prefer a different Model Family when available.
-- Require two distinct passing Review Slots on that head for strict paths. Check `REVIEW_STRICT_PATHS` in `docs/agents/gates.env` and include the manifest, configuration, and permission globs (`*manifest*`, `wxt.config.*`, `*permissions*`) and persisted-data paths (`src/settings/schema.ts`, `src/settings/migrate.ts`, `src/shared/sync.ts`, `src/backup/snapshot.ts`).
+- Require two distinct passing Review Slots on that head for paths listed in `REVIEW_STRICT_PATHS` in `docs/agents/gates.env`. These are `wxt.config.ts`, `src/settings/schema.ts`, `src/settings/migrate.ts`, `src/shared/sync.ts`, and `src/backup/snapshot.ts`.
 - Land into `dev` via `~/.local/bin/land <N>` after the required gates and reviews pass.

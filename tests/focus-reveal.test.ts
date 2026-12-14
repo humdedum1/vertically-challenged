@@ -150,8 +150,20 @@ describe('focus reveal', () => {
       expect(reveal).toHaveBeenCalledOnce();
     });
 
+    it('enters on the active tab after switching windows from the page (#363)', () => {
+      fr.treeBlur();
+      fr.windowBlur(tree); // The unfocused document still reports the tree as active.
+      fr.browserWindowFocus();
+      vi.advanceTimersByTime(1000);
+      fr.windowFocus();
+      fr.treeFocus(true, tree);
+      expect(row).toBe(1);
+    });
+
     it('keeps the row when Firefox restores tree focus after a window switch', () => {
       fr.windowBlur(tree);
+      fr.browserWindowFocus(); // Firefox reports the window before the sidebar.
+      vi.advanceTimersByTime(1);
       fr.windowFocus();
       fr.treeFocus(true, tree);
       vi.advanceTimersByTime(100);

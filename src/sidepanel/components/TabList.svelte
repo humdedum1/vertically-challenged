@@ -1090,6 +1090,7 @@ $effect(() => {
   if (!import.meta.env.FIREFOX || !browser.windows) return;
   const onFocusChanged = (id: number): void => {
     if (id !== tabState.windowId) focusReveal.windowBlur(document.activeElement);
+    else focusReveal.browserWindowFocus();
   };
   browser.windows.onFocusChanged.addListener(onFocusChanged);
   return () => browser.windows.onFocusChanged.removeListener(onFocusChanged);

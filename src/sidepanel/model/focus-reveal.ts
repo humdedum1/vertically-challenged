@@ -20,6 +20,7 @@ export const REFOCUS_REVEAL_MS = 100;
 export interface FocusReveal {
   windowFocus(): void;
   windowBlur(active: EventTarget | null): void;
+  browserWindowFocus(): void;
   treeFocus(external?: boolean, target?: EventTarget | null): void;
   focusTree(tree: Pick<HTMLElement, 'focus'> | undefined): void;
   newPageFocus(
@@ -37,6 +38,7 @@ export interface FocusReveal {
 export function createFocusReveal(reveal: () => void, enter?: () => void): FocusReveal {
   let refocusing = false;
   let pressed = false;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
   let previous: EventTarget | null = null;
   const restored = (target?: EventTarget | null): boolean =>
     refocusing && previous !== null && target === previous;
@@ -64,7 +66,17 @@ export function createFocusReveal(reveal: () => void, enter?: () => void): Focus
     windowBlur(active) {
       // Firefox keeps the focused element on a window switch. Only its restoration
       // in the window focus task should bypass keyboard entry.
+      clearTimeout(expiry);
       previous = active;
+    },
+    browserWindowFocus() {
+      // Firefox can report the browser window before restoring sidebar focus.
+      // If it restores the page instead, no sidebar focus event will clear
+      // previous. Limit restoration to the refocus interval (#363).
+      clearTimeout(expiry);
+      expiry = setTimeout(() => {
+        previous = null;
+      }, REFOCUS_REVEAL_MS);
     },
     windowFocus() {
       refocusing = true;
@@ -100,6 +112,9 @@ export function createFocusReveal(reveal: () => void, enter?: () => void): Focus
     },
     pointerUp: release,
     pointerCancel: release,
-    dispose: cancel,
+    dispose() {
+      clearTimeout(expiry);
+      cancel();
+    },
   };
 }

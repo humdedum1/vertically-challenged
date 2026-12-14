@@ -457,11 +457,12 @@ describe('oxicloud', () => {
 
   // OxiCloud resolves `/webdav/<drive-root name>/x` to `<drive root>/x` (legacy bookmark tolerance),
   // so these folders would not be the folder the user entered.
+  const paddedRoot = /folder name has leading or trailing spaces.*matches the personal drive root/;
   it.each([
     ['Personal', /personal drive/],
-    ['Personal/Backups', /personal drive/],
-    ['Personal /Backups', /folder name has leading or trailing spaces/],
-    ['/ Personal/Backups', /folder name has leading or trailing spaces/],
+    ['Personal/Backups', /^Choose a folder inside the OxiCloud personal drive, below its root\.$/],
+    ['Personal /Backups', paddedRoot],
+    ['/ Personal/Backups', paddedRoot],
   ])('does not treat the personal-drive root name as a folder: %s', async (folder, message) => {
     const { f, calls } = fake(route);
     contains.mockReset().mockResolvedValue(true);
@@ -484,17 +485,23 @@ describe('oxicloud', () => {
   });
 
   // OxiCloud matches the drive-root name case-sensitively, so this is an ordinary folder.
-  it('accepts a folder that differs from the drive name only in case', async () => {
-    const { f, calls } = fake((c) =>
-      c.method === 'PROPFIND' && c.url.endsWith('/personal')
-        ? multistatus(davEntry('/webdav/personal/', folderType))
-        : route(c),
-    );
-    contains.mockReset().mockResolvedValue(true);
-    vi.stubGlobal('fetch', f);
-    expect(await configuredTarget('personal').list?.()).toEqual([]);
-    expect(calls.at(-1)?.url).toBe('https://oxi.example/webdav/personal');
-  });
+  it.each([
+    ['personal', 'personal'],
+    ['Other /Backups', 'Other%20/Backups'],
+  ])(
+    'accepts a folder that differs from the drive name after trimming: %s',
+    async (folder, path) => {
+      const { f, calls } = fake((c) =>
+        c.method === 'PROPFIND' && c.url.endsWith(`/${path}`)
+          ? multistatus(davEntry(`/webdav/${path}/`, folderType))
+          : route(c),
+      );
+      contains.mockReset().mockResolvedValue(true);
+      vi.stubGlobal('fetch', f);
+      expect(await configuredTarget(folder).list?.()).toEqual([]);
+      expect(calls.at(-1)?.url).toBe(`https://oxi.example/webdav/${path}`);
+    },
+  );
 
   it('accepts a folder that only contains the drive name deeper down', async () => {
     const { f, calls } = fake((c) =>

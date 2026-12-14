@@ -19,7 +19,7 @@ it('disables the Settings section transition when reduced motion is preferred', 
       node.type === 'Rule' &&
       node.prelude.children.some(
         (selector) =>
-          source.slice(selector.start, selector.end) ===
+          source.slice(selector.start, selector.end).replace(/\s+/g, ' ') ===
           ':global(:root:not([data-motion="full"])) details::details-content',
       ) &&
       node.block.children.some(

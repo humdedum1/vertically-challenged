@@ -36,7 +36,7 @@ const TAB_PAGE = 100;
 let sessions = $state.raw<Session[]>([]);
 let loading = $state(true);
 let loadError = $state<string | null>(null);
-let status = $state<string | { matching: string }>('');
+let status = $state.raw<string | { text: string }>('');
 let now = $state(Date.now());
 
 let name = $state('');
@@ -189,8 +189,7 @@ function tieOf(u: SetupSummary): { windowId: number; token: string } | undefined
 }
 
 function matchSetup(u: SetupSummary, tie: { windowId: number; token: string }): void {
-  tabState.matchSetup(u.id, tie);
-  status = { matching: `Matching “${u.name}” to this window…` };
+  status = tabState.matchSetup(u, tie);
 }
 
 function startRenameSetup(u: SetupSummary): void {
@@ -502,7 +501,7 @@ const strip = (s: Session) => s.windows.flatMap((w) => w.tabs).slice(0, STRIP);
   </SegmentCard>
 
   <p class="sr" role="status" aria-live="polite">
-    {typeof status === 'string' ? status : (tabState.pendingMatchStatus ?? status.matching)}
+    {typeof status === 'string' ? status : status.text}
   </p>
 </div>
 

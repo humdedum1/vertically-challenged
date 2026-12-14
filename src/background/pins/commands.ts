@@ -16,6 +16,7 @@ import {
   type WindowLayout,
 } from '../../shared/layout';
 import type { PinMessage, WorkerMessage } from '../../shared/protocol';
+import { PINS_FULL as FULL, SETUP_CHANGED } from '../../shared/setup-notices';
 import type { TabInfo } from '../../shared/types';
 import { type CommandDeps, closeTabs } from '../commands';
 import { canDiscardManually } from '../suspend/eligibility';
@@ -24,9 +25,7 @@ import { createFolder, deleteFolder, moveNode, removeItem, updateFolder } from '
 import type { PinManager } from './pin-manager';
 
 const INCOGNITO_REFUSED = "Can't move tabs between incognito and normal windows";
-const FULL = `A window holds at most ${MAX_ITEMS} pinned tabs`;
 const SETUP_INCOGNITO = "Saved setups can't be applied to incognito windows";
-const SETUP_CHANGED = 'The window or setup changed. Choose a setup again in Window setups.';
 const SETUP_MATCH =
   'This setup belongs to this window. Choose “Match this window” in Window setups.';
 const SETUP_MATCH_PENDING =

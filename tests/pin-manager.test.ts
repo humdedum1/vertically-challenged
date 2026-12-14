@@ -38,10 +38,11 @@ import {
   RECOVERY_KEY,
   type WindowLayout,
 } from '../src/shared/layout';
-import type { WorkerMessage } from '../src/shared/protocol';
+import type { PanelMessage, WorkerMessage } from '../src/shared/protocol';
 import type { SavedWindow } from '../src/shared/sessions';
 import { encodeDoc, parseSyncDoc, SYNC_VERSION, type SyncDoc } from '../src/shared/sync';
 import type { TabInfo, WindowInfo } from '../src/shared/types';
+import { TabState } from '../src/sidepanel/tab-state.svelte';
 import { tab } from './helpers';
 
 const closeBrowser = vi.hoisted(() => {
@@ -78,6 +79,7 @@ const closeBrowser = vi.hoisted(() => {
       onMoved: event(),
     },
     runtime: {
+      connect: vi.fn(),
       getManifest: () => ({ version: '1.0.0' }),
       onStartup: event(),
       onInstalled: event(),
@@ -5577,6 +5579,71 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     expect(flattenItems(pins.layoutOf(7)).map((i) => i.id)).not.toContain('ia');
     await expectKept(t, pins, saved);
   });
+
+  it.for(['window read', 'window closed', 'setup deleted'])(
+    'handles a pending match while a pinned URL is unknown, then %s (#365)',
+    async (outcome, { onTestFinished }) => {
+      const { t, pins, token } = await tied();
+      const [setup] = pins.setups();
+      const tie = setup?.restore?.find((r) => r.windowId === 7);
+      if (!setup || !tie) throw new Error('Expected a tied setup');
+
+      // Vitest runs without the Svelte compiler.
+      const identity = (value: unknown) => value;
+      vi.stubGlobal('$state', Object.assign(identity, { raw: identity }));
+      onTestFinished(() => {
+        vi.unstubAllGlobals();
+      });
+      const panel = new TabState({ surface: 'window', windowId: 7 });
+      const send = vi.fn<(message: PanelMessage) => void>();
+      const addListener = vi.fn<(listener: (msg: WorkerMessage) => void) => void>();
+      closeBrowser.windows.get.mockResolvedValueOnce({ id: 7, incognito: false });
+      closeBrowser.runtime.connect.mockReturnValueOnce({
+        postMessage: send,
+        onMessage: { addListener },
+        onDisconnect: { addListener: vi.fn() },
+        disconnect: vi.fn(),
+      });
+      await panel.start();
+      onTestFinished(() => panel.dispose());
+      const receive = addListener.mock.lastCall?.[0];
+      if (!receive) throw new Error('Expected a connected panel');
+      const status = panel.matchSetup(setup, tie);
+      const request = send.mock.lastCall?.[0];
+      if (request?.type !== 'setupAssociate' || request.requestId === undefined)
+        throw new Error('Expected a numbered match request');
+
+      const deliverSetups = () => {
+        const updates = t.sent.splice(0).filter(({ msg }) => msg.type === 'setups');
+        expect(updates.length).toBeGreaterThan(0);
+        for (const { msg } of updates) receive(msg);
+      };
+      t.sent.length = 0;
+      t.resync(7, [
+        pinned(10, 7, 'https://a.com/'),
+        pinned(11, 7, 'about:blank', { loading: true }),
+      ]);
+      await pins.afterFlush([7]);
+      expect(token(7)).toBeUndefined();
+      deliverSetups();
+      expect(status.text).toContain('Matching');
+
+      if (outcome === 'window read') {
+        t.resync(7, [pinned(10, 7, 'https://a.com/'), pinned(11, 7, 'https://b.com/')]);
+        await pins.afterFlush([7]);
+        expect(token(7)).toBeDefined();
+      } else if (outcome === 'window closed') {
+        pins.onWindowRemoved(7);
+        await settle();
+      } else {
+        await pins.deleteSetup(setup.id);
+      }
+      deliverSetups();
+      if (outcome !== 'window read') expect(status.text).toBe('');
+      receive({ type: 'setupMatchPending', requestId: request.requestId, text: 'Retry' });
+      expect(status.text).toBe(outcome === 'window read' ? 'Retry' : '');
+    },
+  );
 
   it('keeps a tied setup from Apply while its window cannot be read or shows no URL yet', async () => {
     const { t, pins, saved, token } = await tied();

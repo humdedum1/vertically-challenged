@@ -1494,13 +1494,18 @@ export class PinManager {
     }));
   }
 
-  private restoreChoices(setupId: string): Pick<SetupSummary, 'restore'> {
+  private restoreChoices(setupId: string): Pick<SetupSummary, 'restore' | 'pendingRestoreWindows'> {
+    const pendingRestoreWindows: number[] = [];
     const restore: { windowId: number; token: string }[] = [];
     for (const windowId of this.ties.keys()) {
       const token = this.tieToken(setupId, windowId);
       if (token !== null) restore.push({ windowId, token });
+      else if (this.tiedSetup(setupId, windowId)) pendingRestoreWindows.push(windowId);
     }
-    return restore.length ? { restore } : {};
+    return {
+      ...(restore.length ? { restore } : {}),
+      ...(pendingRestoreWindows.length ? { pendingRestoreWindows } : {}),
+    };
   }
 
   private dormant(): WindowLayout[] {

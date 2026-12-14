@@ -53,6 +53,20 @@ export class TabState {
   /** Whether this panel's own window is incognito; null until start() knows. */
   incognito = $state<boolean | null>(null);
 
+  private matchRequestId = 0;
+  pendingMatchStatus = $state<string | null>(null);
+
+  matchSetup(setupId: string, tie: { windowId: number; token: string }): void {
+    this.pendingMatchStatus = null;
+    this.send({
+      type: 'setupAssociate',
+      setupId,
+      windowId: tie.windowId,
+      token: tie.token,
+      requestId: ++this.matchRequestId,
+    });
+  }
+
   onFocusSearch: (() => void) | null = null;
   onNotice: ((n: { level: 'info' | 'error'; text: string }) => void) | null = null;
 
@@ -229,6 +243,9 @@ export class TabState {
         return;
       case 'setups':
         this.setups = msg.setups;
+        return;
+      case 'setupMatchPending':
+        if (msg.requestId === this.matchRequestId) this.pendingMatchStatus = msg.text;
         return;
       case 'focusSearch':
         this.onFocusSearch?.();

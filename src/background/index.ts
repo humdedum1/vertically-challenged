@@ -1256,7 +1256,7 @@ export function startBackground(): void {
         return;
       }
       try {
-        const text = isPinMessage(msg)
+        const result = isPinMessage(msg)
           ? await runPinCommand(msg, pins, deps, kind)
           : isSyncMessage(msg)
             ? await runSyncCommand(msg, syncDeps)
@@ -1275,7 +1275,11 @@ export function startBackground(): void {
           await saveDetached();
           markResync((await browser.tabs.get(msg.tabId)).windowId);
         }
-        if (text) port.postMessage({ type: 'notice', level: 'info', text } satisfies WorkerMessage);
+        if (result) {
+          const reply: WorkerMessage =
+            typeof result === 'string' ? { type: 'notice', level: 'info', text: result } : result;
+          port.postMessage(reply);
+        }
       } catch (err) {
         // Tabs can vanish between the click and the call; those failures are expected
         // noise and the panel converges through events. Session restores are reported.

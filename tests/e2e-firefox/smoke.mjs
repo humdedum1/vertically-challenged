@@ -1070,9 +1070,30 @@ try {
       const tab = await inPanel((id) => browser.tabs.get(id), id);
       return tab.url === fixture.url && tab.status === 'complete';
     });
-    return waitFor(async () => (await savedPins()).find((pin) => pin.tabId === id)).catch((err) => {
-      throw new Error(`Waiting for saved pin ${id}: ${err.message}`);
+    // The first write can precede navigation. Reconciliation updates lastUrl and
+    // title, while homeUrl can legitimately remain about:blank.
+    let row;
+    return waitFor(async () => {
+      row = (await savedPins()).find((pin) => pin.tabId === id);
+      return row?.lastUrl === fixture.url && row.title === 'Fixture page' && row;
+    }).catch((err) => {
+      throw new Error(
+        `Waiting for saved pin ${id} at ${fixture.url}: ${err.message}, saw ${JSON.stringify(row)}`,
+      );
     });
+  };
+  const assertPinRetained = async (before) => {
+    const after = (await savedPins()).find(({ id }) => id === before.id);
+    assert(after, `Saved pin ${before.id} missing after Stay`);
+    // check() keeps only five lines, which can truncate Node's object diff.
+    const changes = Object.keys({ ...before, ...after })
+      .filter((key) => before[key] !== after[key])
+      .map((key) => `${key} from ${JSON.stringify(before[key])} to ${JSON.stringify(after[key])}`);
+    assert.deepEqual(
+      after,
+      before,
+      `Saved pin ${before.id} changed after Stay: ${changes.join(', ')}`,
+    );
   };
   const clickPinClose = async (target, selected = []) => {
     for (const { id } of [target, ...selected]) {
@@ -1138,10 +1159,7 @@ try {
       await clickPinClose(pin);
       await answerClosePrompt(pin.tabId, false);
       assert.equal(await tabOpen(pin.tabId), true);
-      assert.deepEqual(
-        (await savedPins()).find(({ id }) => id === pin.id),
-        pin,
-      );
+      await assertPinRetained(pin);
 
       await clickPinClose(pin);
       await answerClosePrompt(pin.tabId, true);
@@ -1162,10 +1180,7 @@ try {
         await clickPinClose(stay, [leave]);
         await answerClosePrompt(stay.tabId, false);
         assert.equal(await tabOpen(stay.tabId), true);
-        assert.deepEqual(
-          (await savedPins()).find(({ id }) => id === stay.id),
-          stay,
-        );
+        await assertPinRetained(stay);
         await waitFor(async () => !(await tabOpen(leave.tabId)));
         await waitFor(async () => !(await savedPins()).some(({ id }) => id === leave.id));
       } finally {

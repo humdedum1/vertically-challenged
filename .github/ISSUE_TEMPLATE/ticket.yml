@@ -20,7 +20,7 @@ body:
     id: files
     attributes:
       label: Files
-      description: List the paths or globs the change should touch, one per line. Wrap each path or glob in backticks.
+      description: List each path or glob the change should touch on its own line. Start each line with a dash and a space, then wrap the path or glob in backticks.
       placeholder: '- ``'
     validations:
       required: true

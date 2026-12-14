@@ -548,6 +548,33 @@ export function startBackground(): void {
     return pending;
   }
 
+  const listedNormal = (id: number) =>
+    startupWindows.has(id) || windowList.some((w) => w.id === id);
+  const checkingWindows = new Set<number>();
+  // Tab events carry no window type and can precede the normal-window list. Coalesce
+  // those events into one fresh read, but only after ruling out popup and app windows.
+  async function markTabResync(id: number): Promise<void> {
+    if (checkingWindows.has(id)) return;
+    if (!listedNormal(id)) {
+      checkingWindows.add(id);
+      try {
+        await ready;
+        if (!listedNormal(id)) {
+          const win = await browser.windows.get(id, { windowTypes: ['normal', 'popup', 'app'] });
+          if (win.type !== 'normal') return;
+        }
+      } catch (err) {
+        if (windowGone(err, id)) return;
+        // A transient lookup failure can still be resolved by the normal-window list.
+        const wins = await browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
+        if (!wins.some((w) => w.id === id)) return;
+      } finally {
+        checkingWindows.delete(id);
+      }
+    }
+    markResync(id);
+  }
+
   function noteNativeArrival(tabId: number): void {
     pins.keepAdoptedPin(tabId);
     if (nativeArrivals.has(tabId)) return;
@@ -561,6 +588,10 @@ export function startBackground(): void {
    * instead: the event may already be in the query's result.
    */
   function logOp(op: TabOp): void {
+    if (op.kind !== 'remove' && !listedNormal(op.windowId)) {
+      void markTabResync(op.windowId);
+      return;
+    }
     if (querying === 'all' || querying.has(op.windowId)) {
       if (op.kind === 'remove') pending.unlogged.add(op.windowId);
       else pending.resync.add(op.windowId);
@@ -631,7 +662,7 @@ export function startBackground(): void {
       pins.onTabInserted(info.windowId, info.id, tab.index, info.incognito);
       noteNativeArrival(info.id);
       logOp({ kind: 'create', windowId: tab.windowId, tab: info, index: tab.index });
-    } else markResync(tab.windowId);
+    } else void markTabResync(tab.windowId);
     void placeChildTab(tab).catch((err: unknown) =>
       console.debug('[vc] child tab placement failed', err),
     );
@@ -678,7 +709,7 @@ export function startBackground(): void {
     if (unlinked && changeInfo.pinned === undefined && !changeInfo.url && querying === 'all') {
       void ready.then(() => {
         if (store.get(info.id)?.windowId === info.windowId && !pins.isWindowClosing(info.windowId))
-          markResync(info.windowId);
+          void markTabResync(info.windowId);
       });
       return;
     }
@@ -687,7 +718,7 @@ export function startBackground(): void {
     const groupMayMove =
       changeInfo.groupId !== undefined &&
       (!unlinked || store.order(info.windowId)[tab.index] !== info.id);
-    if (changeInfo.pinned !== undefined || groupMayMove) pending.resync.add(info.windowId);
+    if (changeInfo.pinned !== undefined || groupMayMove) void markTabResync(info.windowId);
     batcher.schedule();
   });
   browser.tabs.onRemoved.addListener((tabId, { windowId, isWindowClosing }) => {
@@ -720,7 +751,7 @@ export function startBackground(): void {
   browser.tabs.onAttached.addListener((id, { newWindowId, newPosition }) => {
     pins.onTabInserted(newWindowId, id, newPosition);
     noteNativeArrival(id);
-    markResync(newWindowId);
+    void markTabResync(newWindowId);
   });
   browser.tabs.onDetached.addListener((tabId, { oldWindowId, oldPosition }) => {
     pins.onTabDeparted(oldWindowId, tabId, oldPosition);
@@ -731,17 +762,17 @@ export function startBackground(): void {
     // Discards and prerender/instant swaps replace the tab id in place.
     const swap = pins.onReplaced(added, removed);
     pending.removed.add(removed);
-    if (swap.windowId !== undefined) markResync(swap.windowId);
-    else batcher.schedule();
+    if (swap.windowId !== undefined) void markTabResync(swap.windowId);
+    batcher.schedule();
     browser.tabs.get(added).then(
       (t) => {
         const source = swap.lookup(toTabInfo(t) ?? undefined);
-        if (source !== undefined && source !== t.windowId) markResync(source);
-        markResync(t.windowId);
+        if (source !== undefined && source !== t.windowId) void markTabResync(source);
+        void markTabResync(t.windowId);
       },
       () => {
         const source = swap.lookup();
-        if (source !== undefined) markResync(source);
+        if (source !== undefined) void markTabResync(source);
       },
     );
   });

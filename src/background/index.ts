@@ -550,6 +550,25 @@ export function startBackground(): void {
 
   const listedNormal = (id: number) =>
     startupWindows.has(id) || windowList.some((w) => w.id === id);
+
+  // An omitted window may still be opening. Retry once only if both reads are inconclusive.
+  async function confirmNormalWindow(id: number): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await ready;
+        if (listedNormal(id)) return true;
+        const win = await browser.windows.get(id, { windowTypes: ['normal', 'popup', 'app'] });
+        return win.type === 'normal';
+      } catch (err) {
+        if (windowGone(err, id)) return false;
+        // A transient lookup failure can still be resolved by the normal-window list.
+        const wins = await browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
+        if (wins.some((w) => w.id === id)) return true;
+      }
+    }
+    return false;
+  }
+
   const checkingWindows = new Set<number>();
   // Tab events carry no window type and can precede the normal-window list. Coalesce
   // those events into one fresh read, but only after ruling out popup and app windows.
@@ -558,16 +577,7 @@ export function startBackground(): void {
     if (!listedNormal(id)) {
       checkingWindows.add(id);
       try {
-        await ready;
-        if (!listedNormal(id)) {
-          const win = await browser.windows.get(id, { windowTypes: ['normal', 'popup', 'app'] });
-          if (win.type !== 'normal') return;
-        }
-      } catch (err) {
-        if (windowGone(err, id)) return;
-        // A transient lookup failure can still be resolved by the normal-window list.
-        const wins = await browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
-        if (!wins.some((w) => w.id === id)) return;
+        if (!(await confirmNormalWindow(id))) return;
       } finally {
         checkingWindows.delete(id);
       }

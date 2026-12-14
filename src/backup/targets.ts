@@ -552,7 +552,9 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
     const folderName = davPath(url, root)?.[1];
     if (folderName?.trim() === driveName) {
       if (folderName !== driveName)
-        throw new Error('The first OxiCloud folder name has leading or trailing spaces.');
+        throw new Error(
+          'The first OxiCloud folder name has leading or trailing spaces. Without them, it matches the personal drive root. Choose a different folder name.',
+        );
       throw new Error('Choose a folder inside the OxiCloud personal drive, below its root.');
     }
   }

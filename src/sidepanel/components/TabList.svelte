@@ -379,7 +379,7 @@ let preToggle = false;
 
 function onTabClick(e: MouseEvent, i: number, tab: TabInfo): void {
   setFocus(i, false);
-  tree()?.focus();
+  focusTree();
   if (e.shiftKey) selectRangeTo(i);
   else if (e.ctrlKey || e.metaKey) toggleSelect(tab.id);
   else {
@@ -425,7 +425,7 @@ function onGroupClick(e: MouseEvent, i: number): void {
   const row = view[i];
   if (row?.kind !== 'group') return;
   setFocus(i, false);
-  tree()?.focus();
+  focusTree();
   // The second click of a double-click is the start of a rename, not another toggle.
   if (e.detail > 1) return;
   preToggle = row.group.collapsed;
@@ -436,7 +436,7 @@ function onWindowClick(e: MouseEvent, i: number): void {
   const row = view[i];
   if (row?.kind !== 'window') return;
   setFocus(i, false);
-  tree()?.focus();
+  focusTree();
   if (e.detail > 1) return;
   preToggle = row.collapsed;
   setWindowCollapsed(row.info.id, !row.collapsed);
@@ -446,7 +446,7 @@ function onFolderClick(e: MouseEvent, i: number): void {
   const row = view[i];
   if (row?.kind !== 'folder') return;
   setFocus(i, false);
-  tree()?.focus();
+  focusTree();
   if (e.detail > 1) return;
   preToggle = row.folder.collapsed;
   setFolderCollapsed(row.windowId, row.folder.id, !row.folder.collapsed);
@@ -460,7 +460,7 @@ function onPinClick(e: MouseEvent, i: number): void {
   const row = view[i];
   if (row?.kind !== 'pin') return;
   setFocus(i, false);
-  tree()?.focus();
+  focusTree();
   const tab = row.tab;
   // Pinned tabs join range / Ctrl selections like tab rows; a plain click opens.
   if (tab && e.shiftKey) selectRangeTo(i);
@@ -528,7 +528,7 @@ function onRenamed(groupId: number, title: string | null): void {
   renamingKey = null;
   const g = groupById.get(groupId);
   if (title !== null && g && title !== g.title) send({ type: 'updateGroup', groupId, title });
-  tree()?.focus();
+  focusTree();
 }
 
 function onFolderRenamed(windowId: number, folderId: string, name: string | null): void {
@@ -538,7 +538,7 @@ function onFolderRenamed(windowId: number, folderId: string, name: string | null
   if (name && current?.kind === 'folder' && name !== current.folder.name) {
     send({ type: 'folderUpdate', windowId, folderId, name });
   }
-  tree()?.focus();
+  focusTree();
 }
 
 function onWindowRenamed(windowId: number, shown: string, name: string | null): void {
@@ -546,7 +546,7 @@ function onWindowRenamed(windowId: number, shown: string, name: string | null): 
   // Empty goes back to the default (the active tab's title).
   if (name === '') send({ type: 'renameWindow', windowId, name: null });
   else if (name !== null && name !== shown) send({ type: 'renameWindow', windowId, name });
-  tree()?.focus();
+  focusTree();
 }
 
 const folderIdsOf = (nodes: readonly PinNode[], out = new Set<string>()): Set<string> => {
@@ -783,7 +783,7 @@ function closeMenu(): void {
   const fromGrid = menu.fromGrid;
   menu = null;
   if (fromGrid && grid) grid.focus();
-  else tree()?.focus();
+  else focusTree();
 }
 
 function openMenuFromKeyboard(): void {
@@ -1055,7 +1055,7 @@ function onMouseDown(e: MouseEvent): void {
   // A mouse focus must not reveal the old focused row: that scrolls the list between
   // mousedown and click, so the click lands on a different row.
   mouseFocus = true;
-  tree()?.focus();
+  focusTree();
   mouseFocus = false;
 }
 let mouseFocus = false;
@@ -1070,20 +1070,30 @@ const focusReveal = createFocusReveal(
       }
     : undefined,
 );
+function focusTree(): void {
+  focusReveal.focusTree(tree());
+}
+function fromOutside({ relatedTarget }: FocusEvent): boolean {
+  return !(relatedTarget instanceof Node) || !document.contains(relatedTarget);
+}
 function onTreeFocus(e: FocusEvent): void {
-  const from = e.relatedTarget;
-  // Outside the document, or back from the footer button (Shift+Tab): both are an entry.
-  const entry =
-    !(from instanceof Node) || !document.contains(from) || (from as Element).closest?.('.new-page');
-  if (!mouseFocus) focusReveal.treeFocus(!!entry);
+  if (!mouseFocus) focusReveal.treeFocus(fromOutside(e), e.target);
 }
 // Shift+Tab from the browser chrome reaches the footer button first, as the last stop in the
 // panel; hand that entry to the tree so it lands on the active tab (Firefox only, #162).
 function onNewPageFocus(e: FocusEvent): void {
-  if (!import.meta.env.FIREFOX) return;
-  const from = e.relatedTarget;
-  if (!(from instanceof Node) || !document.contains(from)) tree()?.focus();
+  focusReveal.newPageFocus(fromOutside(e), e.target, tree());
 }
+// Ctrl+L also blurs the sidebar document. Only a browser window change should
+// preserve its focused element. Firefox's framed popup has no windows API.
+$effect(() => {
+  if (!import.meta.env.FIREFOX || !browser.windows) return;
+  const onFocusChanged = (id: number): void => {
+    if (id !== tabState.windowId) focusReveal.windowBlur(document.activeElement);
+  };
+  browser.windows.onFocusChanged.addListener(onFocusChanged);
+  return () => browser.windows.onFocusChanged.removeListener(onFocusChanged);
+});
 $effect(() => focusReveal.dispose);
 
 // --- Keyboard --------------------------------------------------------------------------
@@ -1394,7 +1404,7 @@ function onSearchKeydown(e: KeyboardEvent): void {
     }
     e.preventDefault();
     setFocus(0);
-    tree()?.focus();
+    focusTree();
   } else if (e.key === 'Enter') {
     const first = view[0];
     if (first?.kind === 'tab') {
@@ -1407,7 +1417,7 @@ function onSearchKeydown(e: KeyboardEvent): void {
     // Back to the tree, not <body>, so the arrow keys keep working.
     else {
       const t = tree();
-      if (t) t.focus();
+      if (t) focusReveal.focusTree(t);
       else searchInput?.blur();
     }
   }
@@ -1536,7 +1546,7 @@ $effect(() => {
     onmenu={openEssentialMenu}
     onexit={() => {
       setFocus(0);
-      tree()?.focus();
+      focusTree();
     }}
     onpress={(e, item) => {
       if (!searching) dnd.pressWith(e, { kind: 'node', windowId: homeId, nodeId: item.id });
@@ -1683,7 +1693,7 @@ $effect(() => {
                 focused={i === focusedIndex}
                 onopen={(item) => {
                   setFocus(i, false);
-                  tree()?.focus();
+                  focusTree();
                   send({ type: 'pinOpen', windowId: r.windowId, itemId: item.id });
                 }}
                 onclose={(item) => send({ type: 'pinClose', windowId: r.windowId, itemIds: [item.id] })}
@@ -1705,7 +1715,7 @@ $effect(() => {
                 collapsed={r.collapsed}
                 ontoggle={() => {
                   setFocus(i, false);
-                  tree()?.focus();
+                  focusTree();
                   setTabCollapsed(r.tab.id, !r.collapsed);
                 }}
                 nested={isNested(r)}

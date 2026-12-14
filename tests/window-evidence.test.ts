@@ -817,7 +817,7 @@ describe('Match this window flushes queued tab events in the real wiring (#132, 
       expect(w.messages()).toContainEqual({
         type: 'setupMatchPending',
         requestId: 42,
-        text: 'Tabs are still changing. Try again once they settle.',
+        text: 'No setup was matched to this window. Try again when the tabs stop changing.',
       });
       expect(w.notices()).toEqual([]);
     } finally {

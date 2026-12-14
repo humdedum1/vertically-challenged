@@ -211,7 +211,7 @@ export async function runPinCommand(
         return {
           type: 'setupMatchPending',
           requestId: msg.requestId,
-          text: 'Tabs are still changing. Try again once they settle.',
+          text: 'No setup was matched to this window. Try again when the tabs stop changing.',
         };
       }
       return result === 'full' ? FULL : result ? null : SETUP_CHANGED;

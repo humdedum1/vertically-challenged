@@ -1,4 +1,4 @@
-import { MAX_BACKUP_BYTES, readBody } from './codec';
+import { BackupError, MAX_BACKUP_BYTES, readBody } from './codec';
 import { davResources, s3ListPage } from './listing-xml';
 import { BACKUP_FILE } from './retention';
 import { sha256Hex, signRequest } from './sigv4';
@@ -26,7 +26,7 @@ export interface WebDavConfig {
   password: string;
 }
 export interface OxiCloudConfig {
-  /** Origin only, e.g. https://cloud.example.com */
+  /** Server base, e.g. https://cloud.example.com/office */
   server: string;
   user: string;
   /** An app password: OxiCloud refuses the account password over WebDAV. */
@@ -76,6 +76,9 @@ const basicAuth = ({ user, password }: Pick<WebDavConfig, 'user' | 'password'>) 
 
 type Auth = ReturnType<typeof basicAuth>;
 
+// XML parsing is synchronous in the worker. Bound its input separately from backup downloads.
+const PROPFIND_BYTES = 1024 * 1024;
+
 async function propfind(
   f: Fetch,
   url: string,
@@ -102,13 +105,14 @@ async function propfind(
     return [];
   }
   try {
-    const bytes = await readBody(res, MAX_BACKUP_BYTES, signal);
+    const bytes = await readBody(res, PROPFIND_BYTES, signal);
     // XML allows UTF-16 only with a byte order mark; anything else must be valid UTF-8.
     const bom = (bytes[0] ?? 0) * 256 + (bytes[1] ?? 0);
     const encoding = bom === 0xfeff ? 'utf-16be' : bom === 0xfffe ? 'utf-16le' : 'utf-8';
     return davResources(new TextDecoder(encoding, { fatal: true }).decode(bytes));
-  } catch {
+  } catch (error) {
     signal?.throwIfAborted();
+    if (error instanceof BackupError) throw new Error(`${what} exceeds 1 MiB`);
     throw new Error(`${what} could not be read`);
   }
 }
@@ -471,15 +475,18 @@ export function oxicloudOrigin(raw: string): string | null {
       !u.username &&
       !u.password &&
       !u.hostname.includes('*')
-    )
-      return u.origin;
+    ) {
+      // A pasted /files/… link points into the web UI, below the server's mount path.
+      const path = u.pathname.replace(/\/+$/, '');
+      return u.origin + path.replace(/\/files\/[^/]+$/, '');
+    }
   } catch {}
   return null;
 }
 
-export function oxicloudUrl(c: OxiCloudConfig): string {
-  const origin = oxicloudOrigin(c.server);
-  if (!origin) throw new Error('Enter a valid OxiCloud server address without credentials');
+function oxicloudLocation(c: OxiCloudConfig) {
+  const server = oxicloudOrigin(c.server);
+  if (!server) throw new Error('Enter a valid OxiCloud server address without credentials');
   const dirs = c.folder
     .trim()
     .replace(/^\/+|\/+$/g, '')
@@ -489,12 +496,17 @@ export function oxicloudUrl(c: OxiCloudConfig): string {
     dirs.some((s) => !s || s === '.' || s === '..' || /%[\da-f]{2}|[\\\p{Cc}]/iu.test(s))
   )
     throw new Error('Enter a folder inside your OxiCloud personal drive');
-  return [origin, 'webdav', ...dirs.map(encodeURIComponent)].join('/');
+  const root = new URL(`${server}/webdav/`);
+  const url = root.href + dirs.map(encodeURIComponent).join('/');
+  return { root, url, folderName: dirs[0] };
+}
+
+export function oxicloudUrl(c: OxiCloudConfig): string {
+  return oxicloudLocation(c).url;
 }
 
 export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boolean>): BackupTarget {
-  const url = oxicloudUrl(c);
-  const root = new URL('/webdav/', url);
+  const { root, url, folderName } = oxicloudLocation(c);
   const drives = new URL('@drive/', root);
   const auth = basicAuth(c);
   const send: Fetch = async (u, init) => {
@@ -549,7 +561,6 @@ export function oxicloudTarget(c: OxiCloudConfig, hasAccess: () => Promise<boole
     // names the drive (`/webdav/Personal/x` is `<drive root>/x`, not `<drive root>/Personal/x`), so
     // a folder named like the drive would write and list somewhere other than the folder entered.
     // It matches case-sensitively, so only padding is ignored here.
-    const folderName = davPath(url, root)?.[1];
     if (folderName?.trim() === driveName) {
       if (folderName !== driveName)
         throw new Error(

@@ -171,6 +171,18 @@ describe('focus reveal', () => {
       expect(reveal).toHaveBeenCalledOnce();
     });
 
+    it('keeps the saved row when switching away again within 100 ms of return', () => {
+      fr.windowBlur(tree);
+      fr.browserWindowFocus();
+      vi.advanceTimersByTime(50);
+      fr.windowBlur(tree);
+      vi.advanceTimersByTime(100); // The first return's timer would expire while away.
+      fr.browserWindowFocus();
+      fr.windowFocus();
+      fr.treeFocus(true, tree);
+      expect(row).toBe(2);
+    });
+
     it('leaves restored focus on New page after a window switch', () => {
       fr.windowBlur(footer);
       fr.windowFocus();

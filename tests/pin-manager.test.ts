@@ -4410,6 +4410,29 @@ describe('layout backups', () => {
     expect(pins.setups()).toHaveLength(0);
   });
 
+  it('waits for another flush before retrying a stale restore read', async () => {
+    const url = 'https://pin.test/';
+    const tabs = [pinned(10, 1, url)];
+    const t = setup({ windows: { 1: tabs } });
+    const batch = {};
+    const requestResync = vi.fn(() => batch);
+    const pins = new PinManager({ ...t.deps, requestResync, storeComplete: () => false });
+    await pins.loaded;
+    await settle();
+    const backup = layout(9, [], { name: 'Imported', essentials: [item('one', url)] });
+    await pins.restoreBackupLayouts([backup]);
+    expect(requestResync).toHaveBeenCalledWith(1, true);
+    requestResync.mockClear();
+
+    // A superseded read releases the batch without a repair hold to prevent an immediate retry.
+    await pins.afterFlush([1], new Map([[1, tabs]]), new Set(), () => false, batch);
+    expect(requestResync).not.toHaveBeenCalled();
+    expect(pins.setups()).toHaveLength(1);
+
+    await pins.afterFlush([1]);
+    expect(requestResync).toHaveBeenCalledWith(1, true);
+  });
+
   it.each(['index gap on retry', 'incomplete initial snapshot'])(
     'binds only after a complete read of the peer (%s)',
     async (scenario) => {

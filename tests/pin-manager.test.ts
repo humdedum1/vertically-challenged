@@ -5512,6 +5512,63 @@ describe('Match this window binds a setup automatic matching left tied (#112)', 
     ]);
   });
 
+  it('keeps a closed pin dormant when an extra open pin shares its URL during grace', async () => {
+    const saved = work();
+    const url = 'https://a.com/';
+    const ab = [pinned(10, 7, url), pinned(11, 7, 'https://b.com/')];
+    const own = layout(2, [
+      item('a', url, 10),
+      item('b', 'https://b.com/', 11),
+      item('closed', url),
+      item('extra', url, 12),
+    ]);
+    const t = setup({
+      windows: { 7: [...ab, pinned(12, 7, url)] },
+      local: { [LAYOUTS_KEY]: stored([saved, own], [{ windowId: 7, layoutId: own.id }]) },
+      session: {
+        [ALIVE_KEY]: true,
+        [LATE_KEY]: { until: Date.now() + LATE_RESTORE_MS, ties: [[7, saved.id]] },
+      },
+    });
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    const token = pins.setups().find((s) => s.id === saved.id)?.restore?.[0]?.token;
+    expect(await pins.associateSetup(saved.id, 7, token as string)).toBe(true);
+    await settle();
+    const rows = () => flattenItems(pins.layoutOf(7));
+    expect(rows().find((i) => i.id === 'closed')?.tabId).toBeNull();
+    expect(rows().map((i) => i.tabId)).toEqual([null, 10, 11, null, 12]);
+
+    t.resync(7, [...ab, pinned(12, 7, url), pinned(13, 7, 'https://staple.test/')]);
+    await pins.afterFlush([7]);
+    await settle();
+    expect(rows().find((i) => i.id === 'is')?.tabId).toBe(13);
+  });
+
+  it('drops only confirmed closed windows from saved ties on wake', async () => {
+    const saved = work();
+    const t = setup({
+      windows: { 7: [pinned(10, 7, 'https://a.com/')] },
+      local: { [LAYOUTS_KEY]: stored([saved]) },
+      session: {
+        [ALIVE_KEY]: true,
+        [LATE_KEY]: { until: 0, ties: [7, 8, 9, 10].map((w) => [w, saved.id]) },
+      },
+    });
+    t.deps.windowGone = async (w) => (w === 10 ? null : w === 8);
+    const pins = new PinManager(t.deps);
+    await pins.loaded;
+    await settle();
+    expect(t.session.data.get(LATE_KEY)).toMatchObject({
+      ties: [
+        [7, saved.id],
+        [9, saved.id],
+        [10, saved.id],
+      ],
+    });
+  });
+
   it('saves the removal of one of several ties', async () => {
     const { t, pins, saved } = await tied({ others: [{ ...work(), id: ID(2) }] });
     await pins.deleteSetup(ID(2));

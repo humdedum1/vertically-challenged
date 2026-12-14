@@ -1045,6 +1045,9 @@ try {
         if (pending?.error) throw new Error(pending.error);
         return pending === false;
       });
+      // Firefox can finish permitUnload while closePin is still running. Stay
+      // emits no pin change to await, so allow for the 250 ms persist delay plus overhead.
+      await driver.sleep(400);
     }
   };
   const savedPins = () =>

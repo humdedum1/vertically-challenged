@@ -420,7 +420,8 @@ export class PinManager {
   private readonly stale = new Map<number, number[]>();
   /** Windows that had moves outstanding when the previous worker went away. */
   private readonly resume = new Set<number>();
-  /** Panel reorders accepted during a replacement and still waiting to be applied. */
+  /** Panel reorders accepted during a replacement and still waiting to be applied.
+   * This includes edits while the carried placement waits for confirmation. */
   private readonly deferredReorders = new Set<number>();
   private readonly placements = new Map<number, PinPlacement>();
   /** Restart matching waits for a window list; see tryMatch. */
@@ -2364,6 +2365,11 @@ export class PinManager {
   }
 
   onPinMoved(windowId: number, tabId: number, fromIndex: number, toIndex: number): void {
+    // Before verification the destination still lives on the chain, not in placements.
+    const chain = this.replacements.get(tabId);
+    if (chain?.placement?.windowId === windowId && chain.ids.at(-1) === tabId)
+      delete chain.placement;
+
     const placement = this.placements.get(windowId);
     if (!placement) return;
     for (const [id, pending] of placement.rows) {
@@ -3265,11 +3271,7 @@ export class PinManager {
     } else if (placement) {
       this.placements.delete(windowId);
     }
-    if (
-      (replacing.size || (held && waiting)) &&
-      beforeEdit &&
-      reorderedLivePins(beforeEdit, layout)
-    )
+    if ((replacing.size || waiting) && beforeEdit && reorderedLivePins(beforeEdit, layout))
       this.deferredReorders.add(windowId);
     // The held reorder takes precedence over a native drag until we can issue moves.
     const deferred = this.deferredReorders.has(windowId);

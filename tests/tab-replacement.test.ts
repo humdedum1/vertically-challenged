@@ -1104,8 +1104,13 @@ it.each(['index gap', 'unreadable tab'] as const)(
   },
 );
 
-it.each(['same row', 'row edited during the hold'] as const)(
-  'keeps a new pin destination when the pinned tab itself is replaced during the hold (%s)',
+it.each([
+  'same row',
+  'row edited during the hold',
+  'native drag before verification',
+  'panel reorder during confirmation',
+] as const)(
+  'keeps the latest pin order when the new pin itself is replaced during the hold (%s)',
   async (scenario) => {
     const w = await reviewFixture();
     const extra = { ...tab(60, 3), pinned: false, url: 'https://new.test/pin' };
@@ -1143,10 +1148,20 @@ it.each(['same row', 'row edited during the hold'] as const)(
 
     // The browser swaps the new pin's id in place while the first replacement is held.
     const swapped = { ...pinned, id: 70 };
-    api.tabs.get.mockResolvedValueOnce(swapped);
+    const verification = Promise.withResolvers<typeof swapped>();
+    api.tabs.get.mockReturnValueOnce(verification.promise);
     w.replace(70, 60);
     strip = strip.map((t) => (t.id === 60 ? swapped : t));
     api.tabs.query.mockResolvedValue(strip);
+    if (scenario === 'native drag before verification') {
+      await advance();
+      expect(order(w.layout())).toEqual([60, 10, 11, 12]);
+      const { next, event } = moveTab(strip, 70, 2);
+      strip = next;
+      api.tabs.query.mockResolvedValue(strip);
+      w.emit(api.tabs.onMoved, 70, event);
+    }
+    verification.resolve(swapped);
     await advance();
     if (scenario === 'row edited during the hold')
       await w.send({
@@ -1156,10 +1171,37 @@ it.each(['same row', 'row edited during the hold'] as const)(
         nodeId: row?.id,
         dest: { zone: 'pinned', folderId, index: 1 },
       });
+    const confirmation = Promise.withResolvers<typeof strip>();
+    if (scenario === 'panel reorder during confirmation')
+      api.tabs.query
+        .mockClear()
+        .mockResolvedValueOnce(strip)
+        .mockReturnValueOnce(confirmation.promise);
     lookup.resolve(tail);
+    if (scenario === 'panel reorder during confirmation') {
+      await advance();
+      expect(api.tabs.query).toHaveBeenCalledTimes(2);
+      expect(order(w.layout())).toEqual([70, 20, 11, 12]);
+      await w.send({
+        type: 'pinMove',
+        windowId: 1,
+        toWindowId: 1,
+        nodeId: itemId(12),
+        dest: { zone: 'pinned', folderId, index: 1 },
+      });
+      expect(api.tabs.move).not.toHaveBeenCalled();
+      confirmation.resolve(strip);
+    }
     await advance(6000);
 
-    const intended = scenario === 'same row' ? [70, 20, 11, 12] : [20, 70, 11, 12];
+    const intended = {
+      'same row': [70, 20, 11, 12],
+      'row edited during the hold': [20, 70, 11, 12],
+      'native drag before verification': [20, 11, 70, 12],
+      'panel reorder during confirmation': [70, 12, 20, 11],
+    }[scenario];
+    if (scenario === 'native drag before verification')
+      expect(api.tabs.move).not.toHaveBeenCalled();
     expect
       .soft(
         strip.filter((t) => t.pinned).map((t) => t.id),

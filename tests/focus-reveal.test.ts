@@ -130,6 +130,86 @@ describe('focus reveal', () => {
     f.dispose();
   });
 
+  describe('sidebar entry (#164)', () => {
+    const tree = Object.assign(new EventTarget(), { focus: () => fr.treeFocus(true, tree) });
+    const footer = new EventTarget();
+    let row: number;
+    beforeEach(() => {
+      row = 2; // ArrowDown moved off the active row.
+      fr = createFocusReveal(reveal, () => {
+        row = 1;
+      });
+    });
+
+    it('keeps the arrow-moved row on Tab to New page and Shift+Tab back', () => {
+      fr.treeBlur();
+      fr.newPageFocus(false, footer, tree);
+      expect(reveal).not.toHaveBeenCalled();
+      fr.treeFocus(false, tree);
+      expect(row).toBe(2);
+      expect(reveal).toHaveBeenCalledOnce();
+    });
+
+    it('keeps the row when Firefox restores tree focus after a window switch', () => {
+      fr.windowBlur(tree);
+      fr.windowFocus();
+      fr.treeFocus(true, tree);
+      vi.advanceTimersByTime(100);
+      expect(row).toBe(2);
+      expect(reveal).toHaveBeenCalledOnce();
+    });
+
+    it('leaves restored focus on New page after a window switch', () => {
+      fr.windowBlur(footer);
+      fr.windowFocus();
+      fr.newPageFocus(true, footer, tree);
+      vi.advanceTimersByTime(100);
+      expect(row).toBe(2);
+      expect(reveal).not.toHaveBeenCalled();
+    });
+
+    it('hands address-bar entry via New page to the active row even after leaving the tree', () => {
+      fr.windowBlur(tree);
+      fr.windowFocus();
+      fr.newPageFocus(true, footer, tree);
+      expect(row).toBe(1);
+      vi.advanceTimersByTime(100);
+      expect(reveal).toHaveBeenCalledOnce();
+    });
+
+    it('redirects New page on address-bar entry without a window focus event', () => {
+      fr.newPageFocus(true, footer, tree);
+      expect(row).toBe(1);
+      expect(reveal).toHaveBeenCalledOnce();
+    });
+
+    it('does not redirect a pointer press on New page', () => {
+      fr.pointerDown();
+      fr.newPageFocus(true, footer, tree);
+      fr.pointerUp();
+      expect(row).toBe(2);
+      expect(reveal).not.toHaveBeenCalled();
+    });
+
+    it('keeps the chosen row when focus() has no attached relatedTarget', () => {
+      fr.focusTree(tree);
+      expect(row).toBe(2);
+      expect(reveal).toHaveBeenCalledOnce();
+      fr.treeFocus(true, tree);
+      expect(row).toBe(1);
+    });
+
+    it('Chrome has no enter hook and never redirects New page', () => {
+      fr = createFocusReveal(reveal);
+      fr.windowFocus();
+      fr.newPageFocus(true, footer, tree);
+      vi.advanceTimersByTime(100);
+      expect(reveal).not.toHaveBeenCalled();
+      fr.treeFocus(true, tree);
+      expect(reveal).toHaveBeenCalledOnce();
+    });
+  });
+
   it('dispose drops a pending reveal when called unbound', () => {
     const { dispose } = fr;
     fr.windowFocus();
@@ -139,12 +219,27 @@ describe('focus reveal', () => {
     expect(reveal).not.toHaveBeenCalled();
   });
 
-  it('TabList passes the focus and capture-phase pointer handlers to the window', () => {
+  it('TabList gates entry on Firefox and wires focus and capture-phase pointer handlers', () => {
     const source = readFileSync(
       new URL('../src/sidepanel/components/TabList.svelte', import.meta.url),
       'utf8',
     );
-    const { fragment } = parse(source, { modern: true });
+    const { fragment, instance } = parse(source, { modern: true });
+    const focusReveal = instance?.content.body
+      .flatMap((node) => (node.type === 'VariableDeclaration' ? node.declarations : []))
+      .find(({ id }) => id.type === 'Identifier' && id.name === 'focusReveal');
+    expect(focusReveal?.init).toMatchObject({
+      callee: { name: 'createFocusReveal' },
+      arguments: [
+        expect.anything(),
+        {
+          type: 'ConditionalExpression',
+          test: { object: { property: { name: 'env' } }, property: { name: 'FIREFOX' } },
+          consequent: { type: 'ArrowFunctionExpression' },
+          alternate: { name: 'undefined' },
+        },
+      ],
+    });
     const window = fragment.nodes.find((node) => node.type === 'SvelteWindow');
     const handlers = window?.attributes.flatMap((attribute) =>
       attribute.type === 'Attribute' &&

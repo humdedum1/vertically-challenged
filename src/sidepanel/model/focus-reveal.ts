@@ -19,7 +19,14 @@ export const REFOCUS_REVEAL_MS = 100;
 
 export interface FocusReveal {
   windowFocus(): void;
-  treeFocus(external?: boolean): void;
+  windowBlur(active: EventTarget | null): void;
+  treeFocus(external?: boolean, target?: EventTarget | null): void;
+  focusTree(tree: Pick<HTMLElement, 'focus'> | undefined): void;
+  newPageFocus(
+    external: boolean,
+    target: EventTarget | null,
+    tree: Pick<HTMLElement, 'focus'> | undefined,
+  ): void;
   treeBlur(): void;
   pointerDown(): void;
   pointerUp(): void;
@@ -30,6 +37,20 @@ export interface FocusReveal {
 export function createFocusReveal(reveal: () => void, enter?: () => void): FocusReveal {
   let refocusing = false;
   let pressed = false;
+  let previous: EventTarget | null = null;
+  const restored = (target?: EventTarget | null): boolean =>
+    refocusing && previous !== null && target === previous;
+  let programmatic = false;
+  // focus() dispatches synchronously, even when the old control was removed and
+  // relatedTarget is null. Preserve the row chosen by the caller in that case.
+  const focusTree: FocusReveal['focusTree'] = (tree) => {
+    programmatic = true;
+    try {
+      tree?.focus();
+    } finally {
+      programmatic = false;
+    }
+  };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const cancel = (): void => {
     clearTimeout(timer);
@@ -39,15 +60,29 @@ export function createFocusReveal(reveal: () => void, enter?: () => void): Focus
     pressed = false;
   };
   return {
+    focusTree,
+    windowBlur(active) {
+      // Firefox keeps the focused element on a window switch. Only its restoration
+      // in the window focus task should bypass keyboard entry.
+      previous = active;
+    },
     windowFocus() {
       refocusing = true;
-      setTimeout(() => (refocusing = false), 0);
+      setTimeout(() => {
+        refocusing = false;
+        previous = null;
+      }, 0);
     },
-    treeFocus(external = false) {
+    newPageFocus(external, target, tree) {
+      if (!enter || !external || pressed || restored(target)) return;
+      enter();
+      focusTree(tree);
+    },
+    treeFocus(external = refocusing, target) {
       if (pressed) return;
       // From the browser chrome Firefox may fire no window focus first, so the caller
       // also reports a focus whose relatedTarget is outside the document.
-      if (refocusing || external) enter?.();
+      if (external && !programmatic && !restored(target)) enter?.();
       if (!refocusing) {
         reveal();
         return;

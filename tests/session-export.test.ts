@@ -95,6 +95,7 @@ describe('session export', () => {
           tabs: [
             { url: 'https://a.example/', title: 'Hotel\\', pinned: false, group: null },
             { url: 'https://b.example/path\\', title: '', pinned: false, group: null },
+            { url: 'https://c.example/?q=\\(#f\\', title: '', pinned: false, group: null },
           ],
         },
       ],
@@ -102,6 +103,7 @@ describe('session export', () => {
     const md = sessionToMarkdown(s);
     expect(md).toContain('- [Hotel\\\\](https://a.example/)');
     expect(md).toContain('- [https://b.example/path\\\\](https://b.example/path/)');
+    expect(md).toContain('- [https://c.example/?q=\\\\(#f\\\\](https://c.example/?q=%5C%28#f%5C)');
   });
 
   it.each([

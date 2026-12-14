@@ -113,6 +113,7 @@ describe('session export', () => {
     // Parsing a query-only backslash would also insert a slash after the host.
     ['https://a.example?q=\\', 'https://a.example?q=%5C'],
     ['http://a.example/#f\\', 'http://a.example/#f%5C'],
+    ['http://a.example#f\\', 'http://a.example#f%5C'],
     ['https://a.example/a\\b?q=\\(', 'https://a.example/a/b?q=%5C%28'],
   ])('handles backslashes in imported Markdown link destinations for %j', (url, destination) => {
     const [imported] = parseSessions([

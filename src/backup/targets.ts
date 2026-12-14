@@ -476,8 +476,10 @@ export function oxicloudOrigin(raw: string): string | null {
       !u.password &&
       !u.hostname.includes('*')
     ) {
-      // A pasted /files/… link points into the web UI, below the server's mount path.
       const path = u.pathname.replace(/\/+$/, '');
+      // Check the endpoint first so a mount ending in /files survives /files/webdav.
+      if (path.endsWith('/webdav')) return u.origin + path.slice(0, -'/webdav'.length);
+      // A pasted /files/… link points into the web UI, below the server's mount path.
       return u.origin + path.replace(/\/files\/[^/]+$/, '');
     }
   } catch {}

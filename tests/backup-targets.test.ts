@@ -405,6 +405,18 @@ describe('oxicloud', () => {
     );
   });
 
+  it.each([
+    ['/webdav', ''],
+    ['/webdav/', ''],
+    ['/team/cloud/webdav/', '/team/cloud'],
+    ['/team/files/webdav', '/team/files'],
+    ['/webdav/cloud', '/webdav/cloud'],
+  ])('strips only a trailing WebDAV endpoint from %s', (path, mount) => {
+    expect(oxicloudUrl({ ...cfg, server: cfg.server + path })).toBe(
+      `${cfg.server}${mount}/webdav/Backups`,
+    );
+  });
+
   it.each(['/team/files/', '/team/files', '/team/files/files/folder'])(
     'keeps a mount named files when normalizing %s',
     (path) => {

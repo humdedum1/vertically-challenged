@@ -187,3 +187,66 @@ it('repairs normal windows through the fallback and drops failed popup and app r
     { windowType: 'normal' },
   ]);
 });
+
+it('repairs a normal window that becomes visible between startup lookups', async () => {
+  vi.useFakeTimers();
+  const normal = { id: 4, type: 'normal', incognito: false, focused: true };
+  api.tabs.query.mockResolvedValue([]);
+  api.windows.getAll.mockResolvedValue([]);
+  api.windows.get.mockRejectedValue(new Error('Window still opening'));
+
+  startBackground();
+  const moveTab = api.tabs.onMoved.addListener.mock.calls[0]?.[0];
+  moveTab(40, { windowId: normal.id, fromIndex: 0, toIndex: 1 });
+  await vi.advanceTimersByTimeAsync(49);
+  expect(api.windows.get).toHaveBeenCalledTimes(1);
+  expect(api.tabs.query).not.toHaveBeenCalledWith({ windowId: normal.id });
+
+  api.windows.get.mockResolvedValue(normal);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(api.windows.get).toHaveBeenCalledTimes(2);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: normal.id });
+});
+
+it('starts repair without waiting when either lookup confirms a normal window', async () => {
+  vi.useFakeTimers();
+  api.tabs.query.mockResolvedValue([]);
+  api.windows.getAll.mockResolvedValue([]);
+  api.windows.get.mockImplementation(async (id: number) => {
+    if (id === 5) throw new Error('Lookup temporarily unavailable');
+    return { id, type: 'normal' };
+  });
+
+  startBackground();
+  await vi.advanceTimersByTimeAsync(0);
+  api.windows.getAll.mockResolvedValue([{ id: 5, type: 'normal' }]);
+  const moveTab = api.tabs.onMoved.addListener.mock.calls[0]?.[0];
+  for (const windowId of [4, 5]) {
+    moveTab(windowId * 10, { windowId, fromIndex: 0, toIndex: 1 });
+  }
+  await vi.advanceTimersByTimeAsync(49);
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 4 });
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 5 });
+});
+
+it('stops after two inconclusive lookups and skips retries for closed windows', async () => {
+  vi.useFakeTimers();
+  api.tabs.query.mockResolvedValue([]);
+  api.windows.getAll.mockResolvedValue([]);
+  api.windows.get.mockImplementation(async (id: number) => {
+    if (id === 5) throw new Error('No window with id: 5.');
+    throw new Error('Window still opening');
+  });
+
+  startBackground();
+  const moveTab = api.tabs.onMoved.addListener.mock.calls[0]?.[0];
+  for (const windowId of [4, 5]) {
+    moveTab(windowId * 10, { windowId, fromIndex: 0, toIndex: 1 });
+  }
+  await vi.advanceTimersByTimeAsync(5000);
+  const ids = api.windows.get.mock.calls.map(([id]) => id);
+  expect(ids.filter((id) => id === 4)).toHaveLength(2);
+  expect(ids.filter((id) => id === 5)).toHaveLength(1);
+  expect(api.tabs.query).toHaveBeenCalledTimes(1);
+});

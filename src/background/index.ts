@@ -564,6 +564,7 @@ export function startBackground(): void {
         // A transient lookup failure can still be resolved by the normal-window list.
         const wins = await browser.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
         if (wins.some((w) => w.id === id)) return true;
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
     return false;

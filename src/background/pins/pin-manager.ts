@@ -2395,9 +2395,11 @@ export class PinManager {
     const row = placement.rows.get(tabId);
     if (!row) return;
     // The same append can be reported on either side of the pinned update.
+    // Once reads are exhausted, a later drag wins even if the pinned update never arrived.
     if (
-      row.pinIndex !== undefined &&
-      (fromIndex !== row.fromIndex || toIndex !== row.pinIndex || fromIndex <= toIndex)
+      (!row.batch && row.readsLeft === 0) ||
+      (row.pinIndex !== undefined &&
+        (fromIndex !== row.fromIndex || toIndex !== row.pinIndex || fromIndex <= toIndex))
     ) {
       this.dropPlacement(windowId, tabId);
     } else {

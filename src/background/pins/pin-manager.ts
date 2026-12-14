@@ -374,6 +374,7 @@ interface DeferredRestore {
   pending: readonly WindowLayout[];
   layouts: readonly WindowLayout[];
   holds: ReadonlySet<number>;
+  departureId?: number;
   batch?: object;
 }
 
@@ -1045,6 +1046,9 @@ export class PinManager {
   private scheduleRestoreRetries(): void {
     for (const retry of this.deferredRestores) {
       if (retry.batch || [...retry.holds].some((w) => this.windowHasReplacement(w))) continue;
+      // A filtered departure leaves a gap without a read-repair hold. Replacement
+      // verification or expiry wakes us when the browser can confirm the order.
+      if (retry.departureId !== undefined && this.replacements.has(retry.departureId)) continue;
       const windows = this.plainImportWindows();
       if (
         !windows.some(
@@ -1075,20 +1079,24 @@ export class PinManager {
     for (const retry of this.deferredRestores) {
       if (retry.batch !== batch) continue;
       const { bindings, pending, layouts } = retry;
-      let gap = false;
-      const fresh = this.matchImported(
-        layouts.flatMap((l) => this.setupLayout(l.id) ?? []),
-        (w) => {
-          const tabs = read(w);
-          if (!tabs || ordered(w)) return tabs;
-          gap = true;
-          return undefined;
-        },
-      );
-      if (gap) {
+      // An unusable read is not evidence against a match. Check every plain
+      // window before matching, including peers that could still tie.
+      const ready = this.plainImportWindows().every(({ id }) => {
+        const tabs = read(id);
+        if (!tabs) return false;
+        if (ordered(id)) return true;
+        const departure = tabs.find((tab) => this.hasReplacementDeparture(tab));
+        if (departure) retry.departureId = departure.id;
+        return false;
+      });
+      if (!ready) {
         delete retry.batch;
         continue;
       }
+      const fresh = this.matchImported(
+        layouts.flatMap((l) => this.setupLayout(l.id) ?? []),
+        read,
+      );
       this.deferredRestores.delete(retry);
       const eligible = new Set(
         pending.filter((l) => this.setupLayout(l.id) === l).map((l) => l.id),
@@ -1681,13 +1689,14 @@ export class PinManager {
       if (this.unconfirmed.size) this.probeHeldClosures();
       const matched = await this.matchReopenedWindows(ids);
       const verified = this.verifyReplacements(reads, current);
-      // A read that dropped a tab can't prove the window lacks a tie; the setup stays manual.
+      // Schedule before releasing this batch so a bad read cannot immediately
+      // request itself again. Repair or a superseding event drives the next flush.
+      this.scheduleRestoreRetries();
       const rebound = this.retryRestored(
         readBatch,
         (w) => (current(w) && complete(w) ? reads.get(w) : undefined),
         ordered,
       );
-      if (verified.size || reads.size) this.scheduleRestoreRetries();
       const read = readBatch && {
         batch: readBatch,
         // Only a whole, gap-free read can confirm and retire a pending placement.

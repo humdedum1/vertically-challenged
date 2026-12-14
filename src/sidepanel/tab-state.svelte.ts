@@ -261,7 +261,11 @@ export class TabState {
         if (match) {
           const setup = msg.setups.find((s) => s.id === match.setupId);
           // Pin changes can refresh the token before this request's pending reply arrives.
-          if (!setup?.restore?.some((r) => r.windowId === match.windowId)) this.clearMatch();
+          if (
+            !setup?.restore?.some((r) => r.windowId === match.windowId) &&
+            !setup?.pendingRestoreWindows?.includes(match.windowId)
+          )
+            this.clearMatch();
         }
         return;
       }

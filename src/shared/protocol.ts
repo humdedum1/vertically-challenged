@@ -269,6 +269,8 @@ export interface SetupSummary {
   recovered?: true;
   /** Windows automatic matching left tied with this setup, each with its current token. */
   restore?: { windowId: number; token: string }[];
+  /** Ties still waiting for a complete window read before a restore can be offered. */
+  pendingRestoreWindows?: number[];
 }
 
 const MAX_IDS = 5000;

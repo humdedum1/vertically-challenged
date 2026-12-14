@@ -129,8 +129,12 @@ it('repairs normal windows through the fallback and drops failed popup and app r
   const popup = { id: 2, type: 'popup', incognito: false, focused: false };
   const app = { id: 3, type: 'app', incognito: false, focused: false };
   api.windows.getAll.mockResolvedValue([normal]);
-  api.windows.get.mockImplementation(async (id: number) =>
-    [normal, popup, app].find((window) => window.id === id),
+  api.windows.get.mockImplementation(
+    async (id: number, { windowTypes }: { windowTypes: string[] }) => {
+      const match = [normal, popup, app].find((window) => window.id === id);
+      if (!match || !windowTypes.includes(match.type)) throw new Error(`No window with id: ${id}.`);
+      return match;
+    },
   );
   const normalTab = {
     id: 10,
@@ -157,6 +161,12 @@ it('repairs normal windows through the fallback and drops failed popup and app r
   }
   await vi.advanceTimersByTimeAsync(5000);
 
+  // A filtered-out window looks gone, which also clears its hold.
+  for (const { id } of [popup, app]) {
+    expect(api.windows.get).toHaveBeenCalledWith(id, {
+      windowTypes: expect.arrayContaining(['normal', 'popup', 'app']),
+    });
+  }
   const queries = api.tabs.query.mock.calls.map(([query]) => query);
   expect(queries.filter((query) => query.windowId === undefined)).toEqual([
     { windowType: 'normal' },

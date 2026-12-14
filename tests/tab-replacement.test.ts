@@ -1773,6 +1773,7 @@ it.each([
   'append before release',
   'coherent read invalidated once',
   'coherent read retry exhausted',
+  'coherent read retry exhausted before native drag without pinned notification',
   'coherent read retry exhausted before unrelated reorder',
   'coherent read retry succeeded before unrelated reorder',
   'coherent read retry exhausted before new pin',
@@ -1854,7 +1855,8 @@ it.each([
     move(60, pinned.index);
     strip = strip.map((t) => (t.id === 60 ? pinned : t));
     api.tabs.query.mockResolvedValue(strip);
-    if (!ackFirst) w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
+    if (!ackFirst && !scenario.endsWith('without pinned notification'))
+      w.emit(api.tabs.onUpdated, 60, { pinned: true }, pinned);
   };
   if (scenario === 'failed pin') api.tabs.update.mockRejectedValueOnce(new Error('Cannot pin'));
   const append = scenario === 'panel append';
@@ -2037,6 +2039,14 @@ it.each([
             native ? [20, 11, 60, 12] : [20, 11, 12, 60],
           );
         }
+      }
+      if (scenario.endsWith('without pinned notification')) {
+        move(60, 2);
+        await advance(6000);
+        expect(pinnedOrder()).toEqual([20, 11, 60, 12]);
+        for (const layout of [w.layout(), savedLayout()])
+          expect(flattenItems(layout).map((i) => i.tabId)).toEqual(pinnedOrder());
+        expect(api.tabs.move).not.toHaveBeenCalled();
       }
       if (scenario === 'coherent read retry exhausted before unrelated reorder') {
         expect(await moveUnrelatedPin()).toEqual([12, 20, 11, 60]);

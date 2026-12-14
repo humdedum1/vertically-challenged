@@ -153,12 +153,20 @@ export function reconcile(
   const exhausted = opts.exhausted;
   let moves: SingleMove[] = [];
   if (!opts.replacing?.size) {
-    if (exhausted && opts.place) {
-      const movable = new Set(desired.filter((id) => !exhausted.has(id)));
-      const active = new Set([...opts.place].filter((id) => movable.has(id)));
-      const target = keepPlacementSlots(order, movable, firstUnpinned, active);
+    if (exhausted || pinnedIds.size > desired.length) {
+      const movable = new Set(desired.filter((id) => !exhausted?.has(id)));
+      const active = new Set([...movable].filter((id) => opts.place?.has(id)));
+      // Unsaved pins don't constrain a new pin's relative order, but their slots
+      // must stay occupied if a panel reorder requires moving other pins too.
+      const target = keepPlacementSlots(
+        order,
+        movable,
+        firstUnpinned,
+        exhausted ? active : new Set(),
+      );
+      const saved = target.filter((id) => movable.has(id) || exhausted?.has(id));
       moves =
-        planPlacements(order, target, firstUnpinned, active) ??
+        planPlacements(order, saved, firstUnpinned, active) ??
         planPlacements(order, target, firstUnpinned, movable) ??
         [];
     } else {
@@ -201,7 +209,11 @@ function planPlacements(
   before: number | null,
   place: ReadonlySet<number>,
 ): SingleMove[] | undefined {
-  const current = order.slice(0, before === null ? order.length : order.indexOf(before));
+  const rank = new Map(desired.map((id, i) => [id, i]));
+  // Compare only rows in the target. Keep all tabs in the move simulation below.
+  const current = order
+    .slice(0, before === null ? order.length : order.indexOf(before))
+    .filter((id) => rank.has(id));
   const fixed = desired.filter((id) => !place.has(id));
   const existing = current.filter((id) => !place.has(id));
   if (existing.length !== fixed.length || !existing.every((id, i) => id === fixed[i]))
@@ -218,7 +230,6 @@ function planPlacements(
   };
   const wantGap = gaps(desired);
   const haveGap = gaps(current);
-  const rank = new Map(desired.map((id, i) => [id, i]));
   const keep = new Set(
     longestIncreasing(
       current.filter((id) => place.has(id) && haveGap.get(id) === wantGap.get(id)),

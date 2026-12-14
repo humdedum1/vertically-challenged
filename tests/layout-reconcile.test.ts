@@ -186,6 +186,45 @@ describe('reconcile', () => {
     expect(flattenItems(r.layout).map((i) => i.tabId)).toEqual([1]);
   });
 
+  it('keeps an unsaved pin between saved pins when their order already agrees', () => {
+    const l = layout([], [item('a', 1), item('b', 2)]);
+    const tabs = [pinnedTab(1), pinnedTab(5, { url: 'data:,stray' }), pinnedTab(2), tab(3)];
+    expect(run(l, tabs).moves).toEqual([]);
+    const r = reconcile(l, 1, tabs, lookup(tabs), { inFlight: false, place: new Set([1]) });
+    expect(r.moves).toEqual([]);
+  });
+
+  it('holds the unsaved slot when a panel reorder needs the placement fallback', () => {
+    const l = layout([], [item('b', 2), item('a', 1), item('c', 3)]);
+    const tabs = [pinnedTab(1), pinnedTab(5, { url: 'data:,stray' }), pinnedTab(2), pinnedTab(3)];
+    const r = reconcile(l, 1, tabs, lookup(tabs), { inFlight: true, place: new Set([3]) });
+    const order = tabs.map((t) => t.id);
+    for (const { tabId, index } of r.moves) {
+      expect(tabId).not.toBe(5);
+      order.splice(order.indexOf(tabId), 1);
+      order.splice(index, 0, tabId);
+    }
+    expect(order).toEqual([2, 5, 1, 3]);
+  });
+
+  it('does not move a correctly placed pin past a stray while another pin is exhausted', () => {
+    const l = layout([], [item('a', 1), item('b', 2), item('c', 3)]);
+    const tabs = [pinnedTab(1), pinnedTab(5, { url: 'data:,stray' }), pinnedTab(2), pinnedTab(3)];
+    const r = reconcile(l, 1, tabs, lookup(tabs), {
+      inFlight: false,
+      place: new Set([1, 3]),
+      exhausted: new Set([3]),
+    });
+    expect(r.moves).toEqual([]);
+  });
+
+  it('moves only the new pin past an unsaved row during placement', () => {
+    const l = layout([], [item('c', 3), item('a', 1), item('b', 2)]);
+    const tabs = [pinnedTab(1), pinnedTab(5, { url: 'data:,stray' }), pinnedTab(2), pinnedTab(3)];
+    const r = reconcile(l, 1, tabs, lookup(tabs), { inFlight: false, place: new Set([3]) });
+    expect(r.moves).toEqual([{ tabId: 3, index: 0 }]);
+  });
+
   it('places a tab pinned mid-strip where Chrome put it', () => {
     const l = layout([], [item('a', 1), item('b', 2)]);
     const r = run(l, [pinnedTab(1), pinnedTab(5), pinnedTab(2)]);

@@ -37,6 +37,7 @@ const api = vi.hoisted(() => {
       onDetached: event(),
     },
     windows: {
+      get: vi.fn(),
       getAll: vi.fn(async () => [{ id: 1, incognito: false, focused: true }]),
       update: vi.fn(async () => {}),
       onCreated: event(),
@@ -96,6 +97,7 @@ beforeEach(() => {
   api.tabs.get.mockReset();
   api.tabs.move.mockReset();
   api.tabs.update.mockReset();
+  api.windows.get.mockReset().mockResolvedValue({ type: 'normal' });
   api.windows.getAll.mockReset().mockResolvedValue([{ id: 1, incognito: false, focused: true }]);
 });
 afterEach(() => vi.useRealTimers());
@@ -237,6 +239,42 @@ async function reviewFixture({
 }
 
 const advance = (ms = 300) => vi.advanceTimersByTimeAsync(ms);
+
+it.each(['popup', 'app'])('skips resync reads for tab events in a %s window', async (type) => {
+  const { emit, replace } = await reviewFixture();
+  const other = { ...tab(80), windowId: 8 };
+  api.windows.get.mockResolvedValue({ id: 8, type });
+  api.tabs.query.mockClear();
+
+  emit(api.tabs.onAttached, other.id, { newWindowId: 8, newPosition: 0 });
+  await advance();
+  emit(api.tabs.onUpdated, other.id, { pinned: true }, other);
+  await advance();
+  emit(api.tabs.onMoved, other.id, { windowId: 8, fromIndex: 1, toIndex: 0 });
+  await advance();
+  api.tabs.get.mockResolvedValueOnce(other);
+  replace(other.id, 79);
+  await advance();
+
+  expect(api.tabs.query).not.toHaveBeenCalled();
+});
+
+it('does not queue an unlisted popup when the window lookup fails', async () => {
+  const { emit } = await reviewFixture();
+  api.windows.get.mockRejectedValueOnce(new Error('Window temporarily unavailable'));
+  api.tabs.query.mockClear();
+  emit(api.tabs.onAttached, 80, { newWindowId: 8, newPosition: 0 });
+  await advance();
+  expect(api.tabs.query).not.toHaveBeenCalled();
+});
+
+it('resyncs an attached tab before a new normal window reaches the window list', async () => {
+  const { emit } = await reviewFixture();
+  api.tabs.query.mockClear().mockResolvedValue([{ ...tab(80), windowId: 8 }]);
+  emit(api.tabs.onAttached, 80, { newWindowId: 8, newPosition: 0 });
+  await advance();
+  expect(api.tabs.query).toHaveBeenCalledWith({ windowId: 8 });
+});
 
 function savedLayout(): WindowLayout {
   const store = api.storage.local.set.mock.calls

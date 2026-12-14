@@ -648,7 +648,12 @@ export function startBackground(): void {
   browser.tabs.onUpdated.addListener((id, changeInfo, tab) => {
     if (
       import.meta.env.FIREFOX &&
-      (changeInfo.url !== undefined || changeInfo.status === 'complete') &&
+      // A status-only completion can precede Firefox's private new-tab URL event.
+      (changeInfo.url !== undefined ||
+        (changeInfo.status === 'complete' &&
+          tab.url &&
+          tab.url !== 'about:blank' &&
+          !isNewTabUrl(tab.url))) &&
       pendingPrivateNewTabs.delete(id) &&
       tab.incognito &&
       !tab.pinned &&

@@ -785,9 +785,11 @@ export class PinManager {
       if (incognito === null) continue;
       this.unconfirmed.delete(w);
       this.markDirty(true);
-      // It leaves heldWorkspaces, so sync stops keeping its last published entry.
-      if (!l.incognito) this.deps.onChange?.();
-      if (incognito || this.layouts.has(l.id)) continue;
+      if (incognito || this.layouts.has(l.id)) {
+        // It leaves heldWorkspaces, so sync stops keeping its last published entry.
+        if (!l.incognito) this.deps.onChange?.();
+        continue;
+      }
       const current = this.bindings.get(w);
       const bound = current === undefined ? undefined : this.layouts.get(current);
       if (!bound || isEmptyLayout(bound)) {
@@ -851,8 +853,10 @@ export class PinManager {
     if (!l) return;
     this.unconfirmed.delete(windowId);
     this.markDirty(true);
-    if (!l.incognito) this.deps.onChange?.();
-    if (this.layouts.has(l.id) || isEmptyLayout(l)) return;
+    if (this.layouts.has(l.id) || isEmptyLayout(l)) {
+      if (!l.incognito) this.deps.onChange?.();
+      return;
+    }
     this.layouts.set(
       l.id,
       withTabIds(l, () => null),
@@ -1714,12 +1718,17 @@ export class PinManager {
         undefined,
         read,
       );
-      for (const w of [...verified, ...rebound, ...confirmed.windows, ...matched]) changed.add(w);
-      this.publish(changed);
+      for (const w of [...verified, ...rebound, ...matched]) changed.add(w);
+      // Confirmation already marked the layout dirty. Still broadcast it to panels,
+      // and let any independent reconciliation change publish as usual.
+      const published = confirmed.windows.length
+        ? new Set([...changed, ...confirmed.windows])
+        : changed;
+      this.publish(published, changed);
       // A tied window's tabs decide its choice, even when its layout stays the same.
       const tied = ids.some((w) => this.ties.has(w));
       if (tied || rebound.length || matched.length || confirmed.setups) this.publishSetups();
-      for (const id of ids) if (!changed.has(id)) this.trackReopenWindow(id);
+      for (const id of ids) if (!published.has(id)) this.trackReopenWindow(id);
     });
   }
 
@@ -3542,11 +3551,11 @@ export class PinManager {
 
   // --- Output ----------------------------------------------------------------------------
 
-  private publish(changed: ReadonlySet<number>): void {
+  private publish(changed: ReadonlySet<number>, dirty = changed): void {
     for (const w of changed) {
       const l = this.boundLayout(w);
       if (!l) continue;
-      this.markDirty(l.incognito);
+      if (dirty.has(w)) this.markDirty(l.incognito);
       this.deps.broadcast(w, { type: 'layout', windowId: w, layout: l });
       this.trackReopenWindow(w);
     }

@@ -2677,7 +2677,7 @@ describe('PinManager persistence', () => {
   );
 
   /** Window 5's named layout whose only copy is in session storage, local storage failing. */
-  async function provisional() {
+  async function provisional(tabs = [pinned(50, 5, 'https://work.test/')]) {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     const t = setup({ windows: { 1: [] }, session: { [ALIVE_KEY]: true } });
     const pins = new PinManager(t.deps);
@@ -2686,7 +2686,7 @@ describe('PinManager persistence', () => {
     await settle();
     const id = pins.layoutOf(5).id;
     const failure = vi.spyOn(t.local, 'set').mockRejectedValue(new Error('Disk full'));
-    const windows = { 1: [], 5: [pinned(50, 5, 'https://work.test/')] };
+    const windows = { 1: [], 5: tabs };
     t.setWindows([1, 5].map((id) => ({ id, focused: false, incognito: false })));
     t.resync(5, windows[5]);
     await pins.afterFlush([5]);
@@ -3132,6 +3132,38 @@ describe('PinManager persistence', () => {
     expect(disk(t).layouts).toContainEqual(expect.objectContaining({ id, name: 'Only copy' }));
   });
 
+  it.each([
+    ['confirmed', 1],
+    ['closed', 1],
+    ['confirmed with a new pin', 2],
+  ] as const)(
+    'tells sync once per change when a held normal window is %s',
+    async (outcome, calls) => {
+      // Start without pins so only an explicit new pin changes the layout during reconciliation.
+      const { t, id, failure } = await provisional([]);
+      vi.clearAllTimers();
+      failure.mockRestore();
+      const wake = setup({ windows: {}, windowList: [] });
+      wake.deps.windowGone = async (w) => w === 5 && outcome === 'closed';
+      const onChange = vi.fn();
+      const active = new PinManager({ ...wake.deps, storage: t.deps.storage, onChange });
+      await active.loaded;
+      await settle();
+      expect(active.heldWorkspaces()).toEqual(new Set([id]));
+      onChange.mockClear();
+
+      if (outcome === 'confirmed with a new pin')
+        wake.resync(5, [pinned(51, 5, 'https://new.test/')]);
+      wake.setWindows([{ id: outcome === 'closed' ? 1 : 5, incognito: false, focused: false }]);
+      await active.afterFlush([]);
+      await settle();
+      expect(active.heldWorkspaces()).toEqual(new Set());
+      if (outcome === 'closed') expect(active.setups()).toEqual([expect.objectContaining({ id })]);
+      else expect(active.layoutOf(5).id).toBe(id);
+      expect(onChange).toHaveBeenCalledTimes(calls);
+    },
+  );
+
   it('tells sync when a held layout’s window turns out private', async () => {
     const { t, failure } = await provisional();
     vi.clearAllTimers();
@@ -3144,9 +3176,13 @@ describe('PinManager persistence', () => {
     onChange.mockClear();
     wake.resync(5, [pinned(50, 5, 'https://private.test/', { incognito: true })]);
     wake.setWindows([{ id: 5, incognito: true, focused: false }]);
-    await active.afterFlush([]);
+    await active.afterFlush([5]);
+    await settle();
     expect(active.heldWorkspaces()).toEqual(new Set());
-    expect(onChange).toHaveBeenCalled();
+    expect(JSON.stringify(session(t))).toContain('private.test');
+    expect(active.syncWorkspaces()).toEqual([]);
+    expect(JSON.stringify(disk(t) ?? {})).not.toContain('private.test');
+    expect(onChange).toHaveBeenCalledTimes(1);
   });
 
   it('keeps a setup applied before its first session copy is saved', async () => {

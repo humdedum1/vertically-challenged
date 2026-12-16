@@ -3106,14 +3106,28 @@ describe('PinManager persistence', () => {
     async (recovery) => {
       const { t, id, failure, windows } = await provisional();
       vi.clearAllTimers();
+      // Let the spy call through until the placeholder is saved, then fail the flush again.
+      if (recovery === 'before') failure.mockReset();
       const wake = setup({ windows: {}, windowList: [] });
       const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
       await active.loaded;
+      const normal = [{ id: 5, incognito: false, focused: false }];
+      if (recovery === 'before') {
+        // Finish the startup flush before revealing the normal window, so the copy stays held.
+        await settle();
+        wake.setWindows(normal);
+      }
       await active.mutate(5, (l) => ({ ...l, name: 'Placeholder' }));
       await settle();
       const placeholder = active.layoutOf(5).id;
+      if (recovery === 'before') {
+        expect(disk(t).layouts).toContainEqual(
+          expect.objectContaining({ id: placeholder, name: 'Placeholder' }),
+        );
+        failure.mockRejectedValue(new Error('Disk full'));
+      }
       wake.resync(5, windows[5]);
-      wake.setWindows([{ id: 5, incognito: false, focused: false }]);
+      if (recovery === 'after') wake.setWindows(normal);
       await active.afterFlush([]);
       await settle();
       expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
@@ -3130,7 +3144,9 @@ describe('PinManager persistence', () => {
       await woken.loaded;
       await settle();
       expect(woken.setups()).toContainEqual(expect.objectContaining({ id, name: 'Only copy' }));
-      if (recovery === 'after') {
+      if (recovery === 'before') {
+        expect(woken.layoutOf(5)).toMatchObject({ id: placeholder, name: 'Placeholder' });
+      } else {
         expect(disk(t)?.layouts.map((l) => l.id) ?? []).not.toContain(id);
         expect(session(t).layouts).toContainEqual(
           expect.objectContaining({ id, name: 'Only copy' }),

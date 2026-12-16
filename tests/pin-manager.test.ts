@@ -3101,36 +3101,47 @@ describe('PinManager persistence', () => {
     expect(disk(t).layouts).toContainEqual(expect.objectContaining({ id, name: 'Only copy' }));
   });
 
-  it('restores a held layout that became a setup beside an edited placeholder after a failed save', async () => {
-    const { t, id, failure, windows } = await provisional();
-    vi.clearAllTimers();
-    failure.mockRestore();
-    const wake = setup({ windows: {}, windowList: [] });
-    const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
-    await active.loaded;
-    await active.mutate(5, (l) => ({ ...l, name: 'Placeholder' }));
-    await settle();
-    const placeholder = active.layoutOf(5).id;
-    const again = vi.spyOn(t.local, 'set').mockRejectedValue(new Error('Disk full'));
-    wake.resync(5, windows[5]);
-    wake.setWindows([{ id: 5, incognito: false, focused: false }]);
-    await active.afterFlush([]);
-    await settle();
-    expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
-    // The kept placeholder is reconciled: its window is normal, so it is too.
-    expect(active.layoutOf(5)).toMatchObject({ id: placeholder, incognito: false });
-    const bound = session(t).bindings.filter(({ windowId }) => windowId === 5);
-    expect(bound.length).toBeLessThanOrEqual(1);
+  it.each(['before', 'after'])(
+    'restores a held setup beside an edited placeholder when local writes recover %s restart',
+    async (recovery) => {
+      const { t, id, failure, windows } = await provisional();
+      vi.clearAllTimers();
+      const wake = setup({ windows: {}, windowList: [] });
+      const active = new PinManager({ ...wake.deps, storage: t.deps.storage });
+      await active.loaded;
+      await active.mutate(5, (l) => ({ ...l, name: 'Placeholder' }));
+      await settle();
+      const placeholder = active.layoutOf(5).id;
+      wake.resync(5, windows[5]);
+      wake.setWindows([{ id: 5, incognito: false, focused: false }]);
+      await active.afterFlush([]);
+      await settle();
+      expect(active.setups()).toEqual([expect.objectContaining({ id, name: 'Only copy' })]);
+      // The kept placeholder is reconciled: its window is normal, so it is too.
+      expect(active.layoutOf(5)).toMatchObject({ id: placeholder, incognito: false });
+      const bound = session(t).bindings.filter(({ windowId }) => windowId === 5);
+      expect(bound.length).toBeLessThanOrEqual(1);
+      expect(session(t).bindings.find(({ layoutId }) => layoutId === id)?.windowId).toBeLessThan(0);
 
-    again.mockRestore();
-    vi.clearAllTimers();
-    const next = setup({ windows: { 5: windows[5] } });
-    const woken = new PinManager({ ...next.deps, storage: t.deps.storage });
-    await woken.loaded;
-    await settle();
-    expect(woken.setups()).toContainEqual(expect.objectContaining({ id, name: 'Only copy' }));
-    expect(disk(t).layouts).toContainEqual(expect.objectContaining({ id, name: 'Only copy' }));
-  });
+      if (recovery === 'before') failure.mockRestore();
+      vi.clearAllTimers();
+      const next = setup({ windows: { 5: windows[5] } });
+      const woken = new PinManager({ ...next.deps, storage: t.deps.storage });
+      await woken.loaded;
+      await settle();
+      expect(woken.setups()).toContainEqual(expect.objectContaining({ id, name: 'Only copy' }));
+      if (recovery === 'after') {
+        expect(disk(t)?.layouts.map((l) => l.id) ?? []).not.toContain(id);
+        expect(session(t).layouts).toContainEqual(
+          expect.objectContaining({ id, name: 'Only copy' }),
+        );
+
+        failure.mockRestore();
+        await vi.advanceTimersByTimeAsync(10_000);
+      }
+      expect(disk(t).layouts).toContainEqual(expect.objectContaining({ id, name: 'Only copy' }));
+    },
+  );
 
   it.each([
     ['confirmed', 1],

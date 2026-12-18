@@ -12,7 +12,7 @@ Single source of truth for Claude Code, Codex, and Antigravity (`CLAUDE.md` and 
 - **Browser QA (run before PR):** `just qa` (`npm run test:e2e` + `npm run test:e2e:firefox`; set `FIREFOX_BIN` to skip Firefox 140 download).
 - **Fast gate:** `GATE_FAST` runs `npm run check` and `npm run lint`. `GATE_REVIEW` runs Vitest against the merge base with `origin/dev` before those checks. It runs the full suite when the base is unavailable or the changed run cannot confirm any passing tests. Test failures fail the gate.
 - **Benchmarks:** Run `npm run bench:pure` (`just bench`) before & after tab-rendering, virtual-list, search, or drag-and-drop changes and report both numbers.
-- **UI verification:** Build, drive panel via `tests/e2e/harness.mjs` (or Orca embedded Chromium), and inspect narrow-width screenshots. Offset sticky Settings elements by `--preview-h`.
+- **UI verification:** Build, drive panel via `tests/e2e/harness.mjs` (or `t3 browser open`), and inspect narrow-width screenshots. Offset sticky Settings elements by `--preview-h`.
 
 ## Hard Rules & Platform Constraints
 - **Chrome 116 + Firefox 140 MV3 parity:** Verify every `chrome.*`/`browser.*` call against both; provide a Firefox fallback or document Chrome-only (`sidePanel` vs `sidebar_action`).
@@ -24,8 +24,8 @@ Single source of truth for Claude Code, Codex, and Antigravity (`CLAUDE.md` and 
 - **Skill aliases:** If Git checks out `.claude/skills` aliases as plain files (`core.symlinks=false`), read `.agents/skills/dod/SKILL.md` or `.agents/skills/impeccable/SKILL.md` directly.
 - **Scope & safety:** Stop and escalate after **3 failed fixes** or **>5 unexpected files**. Commit and push only when the user asks. Use 1Password (`op`) for secrets; never touch/commit/regenerate `.output/chrome-mv3.pem`; never use `rm -f` / `rm -rf`.
 
-## Orca, Review & Merging
-- **Orca owns worktrees and branches.** Remove worktrees via `orca worktree rm --run-hooks`.
+## T3 Code, Review & Merging
+- **T3 Code owns threads and worktrees** (`~/.t3/worktrees/`, configured via `t3.json`).
 - **Releases are CI-only (`semantic-release` on `main`):** Never tag, hand-bump versions, edit changelogs, or run release/store workflows. Never delete `dev` or push to `main`.
 - **Release PRs (`dev` → `main`) are merged by the owner with "Create a merge commit"**, never squash or rebase: both drop the merge of `dev`, so the release run fails and nothing is released. Squash applies only to feature PRs into `dev`.
 - **Branches & review:** Branch from `origin/dev`, use scoped Conventional Commits, and target `dev`. Use `review-dispatch` with the full PR head and base SHAs. Require one independent passing Review Attestation on the exact PR head. Prefer a different Model Family when available. Every path in `REVIEW_STRICT_PATHS` requires two distinct passing Review Slots on that head.

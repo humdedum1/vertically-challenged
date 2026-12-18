@@ -1,0 +1,23 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {
+      "name": "Setup",
+      "command": "npm ci --prefer-offline",
+      "icon": "configure",
+      "runOnWorktreeCreate": true,
+      "async": false
+    },
+    {
+      "name": "Check (Gate)",
+      "command": "just ci",
+      "icon": "test"
+    },
+    {
+      "name": "Browser QA",
+      "command": "just qa",
+      "icon": "play"
+    }
+  ]
+}

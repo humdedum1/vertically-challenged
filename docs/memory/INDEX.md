@@ -1,6 +1,6 @@
 # Vertically Challenged — Repo Memory Index
 
-Durable repository-specific architecture pointers and invariants (distinct from Orca Bot `MEMORY.md`).
+Durable repository-specific architecture pointers and invariants (distinct from global Hindsight memory).
 
 ## Key Entrypoints & Docs
 - Contributing, checks & release policy: `CONTRIBUTING.md`, `PRODUCT.md`, `SECURITY.md`

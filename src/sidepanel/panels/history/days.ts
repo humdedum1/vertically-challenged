@@ -4,8 +4,7 @@ export interface Visit {
 }
 
 export type HistoryRow<T extends Visit> =
-  | { kind: 'day'; key: string; label: string }
-  | { kind: 'item'; item: T };
+  { kind: 'day'; key: string; label: string } | { kind: 'item'; item: T };
 
 const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];

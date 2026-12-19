@@ -29,8 +29,7 @@ export interface Theme {
 }
 
 export type ParseResult<T> =
-  | { ok: true; value: T; warnings: string[] }
-  | { ok: false; error: string };
+  { ok: true; value: T; warnings: string[] } | { ok: false; error: string };
 
 const HEX = /^#[0-9a-f]{6}$/i;
 

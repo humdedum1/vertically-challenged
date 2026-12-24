@@ -1,10 +1,10 @@
 # Vertically Challenged — Repo Memory Index
 
-Durable repository-specific architecture pointers and invariants (distinct from global Hindsight memory).
+Durable repository-specific architecture pointers and invariants.
 
 ## Key Entrypoints & Docs
 - Contributing, checks & release policy: `CONTRIBUTING.md`, `PRODUCT.md`, `SECURITY.md`
-- Agent gate & issue policies: `docs/agents/domain.md`, `docs/agents/gates.env`, `docs/agents/issue-tracker.md`, `docs/agents/triage-labels.md`
+- Gate policy: `docs/agents/gates.env`
 - Local gates & validation: `justfile`, `.github/release/validate.sh`, `wxt.config.ts`
 - Core subsystems:
   - `src/background/` — MV3 service worker, display/fallback routing (`display.ts`), pins, sync

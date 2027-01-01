@@ -1,6 +1,6 @@
 # Vertically Challenged — Repo Memory Index
 
-Durable repository-specific architecture pointers and invariants.
+Durable repository-specific architecture pointers and invariants (distinct from global Holographic memory; search this project’s historical facts with `~/.local/bin/odd-recall "search terms"` from the checkout when available).
 
 ## Key Entrypoints & Docs
 - Contributing, checks & release policy: `CONTRIBUTING.md`, `PRODUCT.md`, `SECURITY.md`

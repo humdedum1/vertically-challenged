@@ -12,7 +12,7 @@ On conflict with `CONTRIBUTING.md`, follow `CONTRIBUTING.md` and fix this file.
 - **Browser QA (run before PR):** `just qa` (`npm run test:e2e` + `npm run test:e2e:firefox`; set `FIREFOX_BIN` to skip Firefox 140 download).
 - **Fast gate:** `GATE_FAST` runs `npm run check` and `npm run lint`. `GATE_REVIEW` runs Vitest against the merge base with `origin/dev` before those checks. It runs the full suite when the base is unavailable or the changed run cannot confirm any passing tests. Test failures fail the gate.
 - **Benchmarks:** Run `npm run bench:pure` (`just bench`) before & after tab-rendering, virtual-list, search, or drag-and-drop changes and report both numbers.
-- **UI verification:** Build, drive panel via `tests/e2e/harness.mjs` (or `t3 browser open`), and inspect narrow-width screenshots. Offset sticky Settings elements by `--preview-h`.
+- **UI verification:** Build, drive panel via `tests/e2e/harness.mjs`, and inspect narrow-width screenshots. Offset sticky Settings elements by `--preview-h`.
 
 ## Hard Rules & Platform Constraints
 - **Chrome 116 + Firefox 140 MV3 parity:** Verify every `chrome.*`/`browser.*` call against both; provide a Firefox fallback or document Chrome-only (`sidePanel` vs `sidebar_action`).

@@ -25,7 +25,7 @@ Run every applicable check and report exact commands + exit codes (evidence befo
 - **Browser QA (before PR / when `src/sidepanel/`, `src/background/`, Firefox code, or manifest changed):**
   - `npm run test:e2e` and `npm run test:e2e:firefox` (or `just qa`).
 - **UI & performance checks:**
-  - UI changes: use the [Impeccable audit playbook](../impeccable/SKILL.md#setup) and inspect narrow-width screenshots via `tests/e2e/harness.mjs` (or `t3 browser open`). Read project context directly unless the operator explicitly chooses to run the engine. Ask before enabling a first-run download.
+  - UI changes: use the [Impeccable audit playbook](../impeccable/SKILL.md#setup) and inspect narrow-width screenshots via `tests/e2e/harness.mjs`. Read project context directly unless the operator explicitly chooses to run the engine. Ask before enabling a first-run download.
   - Rendering/virtual-list/search/DnD changes: run `npm run bench:pure` before and after and report both numbers.
 - **Structural / duplication check on changed `src/` files:**
   - `ast-grep` / `jscpd` where applicable (e.g., check no stray `any` or duplicated migration/bridge logic).
@@ -34,4 +34,4 @@ Run every applicable check and report exact commands + exit codes (evidence befo
 - Append non-obvious gotchas to `docs/memory/lessons.md`.
 - Use `review-dispatch` with the full PR head and base SHAs. Require one independent passing Review Attestation on the exact PR head. Prefer a different Model Family when available.
 - Require two distinct passing Review Slots on that head for paths listed in `REVIEW_STRICT_PATHS` in `docs/agents/gates.env`. These are `wxt.config.ts`, `src/settings/schema.ts`, `src/settings/migrate.ts`, `src/shared/sync.ts`, and `src/backup/snapshot.ts`.
-- Land into `dev` via `~/.local/bin/land <N>` after the required gates and reviews pass.
+- Merge only when the owner asks, after the gates pass and a fresh independent review; `land` is not installed and landing is paused.
